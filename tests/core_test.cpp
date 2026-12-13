@@ -27,6 +27,7 @@ int main(int argc,char**argv){
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
+ if(argc==3&&std::string(argv[1])=="--menu2d"){std::cout<<menu2dJson(text(argv[2]))<<"\n";return 0;}
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
  if(argc==2){std::string p=argv[1];auto m=loadModelFile(p,true,true,-1,{},false,true);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
   if(std::any_of(s.parts.begin(),s.parts.end(),[](const auto& part){return !staticModelPart(part);})){
@@ -436,5 +437,36 @@ int main(int argc,char**argv){
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);
   assert(abi::at(abi::filterMesh)==uintptr_t(abi::filterMesh)&&std::string(abi::loadingChecks[0].hex)==cnLoading);}
 
+ // menu2dJson: autoOpen guide overlay, interactive click mutation, and key dispatch.
+ {std::string ini="[Constants]\nglobal $menu = 0\nglobal $outfit = 0\nglobal $click = 0\n"
+   "[KeyMenu]\nkey = tab\ntype = toggle\n$menu = 1\n"
+   "[KeyClick]\nkey = VK_LBUTTON\ntype = hold\n$click = 1\n"
+   "[Present]\nif $menu == 1\n x87 = 0.25\n y87 = 0.25\n z87 = 0.1\n w87 = 0.1\n"
+   " if $click == 1 && cursor_x >= 0.1 && cursor_x <= 0.35 && cursor_y >= 0.1 && cursor_y <= 0.35\n  $outfit = 3\n endif\n"
+   " ps-t100 = ResourcePanel\n run = CustomShaderPanel\nendif\n"
+   "[CustomShaderPanel]\ndraw = 4, 0\n[ResourcePanel]\nfilename = panel.dds\n";
+  std::string req="{\"main\":\"m\",\"width\":1920,\"height\":1080,\"autoOpen\":true,\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}";
+  std::string r1=menu2dJson(req);
+  assert(r1.find("\"ok\":true")!=std::string::npos&&r1.find("\"quads\":[{")!=std::string::npos&&r1.find("\"slot\":\"ps-t100\"")!=std::string::npos);
+  std::string req2="{\"main\":\"m\",\"width\":1920,\"height\":1080,\"vars\":{\"$menu\":1},\"actions\":[{\"type\":\"click\",\"x\":0.2,\"y\":0.2}],\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}";
+  std::string r2=menu2dJson(req2);
+  assert(r2.find("\"ok\":true")!=std::string::npos&&r2.find("\"$outfit\":3")!=std::string::npos);}
+ // The menu hotkey takes effect after Present pre. The next frame has two layers and no explicit clears.
+ {std::string ini="[Constants]\nglobal $open = 0\n[KeyShowMenu]\nkey = M\ntype = toggle\n$open = 1\n"
+   "[Present]\nif $open\nx87 = 0.5\ny87 = 0.25\nps-t100 = ResourceA\nrun = CustomShaderA\n"
+   "x88 = 0.125\ny88 = 0.5\nz88 = 0.25\nps-t127 = ResourceB\nrun = CustomShaderB\nendif\n"
+   "[CustomShaderA]\ndraw = 4,0\n[CustomShaderB]\ndraw = 4,0\n[ResourceA]\nfilename = a.dds\n[ResourceB]\nfilename = b.dds\n";
+  auto result=JsonParser(menu2dJson("{\"autoOpen\":true,\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}")).parse();
+  auto& q=result.at("quads").array;assert(q.size()==2 && q[0].at("slot").string=="ps-t100" && q[1].at("slot").string=="ps-t127");
+  assert(q[1].at("w").number==0.125 && q[1].at("x").number==0.25);}
+ // One live game session keeps toggle saves and run-list state even when a frame is fully hidden.
+ {std::string ini="[Constants]\nglobal $panel = 0\nglobal $active\n[KeyX]\nkey = P\ncondition = $active\ntype = toggle\n$panel = 1\n"
+   "[KeyY]\nkey = Y\nrun = CommandListOuter\n[CommandListOuter]\nrun = CommandListInner\n[CommandListInner]\n$panel = 1 - $panel\n"
+   "[Present]\npost $active = 0\nif $panel\nx87 = 0.4\ny87 = 0.5\nps-t127 = ResourceGuide\nrun = CustomShaderGuide\nendif\n"
+   "[CustomShaderGuide]\ndraw = 4,0\n[ResourceGuide]\nfilename = guide.dds\n";
+  auto press=[&](std::string key,int visible){
+   std::string req="{\"keyboardSession\":\"game-a\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}],\"actions\":[{\"type\":\"key\",\"section\":"+quote("Key\\m\\"+key)+"}]}";
+   auto result=JsonParser(menu2dJson(req)).parse();assert(result.at("ok").boolean && result.at("quads").array.size()==size_t(visible));};
+  press("X",1);press("X",0);press("X",1);press("X",0);press("Y",1);press("Y",0);}
  std::cout<<"Native core: PASS (global client build table selected by Build ID; GIBox model format: manifest, model.bin views, CRC-32, value/range/reference checks, variants, on-demand textures, learned.json, skeleton.json; bones, JSON, ELF notes, DDS, targets)\n";
 }

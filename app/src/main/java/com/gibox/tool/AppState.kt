@@ -52,6 +52,7 @@ sealed interface Screen : Serializable {
     /** The mods of one character (id 0: mods without a chosen character). */
     data class Character(val id: Int) : Screen
     data class Detail(val name: String) : Screen
+    data class Menu2D(val name: String) : Screen
     /**
      * Character choice. For a mod being imported, `pending` is its copy in Mods/.pending (dropped when the page is left
      * without 确定); for an imported mod, `source` is its folder in Mods.
@@ -662,6 +663,12 @@ class AppState private constructor(private val context: Context) {
 
     internal fun pendingVariant(model: String, variable: String): Int? =
         pendingVariants[Triple(game, model, variable)]?.value
+
+    fun openMenu2d(name: String) = open(Screen.Menu2D(name))
+
+    fun setVariables(mod: Importer.Mod, values: Map<String, Int>) {
+        if (values.isNotEmpty()) savePreference("保存菜单选择") { pkg -> Control.setVariables(pkg, mod.name, values) }
+    }
 
     fun setVariable(mod: Importer.Mod, variable: String, value: Int) {
         val key = Triple(game, mod.name, variable)

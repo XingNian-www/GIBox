@@ -238,6 +238,10 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_drawsUt
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_rehearseUtf8(JNIEnv* env,jclass,jbyteArray input){try{ms::require(input!=nullptr,"预演请求为空");auto n=env->GetArrayLength(input);ms::require(n>0&&n<=16*1024*1024,"预演请求大小无效");
  std::string request(size_t(n),'\0');env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(request.data()));if(env->ExceptionCheck())return nullptr;auto out=ms::rehearseJson(request);
  auto a=env->NewByteArray(jsize(out.size()));if(!a)return nullptr;env->SetByteArrayRegion(a,0,jsize(out.size()),reinterpret_cast<const jbyte*>(out.data()));return a;}catch(const std::exception& e){exception(env,e);return nullptr;}}
+// 2D menu execution through the 3DMigoto logic core (logic_import.hpp menu2dJson): UTF-8 JSON in, UTF-8 JSON out.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_menu2dUtf8(JNIEnv* env,jclass,jbyteArray input){try{ms::require(input!=nullptr,"2D 菜单请求为空");auto n=env->GetArrayLength(input);ms::require(n>0&&n<=16*1024*1024,"2D 菜单请求大小无效");
+ std::string request(size_t(n),'\0');env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(request.data()));if(env->ExceptionCheck())return nullptr;auto out=ms::menu2dJson(request);
+ auto a=env->NewByteArray(jsize(out.size()));if(!a)return nullptr;env->SetByteArrayRegion(a,0,jsize(out.size()),reinterpret_cast<const jbyte*>(out.data()));return a;}catch(const std::exception& e){exception(env,e);return nullptr;}}
 static jbyteArray decodeDdsPayload(JNIEnv* env,jbyteArray input,bool model,bool linear,ms::TextureColor color){try{
  ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
  ms::Bytes bytes(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(bytes.data()));if(env->ExceptionCheck())return nullptr;

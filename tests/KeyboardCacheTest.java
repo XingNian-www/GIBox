@@ -11,7 +11,7 @@ public final class KeyboardCacheTest {
         Path model = Files.createDirectory(root.resolve("model"));
         Path ini = root.resolve("mod.ini");
         try {
-            Files.writeString(ini, "[Constants]\nglobal $x = 0\n[KeyNext]\nkey = CTRL A\ntype = cycle\n$x = 0,1\n");
+            Files.write(ini, "[Constants]\nglobal $x = 0\n[KeyNext]\nkey = CTRL A\ntype = cycle\n$x = 0,1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             if (!KeyBinds.load(model.toFile(), root.toFile()).hasKeyboardKeys()) throw new AssertionError("INI");
             KeyBinds.KeySet keys = KeyBinds.load(model.toFile(), null);
             if (!keys.match("A", 0).isEmpty()) throw new AssertionError("modifier");

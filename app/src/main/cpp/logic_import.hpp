@@ -146,4 +146,143 @@ inline std::string drawsJson(const std::string& request){
   auto r=one(j.at("vars"));return "{\"ok\":true,"+r.substr(1);}
  catch(const std::exception& ex){return "{\"ok\":false,\"reason\":"+quote(std::string("the INI could not be run: ")+ex.what())+"}";}}
 
+
+// 2D menu execution through the 3DMigoto logic core: runs [Present], [Key*], and [CustomShader*] 2D quad draws
+// (x87/y87/z87/w87 + ps-t100/ps-t127) with virtual viewport and touch/cursor inputs, returning the rendered 2D quads
+// and updated variable values. Pass back `allVars` for previews, or reuse `keyboardSession` on one worker.
+inline std::string menu2dJson(const std::string& request){
+ auto num=[](double v){if(!std::isfinite(v))return std::string("0");char b[32];std::snprintf(b,sizeof b,"%.9g",v);return std::string(b);};
+ auto shortVar=[](const std::string& full)->std::string{size_t p=full.rfind('\\');return p==std::string::npos?full:std::string("$")+full.substr(p+1);};
+ auto shortSec=[](const std::string& full)->std::string{size_t p=full.rfind('\\');if(p==std::string::npos)return full;
+  size_t first=full.find('\\');return first==std::string::npos?full:full.substr(0,first)+full.substr(p+1);};
+ auto isMouseKey=[](const migoto::KeySection& k,bool right){for(auto& b:k.keys){std::string l=migoto::lower(b);
+   if(!right&&(l.find("vk_lbutton")!=std::string::npos||l.find("lbutton")!=std::string::npos))return true;
+   if(right&&(l.find("vk_rbutton")!=std::string::npos||l.find("rbutton")!=std::string::npos))return true;}return false;};
+ try{Json j=JsonParser(request).parse();require(j.type==Json::Object,"2D 菜单请求：不是对象");
+  std::string mainNs;const auto& main=j.at("main");if(main.type==Json::String)mainNs=main.string;
+  std::vector<migoto::IniFile> files;const auto& list=j.at("files");require(list.type==Json::Array&&!list.array.empty()&&list.array.size()<=64,"2D 菜单请求：files 无效");
+  size_t total=0;
+  for(auto& f:list.array){require(f.type==Json::Object&&f.at("namespace").type==Json::String&&f.at("text").type==Json::String,"2D 菜单请求：file 无效");
+   total+=f.at("text").string.size();require(total<=8u*1024*1024,"INI files over 8 MiB");files.push_back({f.at("namespace").string,f.at("text").string});}
+  float width=1920.0f,height=1080.0f;
+  if(j.at("width").type==Json::Number&&j.at("width").number>=64&&j.at("width").number<=16384)width=float(j.at("width").number);
+  if(j.at("height").type==Json::Number&&j.at("height").number>=64&&j.at("height").number<=16384)height=float(j.at("height").number);
+  bool forceActive=j.at("forceActive").type==Json::Bool?j.at("forceActive").boolean:true;
+  bool autoOpen=j.at("autoOpen").type==Json::Bool?j.at("autoOpen").boolean:false;
+  // The in-game keyboard serializes its requests on one worker. Globals alone do not
+  // preserve toggle saves, hold state or non-smart cycle cursors between presses.
+  // Keep at most one live engine per worker; the app preview stays stateless.
+  struct LiveMenu {std::string id;std::unique_ptr<migoto::Engine> engine;};
+  static thread_local LiveMenu live;
+  const auto& id=j.at("keyboardSession");
+  bool persistent=id.type==Json::String&&!id.string.empty()&&id.string.size()<=64;
+  bool reuse=persistent&&live.engine&&live.id==id.string;
+  std::unique_ptr<migoto::Engine> local;
+  if(!reuse){
+   local=std::make_unique<migoto::Engine>();local->captureQuads=true;local->load(files);local->start();
+   if(persistent){live.id=id.string;live.engine=std::move(local);}
+  }
+  auto& e=persistent?*live.engine:*local;
+  e.host["res_width"]=width;e.host["res_height"]=height;e.host["window_width"]=width;e.host["window_height"]=height;
+  e.host["rt_width"]=width;e.host["rt_height"]=height;e.host["effective_dpi"]=96.0f;e.host["cursor_showing"]=1.0f;
+  auto setCursor=[&](float x,float y,bool showing){
+   e.host["cursor_x"]=x;e.host["cursor_y"]=y;e.host["cursor_window_x"]=x*width;e.host["cursor_window_y"]=y*height;
+   e.host["cursor_screen_x"]=x*width;e.host["cursor_screen_y"]=y*height;e.host["cursor_showing"]=showing?1.0f:0.0f;};
+  setCursor(0.0f,0.0f,true);
+  auto setVar=[&](const std::string& name,float val){std::string low=migoto::lower(name);
+   auto exact=e.globals.find(low);if(exact!=e.globals.end()){exact->second.value=val;return;}
+   if(!mainNs.empty()){if(migoto::Var* v=e.global(low,mainNs)){v->value=val;return;}}
+   for(auto& kv:e.globals)if(shortVar(kv.first)==low)kv.second.value=val;};
+  const auto& allIn=j.at("allVars");if(allIn.type==Json::Object)for(auto& kv:allIn.object)if(kv.second.type==Json::Number&&std::isfinite(kv.second.number))setVar(kv.first,float(kv.second.number));
+  const auto& varsIn=j.at("vars");if(varsIn.type==Json::Object)for(auto& kv:varsIn.object)if(kv.second.type==Json::Number&&std::isfinite(kv.second.number))setVar(kv.first,float(kv.second.number));
+  const auto& cur=j.at("cursor");if(cur.type==Json::Object){
+   float cx=cur.at("x").type==Json::Number?float(cur.at("x").number):0.0f;
+   float cy=cur.at("y").type==Json::Number?float(cur.at("y").number):0.0f;
+   bool sh=cur.at("showing").type==Json::Bool?cur.at("showing").boolean:true;
+   setCursor(cx,cy,sh);}
+  double clock=e.nowSeconds;
+  auto step=[&](){
+   if(forceActive)for(auto& kv:e.globals){std::string sv=shortVar(kv.first);if(sv=="$active"||sv=="$active0"||sv=="$active1")kv.second.value=1.0f;}
+   e.quads.clear();clock+=1.0/60.0;e.frame(clock);};
+  step();
+  if(autoOpen&&e.quads.empty()){
+   for(auto& kv:e.globals){std::string sv=shortVar(kv.first);if(sv=="$menu"||sv=="$help")kv.second.value=1.0f;}
+   step();
+   if(e.quads.empty()){for(auto& k:e.keys){if(isMouseKey(k,false)||isMouseKey(k,true))continue;
+     std::string ln=migoto::lower(shortSec(k.name));if((ln.find("menu")!=std::string::npos||ln.find("help")!=std::string::npos)&&ln.find("reset")==std::string::npos&&ln.find("move")==std::string::npos&&ln.find("drag")==std::string::npos){
+      e.keyDown(k.name);if(k.type!="hold")e.keyUp(k.name);step();step();if(!e.quads.empty())break;}}}}
+  const auto& actions=j.at("actions");
+  if(actions.type==Json::Array){require(actions.array.size()<=64,"2D 菜单请求：actions 过多");
+   for(auto& act:actions.array){if(act.type!=Json::Object||act.at("type").type!=Json::String)continue;
+    const std::string& type=act.at("type").string;
+    if(type=="hover"){float x=act.at("x").type==Json::Number?float(act.at("x").number):0.0f,y=act.at("y").type==Json::Number?float(act.at("y").number):0.0f;
+     setCursor(x,y,true);step();}
+    else if(type=="click"){float x=act.at("x").type==Json::Number?float(act.at("x").number):0.0f,y=act.at("y").type==Json::Number?float(act.at("y").number):0.0f;
+     bool right=act.at("button").type==Json::String&&act.at("button").string=="right";
+     setCursor(x,y,true);step();
+     for(auto& k:e.keys)if(isMouseKey(k,right))e.keyDown(k.name);
+     step();
+     for(auto& k:e.keys)if(isMouseKey(k,right))e.keyUp(k.name);
+     step();step();}
+    else if(persistent&&(type=="grab"||type=="move"||type=="release")){
+     // Hold the original INI mouse binding across successive Android motion events.
+     if(type=="grab"){
+      setCursor(float(act.at("x0").number),float(act.at("y0").number),true);step();
+      for(auto& k:e.keys)if(isMouseKey(k,false))e.keyDown(k.name);
+      step();
+     }
+     setCursor(float(act.at("x").number),float(act.at("y").number),true);step();step();
+     if(type=="release"){
+      for(auto& k:e.keys)if(isMouseKey(k,false))e.keyUp(k.name);
+      step();
+     }
+    }
+    else if(type=="drag"){float x0=act.at("x0").type==Json::Number?float(act.at("x0").number):0.0f,y0=act.at("y0").type==Json::Number?float(act.at("y0").number):0.0f;
+     float x1=act.at("x1").type==Json::Number?float(act.at("x1").number):x0,y1=act.at("y1").type==Json::Number?float(act.at("y1").number):y0;
+     setCursor(x0,y0,true);step();
+     for(auto& k:e.keys)if(isMouseKey(k,false))e.keyDown(k.name);
+     step();setCursor(x1,y1,true);step();
+     for(auto& k:e.keys)if(isMouseKey(k,false))e.keyUp(k.name);
+     step();}
+    else if(type=="key"&&act.at("section").type==Json::String){std::string want=migoto::lower(act.at("section").string);
+     std::string kind=act.at("kind").type==Json::String?act.at("kind").string:"press";
+     int index=act.at("index").type==Json::Number?int(act.at("index").number):-1;
+     for(auto& k:e.keys){std::string full=migoto::lower(k.name),sh=migoto::lower(shortSec(k.name));
+      if(full!=want&&sh!=want)continue;
+      if(kind=="back")e.keyBack(k.name);
+      else if(kind=="select")e.keySelect(k.name,index);
+      else if(kind=="hold_down")e.keyDown(k.name);
+      else if(kind=="hold_up")e.keyUp(k.name);
+      else if(kind=="hold_switch"&&k.type=="hold"){
+       if(!k.presets.empty()&&k.presets[0].active)e.keyUp(k.name);else e.keyDown(k.name);
+      }
+      else{e.keyDown(k.name);if(k.type!="hold")e.keyUp(k.name);}
+      step();step();break;}}}}
+  // Allow smooth INI slider interpolation to settle after pointer-up. Never
+  // synthesize another click or substitute target variables for script results.
+  if(persistent&&j.at("settle").type==Json::Bool&&j.at("settle").boolean)
+   for(int i=0;i<10&&!e.quads.empty();++i)step();
+  std::string out="{\"ok\":true,\"quads\":[";
+  for(size_t i=0;i<e.quads.size();i++){const auto& q=e.quads[i];
+   out+=std::string(i?",":"")+"{\"x\":"+num(q.x)+",\"y\":"+num(q.y)+",\"w\":"+num(q.w)+",\"h\":"+num(q.h)
+    +",\"texture\":"+quote(q.texture)+",\"shader\":"+quote(q.shader)+",\"slot\":"+quote(q.slot)+"}";}
+  out+="],\"vars\":{";
+  std::map<std::string,float> flat;
+  for(auto& kv:e.globals)flat.emplace(shortVar(kv.first),kv.second.value);
+  if(!mainNs.empty()){std::string pref="$\\"+migoto::lower(mainNs)+"\\";
+   for(auto& kv:e.globals)if(migoto::startsWith(kv.first,pref))flat[shortVar(kv.first)]=kv.second.value;}
+  bool first=true;for(auto& kv:flat){out+=(first?"":",")+quote(kv.first)+":"+num(kv.second);first=false;}
+  out+="},\"allVars\":{";first=true;
+  for(auto& kv:e.globals){out+=(first?"":",")+quote(kv.first)+":"+num(kv.second.value);first=false;}
+  out+="},\"keys\":[";
+  for(size_t i=0;i<e.keys.size();i++){const auto& k=e.keys[i];bool mouse=isMouseKey(k,false)||isMouseKey(k,true);
+   out+=std::string(i?",":"")+"{\"section\":"+quote(shortSec(k.name))+",\"fullSection\":"+quote(k.name)+",\"type\":"+quote(k.type)
+    +",\"back\":"+(k.backs.empty()?"false":"true")+",\"mouse\":"+(mouse?"true":"false")+",\"binds\":[";
+   for(size_t b=0;b<k.keys.size();b++)out+=(b?",":"")+quote(k.keys[b]);
+   out+="]}";}
+  out+="],\"notes\":[";size_t n=0;
+  for(auto& d:e.diag.list){if(d.level==migoto::Diagnostic::Notice)continue;if(n>=24)break;out+=(n++?",":"")+quote(d.where+": "+d.message);}
+  return out+"]}";}
+ catch(const std::exception& ex){return "{\"ok\":false,\"reason\":"+quote(std::string("2D menu failed: ")+ex.what())+"}";}}
+
 }  // namespace ms

@@ -31,7 +31,7 @@ public final class ModelConverter {
     /** inside() results of the conversion running (0.7.107: every assignment resolved every [Resource] again through
      *  canonical paths on disk, 4096 times over for Varka). Cleared when a conversion starts. */
     private static final Map<String,File> insideCache=new HashMap<>();
-    private static File inside(File root,String path)throws Exception {
+    static File inside(File root,String path)throws Exception {
         String key=root.getPath()+"\0"+path;synchronized(insideCache){File hit=insideCache.get(key);if(hit!=null)return hit;}
         File f=insideUncached(root,path);synchronized(insideCache){if(insideCache.size()>8192)insideCache.clear();insideCache.put(key,f);}return f;}
     private static String checkedRelative(File root,File target,String original)throws IOException {
@@ -212,7 +212,7 @@ public final class ModelConverter {
     static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;
         Map<String,Object> layerFields;
         Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
-    private static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
+    static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
     private static boolean unbound(String name){return name==null||name.equalsIgnoreCase("null");}
@@ -2793,6 +2793,7 @@ public final class ModelConverter {
             manifest.putAll(data);
             if(replaceWhen!=null){if(!independentLayers)manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
+            if(!o.sharedIni&&!o.gpuScene)MenuPackage.attach(ini,src,tmp,manifest,projected!=null,log);
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.
             write(tmp,"model.json",text(Json.write(manifest)));

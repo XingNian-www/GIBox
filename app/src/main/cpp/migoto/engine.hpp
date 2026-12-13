@@ -342,6 +342,7 @@ struct AttachmentBinding {
  size_t beforeDraw=0,order=0;
  std::string where;
 };
+struct Quad2D {float x=0,y=0,w=0,h=0;std::string texture,shader,slot;};
 struct DrawResult {
  struct TransparencyRequest {
   IssuedDraw draw;
@@ -572,6 +573,11 @@ public:
  Diagnostics diag;IniSet ini;std::vector<Event>* trace=nullptr;
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
+ bool captureQuads=false;
+ // Menu capture only: a previous layer may leave both banks and multiple textures bound.
+ std::string menuTextureSlot;
+ int menuParamBank=87;
+ std::vector<Quad2D> quads;
  std::vector<std::unique_ptr<ListSection>> publicCpuPresent;
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
  std::map<std::string,std::shared_ptr<ResourcePool>> pools;
@@ -1118,6 +1124,7 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
  void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
+   if(s.e.captureQuads && (index==87||index==88) && (comp=='x'||comp=='y'))s.e.menuParamBank=index;
   const auto old=s.e.params.find(k);
   if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
   float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
@@ -1186,6 +1193,8 @@ struct MaterialCall:Command {
 struct Skip:Command {Kind kind()const override{return Kind::Skip;}std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
+struct ClearSlot:Command {Kind kind()const override{return Kind::Unported;}std::string slot,where,what;void run(RunState& s)override{
+  if(s.e.captureQuads&&s.bindings){s.bindings->erase(slot);return;}s.e.note(Event::Unported,where,what);}};
 inline bool customShaderSection(const std::string& name){
  return istarts(name,"CustomShader")||istarts(name,"BuiltInCustomShader");
 }
@@ -1204,6 +1213,7 @@ inline bool customShaderSetting(const std::string& key){
 struct CustomShaderRun:Command {
  Kind kind()const override{return Kind::CustomShader;}
  std::string name,where;
+ bool together=false;
  ListSection* target=nullptr;
  void run(RunState& s)override;
 };
@@ -1265,6 +1275,12 @@ struct ResetLimit:Command {
  }
 };
 inline void CustomShaderRun::run(RunState& s){
+ if(s.e.captureQuads&&target){
+  s.shaderStack.push_back(target->name);
+  if(together){bool saved=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=saved;}
+  else{s.e.runList(s.post?target->post:target->pre,s);}
+  s.shaderStack.pop_back();return;
+ }
  if(!s.result||!target){
   s.e.note(Event::Unported,where,"run = "+name);
   if(s.result){s.result->customShaders.push_back(name);}
@@ -1836,11 +1852,21 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    }
    previous=std::move(r);if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
   }
-  if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
+  if(!s.draw&&!s.e.captureQuads&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
+  if(s.e.captureQuads && startsWith(to,"ps-t") && r.kind==Ref::Mod)s.e.menuTextureSlot=to;
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  std::string argumentBuffer;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
+  if(s.e.captureQuads&&!s.shaderStack.empty()&&type=="draw"&&s.e.quads.size()<1024){
+   int bank=s.e.menuParamBank;
+   float w=s.param(bank,'x'),h=s.param(bank,'y'),x=s.param(bank,'z'),y=s.param(bank,'w');
+   std::string tex,slot;
+   const char* preferred[]={s.e.menuTextureSlot.c_str(),"ps-t100","ps-t127","ps-t101","ps-t126","ps-t0"};
+   for(const char* p:preferred){auto it=d.bindings.find(p);if(it!=d.bindings.end()&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=p;break;}}
+   if(tex.empty())for(auto it=d.bindings.rbegin();it!=d.bindings.rend();++it)if(startsWith(it->first,"ps-t")&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=it->first;break;}
+   if(w>0&&h>0&&std::isfinite(x)&&std::isfinite(y)&&std::isfinite(w)&&std::isfinite(h)&&!tex.empty())s.e.quads.push_back({x,y,w,h,tex,s.shaderStack.back(),slot});
+   return;}
   if(!argumentBuffer.empty()){
    const double offset=d.args.front();
    const auto invalid=where+" "+line;
@@ -1906,7 +1932,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
    }
   }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
-  s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
+  s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else if(!s.e.captureQuads)s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
 // Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
 inline bool observationCommands(const ListSection& section,bool nativeCompute=false){
@@ -2226,6 +2252,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->where=where;c->line=line.raw;
    if(!executeShaderLists){limitation(where,"Android 上不运行自定义着色器（仅记录）");}
    else{c->target=listSection(val,ns);}
+   if(captureQuads){c->together=explicitList!=nullptr;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
    add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){
    auto* local=bySection(lists,val,ns);
@@ -2269,6 +2296,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   hasStoreCommands=true;
   add(command,explicitList,&ls.pre,ls.pre,ls.post);return true;
  }
+ if(captureQuads&&key=="clear"&&slotName(val)){auto c=std::make_shared<ClearSlot>();c->slot=val;c->where=where;c->what=line.raw;c->line=line.raw;
+  add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  if(key=="clear"){
   auto command=std::make_shared<ClearAttachment>();
   auto& op=command->request;
@@ -2746,7 +2775,7 @@ inline void Engine::readSections(const std::vector<IniFile>& files){
 }
 inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  const bool vulkanShaders=mode==LoadMode::Vulkan;
- executeShaderLists=mode!=LoadMode::Legacy;
+ executeShaderLists=captureQuads||mode!=LoadMode::Legacy;
  referenceOnly=vulkanShaders;
  readSections(files);
  std::set<std::string> libraryPaths,regexNamespaces;
@@ -2814,7 +2843,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   const auto before=diag.list.size();
   parseList(ls,s->lines,texture||shader?overrideKeys():std::set<std::string>());
   if(texture)parseTextureOverride(*s,ls);
-  if(executeShaderLists&&customShaderSection(s->name)&&diag.list.size()>before){
+  if(!captureQuads&&executeShaderLists&&customShaderSection(s->name)&&diag.list.size()>before){
    const auto problem=std::find_if(diag.list.begin()+before,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;});
    if(problem!=diag.list.end()){ls.pre.unavailable=ls.post.unavailable=problem->where+"："+problem->message;}
   }

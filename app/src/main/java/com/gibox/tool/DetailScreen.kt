@@ -98,6 +98,13 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                     if (mod.converted) "换一套会重新转换" else "指定后可手动转换") { state.chooseScheme(mod, it) }
             }
         }
+        if (model != null && remember(model, revision) { File(model, "menu2d/menu.json").isFile }) {
+            Group(title = "2D 菜单") {
+                ActionRow("打开 2D 菜单", "显示 MOD 原有的菜单或按键说明", Glyph.Grid, showNext = true) {
+                    state.openMenu2d(name)
+                }
+            }
+        }
         val variants = modelDetails?.variants
         val choices = remember(variants, revision, name) {
             if (variants != null) state.variantChoices(variants, name) else emptyMap()

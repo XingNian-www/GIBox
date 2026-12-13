@@ -50,6 +50,8 @@ sources=sorted((root/'app/src/main/java').rglob('*.java'))
 run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
+for test in ('KeyboardCacheTest','KeyboardWindowTest','GameMenuTest'):
+    run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.'+test,out/'core_test'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DirectImportTest',root/'app/src/main/assets'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.SharedModsTest'])

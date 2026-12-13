@@ -58,7 +58,7 @@ open class PageActivity : ComponentActivity() {
                 CouiTheme {
                     val client = when (screen) {
                         Screen.Settings, Screen.Debug, Screen.Accessibility, Screen.Log, Screen.Manual,
-                        is Screen.Detail, is Screen.Pick -> state.game
+                        is Screen.Detail, is Screen.Menu2D, is Screen.Pick -> state.game
                         else -> null
                     }
                     ProvideCouiMenuBackdrop(isolateContent = false) { windowSource ->
@@ -83,6 +83,7 @@ open class PageActivity : ComponentActivity() {
                                     Screen.Manual -> ManualScreen(state)
                                     is Screen.Character -> CharacterScreen(state, screen.id, resumed)
                                     is Screen.Detail -> DetailScreen(state, screen.name, resumed)
+                                    is Screen.Menu2D -> Menu2DScreen(state, screen.name)
                                     is Screen.Pick -> PickScreen(state, screen)
                                 }
                             }

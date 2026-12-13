@@ -94,7 +94,9 @@ final class InGameKeyboard {
         final boolean enabled;
         final Variants variants;
         final KeyBinds.KeySet keySet;
-        LoadedMod(String name, boolean enabled, Variants variants, KeyBinds.KeySet keySet) {
+        final boolean hasMenu;
+        LoadedMod(String name, boolean enabled, Variants variants, KeyBinds.KeySet keySet, boolean hasMenu) {
+            this.hasMenu = hasMenu;
             this.name = name;
             this.enabled = enabled;
             this.variants = variants;
@@ -124,6 +126,7 @@ final class InGameKeyboard {
     private final Map<String, Map<String, Integer>> cycleIndicesByMod = new HashMap<>();
     private final Map<String, Set<String>> activeHoldsByMod = new HashMap<>();
 
+    private InGameMenu menu;
     private KeyboardSurface rootView;
     private WindowManager.LayoutParams layoutParams;
     private boolean posInitialized;
@@ -224,9 +227,16 @@ final class InGameKeyboard {
                     File control = new File(Control.shared(targetPkg), "control.json");
                     JSONObject ctl = new JSONObject(new String(java.nio.file.Files.readAllBytes(control.toPath()), java.nio.charset.StandardCharsets.UTF_8));
                     final boolean wantOn = ctl.optBoolean("inGameKeyboard", false);
+                    final JSONArray selectedNames = ctl.optJSONArray("selected");
                     main.post(() -> {
                         if (session != generation || !resumed) return;
                         enabledByControl = wantOn;
+                        if (menu != null) {
+                            boolean selectedNow = false;
+                            if (selectedNames != null) for (int i=0; i<selectedNames.length(); i++)
+                                if (menu.name.equals(selectedNames.optString(i))) selectedNow = true;
+                            if (!selectedNow) menu.close();
+                        }
                         if (!wantOn) {
                             expanded = false;
                             detachLocked(hostRef.get());
@@ -258,7 +268,7 @@ final class InGameKeyboard {
                             if (!isEn && !name.equals(preferred)) continue;
                             KeyBinds.KeySet ks = KeyBinds.load(d, null);
                             if (ks == null) ks = new KeyBinds.KeySet();
-                            if (!ks.hasKeyboardKeys()) continue;
+                            if (!ks.hasKeyboardKeys() && !new File(d, "menu2d/menu.json").isFile()) continue;
                             ModelManifest man = null;
                             try { man = ModelManifest.read(d); } catch (Throwable ignored) {}
                             Variants variants = man != null ? Variants.fromManifest(man) : null;
@@ -273,7 +283,7 @@ final class InGameKeyboard {
                                 }
                             }
                             varsMap.put(name, cur);
-                            LoadedMod lm = new LoadedMod(name, isEn, variants, ks);
+                            LoadedMod lm = new LoadedMod(name, isEn, variants, ks, new File(d, "menu2d/menu.json").isFile());
                             if (isEn) enabledList.add(lm); else otherList.add(lm);
                         }
                         if (enabledList.isEmpty() && otherList.isEmpty()) {
@@ -281,14 +291,14 @@ final class InGameKeyboard {
                                 if (!d.isDirectory() || d.getName().startsWith(".") || !ModelManifest.exists(d)) continue;
                                 KeyBinds.KeySet ks = KeyBinds.load(d, null);
                                 if (ks == null) ks = new KeyBinds.KeySet();
-                                if (!ks.hasKeyboardKeys()) continue;
+                                if (!ks.hasKeyboardKeys() && !new File(d, "menu2d/menu.json").isFile()) continue;
                                 ModelManifest man = null;
                                 try { man = ModelManifest.read(d); } catch (Throwable ignored) {}
                                 Variants variants = man != null ? Variants.fromManifest(man) : null;
                                 Map<String, Integer> cur = new LinkedHashMap<>();
                                 if (variants != null) cur.putAll(variants.defaults);
                                 varsMap.put(d.getName(), cur);
-                                otherList.add(new LoadedMod(d.getName(), false, variants, ks));
+                                otherList.add(new LoadedMod(d.getName(), false, variants, ks, new File(d, "menu2d/menu.json").isFile()));
                                 if (otherList.size() >= 8) break;
                             }
                         }
@@ -342,6 +352,12 @@ final class InGameKeyboard {
         Set<String> holds = activeHoldsByMod.get(m.name);
         if (holds == null) { holds = new HashSet<>(); activeHoldsByMod.put(m.name, holds); }
 
+        // Deliver the original chord even when its variables are not model variants, or a
+        // condition depends on an INI-only value unavailable to the Java approximation.
+        if (m.enabled && m.hasMenu && !m.keySet.match(code, mods).isEmpty()) {
+            if (menu != null && menu.name.equals(m.name)) menu.press(code, mods);
+            else openMenu(hostRef.get(), m, code, mods);
+        }
         final KeyBinds.TriggerResult res = KeyBinds.trigger(
             m.keySet, code, mods, curVars, sRaw,
             m.variants != null ? m.variants.values : null,
@@ -375,6 +391,39 @@ final class InGameKeyboard {
         rebuildView();
     }
 
+    private void toggleMenu(Activity act, LoadedMod mod) {
+        if (menu != null) {
+            boolean same = menu.name.equals(mod.name) && menu.visible();
+            menu.close();
+            if (same) { rebuildView(); return; }
+        }
+        if (!mod.enabled) { feedback = "请先启用此 MOD"; rebuildView(); return; }
+        openMenu(act, mod, null, 0);
+        rebuildView();
+    }
+
+    private void openMenu(Activity act, LoadedMod mod, String code, int mods) {
+        if (act == null || !resumed) return;
+        if (menu != null) menu.close();
+        try {
+            preferredMod = mod.name;
+            menu = new InGameMenu(act, pkg, mod.name, main, worker, new InGameMenu.Listener() {
+                @Override public void changed(Map<String,Integer> updates) {
+                    Map<String,Integer> values = currentVarsByMod.get(mod.name);
+                    if (values != null) values.putAll(updates);
+                    feedback = "2D 菜单：" + updates;
+                    if (expanded) rebuildView();
+                }
+                @Override public void dismissed() { menu = null; }
+            });
+            menu.open(mod.keySet, mod.variants, new LinkedHashMap<>(currentVarsByMod.get(mod.name)), code, mods);
+            if (code == null) expanded = false;
+        } catch (Throwable e) {
+            if (menu != null) menu.close();
+            feedback = "无法打开菜单：" + e.getMessage(); report("menu open failed", e);
+        }
+    }
+
     // ---------------------------------------------------------------- Window Management
 
     private void ensureAttached() {
@@ -395,6 +444,7 @@ final class InGameKeyboard {
         boolean resized = windowWidth != metrics.widthPixels || windowHeight != metrics.heightPixels;
         if (rootView != null && rootView.isAttachedToWindow() && layoutParams != null
                 && layoutParams.token == token && !resized) return;
+        if (resized && menu != null) menu.close();
         if (resized) posInitialized = false;
         if (!posInitialized) {
             DisplayMetrics dm = act.getResources().getDisplayMetrics();
@@ -409,6 +459,7 @@ final class InGameKeyboard {
 
     private void detachLocked(Activity act) {
         main.removeCallbacks(retryAttach);
+        if (menu != null) menu.close();
         if (rootView != null && act != null) {
             try {
                 WindowManager wm = act.getWindowManager();
@@ -620,12 +671,15 @@ final class InGameKeyboard {
             LinearLayout modRow = new LinearLayout(act);
             modRow.setOrientation(LinearLayout.HORIZONTAL);
             final LoadedMod target = activeMod();
+            if (target != null && target.hasMenu) modRow.addView(pillButton(act, "2D 菜单", true, accent, accentFill, keyBg, borderMuted, 0,
+                v -> toggleMenu(act, target)));
             for (int i = 0; i < loadedMods.size(); i++) {
                 final int idx = i;
                 final LoadedMod lm = loadedMods.get(i);
                 String txt = lm.enabled ? lm.name : (lm.name + "(未启)");
                 modRow.addView(pillButton(act, txt, idx == activeModIndex, accent, accentFill, keyBg, borderMuted, 14, new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        if (menu != null && !menu.name.equals(lm.name)) menu.close();
                         activeModIndex = idx;
                         preferredMod = lm.name;
                         heldMods = 0;

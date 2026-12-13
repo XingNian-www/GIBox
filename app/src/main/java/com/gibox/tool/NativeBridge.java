@@ -79,6 +79,12 @@ public final class NativeBridge {
         return new String(drawsUtf8(request.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.nio.charset.StandardCharsets.UTF_8);
     }
     private static native byte[] drawsUtf8(byte[] request);
+    /** Execute a mod's 2D menu ([Present] + [CustomShader*]) through the 3DMigoto logic core (logic_import.hpp menu2dJson). */
+    public static synchronized String menu2d(String request) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return new String(menu2dUtf8(request.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.nio.charset.StandardCharsets.UTF_8);
+    }
+    private static native byte[] menu2dUtf8(byte[] request);
     public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
     static boolean inputReady() { return loaded; }
     static native void inputKey(int code, boolean down);
