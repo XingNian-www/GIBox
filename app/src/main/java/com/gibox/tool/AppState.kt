@@ -50,6 +50,7 @@ sealed interface Screen : Serializable {
     /** The mods of one character (id 0: mods without a chosen character). */
     data class Character(val id: Int) : Screen
     data class Detail(val name: String) : Screen
+    data class Menu2D(val name: String) : Screen
     /**
      * Character choice. For a mod being imported, `pending` is its copy in Mods/.pending (dropped when the page is left
      * without 确定); for an imported mod, `source` is its folder in Mods.
@@ -480,6 +481,100 @@ class AppState private constructor(private val context: Context) {
         }) { pkg -> Control.setVariable(pkg, mod.name, variable, value) }
     }
 
+    fun setVariables(mod: Importer.Mod, values: Map<String, Int>) {
+        if (values.isEmpty()) return
+        val pending = values.mapValues { (variable, value) ->
+            val choice = PendingVariant(value)
+            pendingVariants[Triple(game, mod.name, variable)] = choice
+            choice
+        }
+        savePreference("保存", settled = {
+            for ((variable, choice) in pending) {
+                val key = Triple(game, mod.name, variable)
+                if (pendingVariants[key] === choice) pendingVariants.remove(key)
+            }
+        }) { pkg -> Control.setVariables(pkg, mod.name, values) }
+    }
+
+    /** Apply a virtual PC keyboard press (works with or without logicCore; writes control.json atomically). */
+    fun applyVirtualKeyResult(mod: Importer.Mod, result: KeyBinds.TriggerResult) {
+        if (!result.handled()) return
+        val updates = result.modelUpdates
+        val actions = if (experiment("logicCore")) result.logicActions else emptyList()
+        if (updates.isEmpty() && actions.isEmpty()) return
+        val pending = updates.mapValues { (variable, value) ->
+            val choice = PendingVariant(value)
+            pendingVariants[Triple(game, mod.name, variable)] = choice
+            choice
+        }
+        savePreference("虚拟键盘", settled = {
+            for ((variable, choice) in pending) {
+                val key = Triple(game, mod.name, variable)
+                if (pendingVariants[key] === choice) pendingVariants.remove(key)
+            }
+        }) { pkg ->
+            if (actions.isNotEmpty()) {
+                actions.forEachIndexed { idx, act ->
+                    val varsToWrite = if (idx == actions.lastIndex) updates else emptyMap()
+                    Control.keyInputWithVariables(pkg, mod.name, act.file, act.section, act.back, act.select, act.hold, varsToWrite)
+                }
+            } else if (updates.isNotEmpty()) {
+                Control.setVariables(pkg, mod.name, updates)
+            }
+            AppLog.info(pkg, LOGGER, "vkey ${mod.name}: ${result.summary}")
+        }
+    }
+
+    fun inGameKeyboard(): Boolean = currentControl.optBoolean("inGameKeyboard", false)
+
+    fun setInGameKeyboard(on: Boolean) = savePreference("保存游戏内键盘设置") { pkg ->
+        if (on) {
+            // Silently upgrade any pre-existing v1 keys.json (e.g. missing ';' key) so Xposed in-game keyboard sees them right away.
+            runCatching {
+                for (m in Importer.list(modsRoot, Control.models(pkg))) {
+                    if (m.converted && m.model != null && m.source != null) KeyBinds.load(m.model, m.source)
+                }
+            }
+        }
+        Control.setInGameKeyboard(pkg, on)
+        AppLog.info(pkg, LOGGER, "in-game-keyboard " + if (on) "开启（Xposed 游戏内子窗口，免悬浮窗权限）" else "关闭")
+    }
+
+    fun setFloatingKeyboard(on: Boolean, initialMod: String? = null) {
+        if (!on) {
+            VirtualKeyboardOverlayService.stop(context)
+            return
+        }
+        if (!VirtualKeyboardOverlayService.canDrawOverlays(context)) {
+            prompt = Prompt(
+                title = "开启独立进程悬浮键盘",
+                text = "如果你已激活 LSPosed，建议直接使用「游戏内虚拟键盘（Xposed 免权限）」，无需悬浮窗权限也不会被杀后台。\n\n若需要独立进程悬浮窗，可直接点「ROOT 一键授权」静默授予悬浮窗权限，或前往系统设置手动开启。",
+                confirm = "ROOT 一键授权",
+                onConfirm = {
+                    scope.launch {
+                        val granted = withContext(Dispatchers.IO) {
+                            VirtualKeyboardOverlayService.grantOverlayWithRoot(context)
+                        }
+                        if (granted) {
+                            VirtualKeyboardOverlayService.start(context, game, initialMod)
+                            notice = "已通过 ROOT 授权并开启独立悬浮键盘"
+                        } else {
+                            notice = "ROOT 授权未通过，已跳转系统悬浮窗设置"
+                            VirtualKeyboardOverlayService.requestOverlayPermission(context)
+                        }
+                    }
+                },
+                neutral = "系统设置开启",
+                onNeutral = { VirtualKeyboardOverlayService.requestOverlayPermission(context) },
+                dismiss = "取消",
+            )
+            return
+        }
+        VirtualKeyboardOverlayService.start(context, game, initialMod)
+    }
+
+    fun openMenu2d(name: String) = open(Screen.Menu2D(name))
+
     /** Serialize game commands with other preference writes, including repeated taps on the same key. */
     fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, defaults: Map<String, Int>, back: Boolean = false) {
         val reported = status.keys[mod.name]?.firstOrNull { it.section == key.section }?.current ?: -1
@@ -527,6 +622,11 @@ class AppState private constructor(private val context: Context) {
     fun setCameraFade(value: String) = savePreference("保存角色渐隐设置") { pkg -> Control.setCameraFade(pkg, value) }
     fun loadingFit(): String = Control.loadingFit(currentControl)
     fun setLoadingFit(value: String) = savePreference("保存加载图片比例") { pkg -> Control.setLoadingFit(pkg, value) }
+    fun textureResolution(): String = Control.textureResolution(currentControl)
+    fun setTextureResolution(value: String) = savePreference("保存 MOD 贴图分辨率") { pkg ->
+        Control.setTextureResolution(pkg, value)
+        AppLog.info(pkg, LOGGER, "texture-resolution $value")
+    }
     fun npcModels(): Boolean = currentControl.optBoolean("npcModels", false)
     fun setNpcModels(on: Boolean) = savePreference("保存") { pkg ->
         Control.setNpcModels(pkg, on)
@@ -749,23 +849,24 @@ class AppState private constructor(private val context: Context) {
         val activity = host.get() ?: return
         if (activity.page != pick || activity.isFinishing) return
         activity.finishConfirmedPick()
-        convertJob { log, use3dm ->
-            AppLog.info(game, LOGGER, "import ${pick.importedAs} → Mods/$name，角色 ${Characters.nameOf(id)}（$id）")
-            Importer.convert(Importer.commit(pending, modsRoot, name), id, modelsRoot, boneRoot, decoder, log, use3dm)
+        convertJob { log, use3dm, texRes ->
+            AppLog.info(game, LOGGER, "import ${pick.importedAs} → Mods/$name，角色 ${Characters.nameOf(id)}（$id），分辨率 $texRes")
+            Importer.convert(Importer.commit(pending, modsRoot, name), id, modelsRoot, boneRoot, decoder, log, use3dm, texRes)
         }
     }
     /** Re-conversion of an imported mod, for `id`. */
     fun convert(source: File, id: Int) {
-        convertJob { log, use3dm ->
-            AppLog.info(game, LOGGER, "convert ${source.name} → ${Characters.nameOf(id)}（$id）")
-            Importer.convert(source, id, modelsRoot, boneRoot, decoder, log, use3dm)
+        convertJob { log, use3dm, texRes ->
+            AppLog.info(game, LOGGER, "convert ${source.name} → ${Characters.nameOf(id)}（$id），分辨率 $texRes")
+            Importer.convert(source, id, modelsRoot, boneRoot, decoder, log, use3dm, texRes)
         }
     }
-    private fun convertJob(job: (StringBuilder, Boolean) -> Importer.Result) {
+    private fun convertJob(job: (StringBuilder, Boolean, String) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
+        val texRes = textureResolution()
         work("转换", "正在转换...", { log ->
             convertShared {
-                try { job(log, use3dm).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
+                try { job(log, use3dm, texRes).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
                 catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
             }
         }) { (r, others) ->
@@ -792,14 +893,15 @@ class AppState private constructor(private val context: Context) {
             title = "一键重新转换", text = "按角色重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
             onConfirm = {
                 val use3dm = !experiment("skip3dmConversion")
-                AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
+                val texRes = textureResolution()
+                AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes")
                 work("重新转换", "正在转换...", { _ ->
                     val failed = ArrayList<String>()
                     list.forEach { mod ->
                         val name = label(mod.name)
                         val log = StringBuilder()
                         try {
-                            val (_, notes) = convertShared { Importer.convert(mod.source, mod.id, modelsRoot, boneRoot, decoder, log, use3dm) }
+                            val (_, notes) = convertShared { Importer.convert(mod.source, mod.id, modelsRoot, boneRoot, decoder, log, use3dm, texRes) }
                             AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
                             for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
                         } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
@@ -877,10 +979,12 @@ class AppState private constructor(private val context: Context) {
     fun manualConvert(src: String, bones: String, id: Int, name: String, mapping: String, variants: Boolean) {
         val dest = File(modelsRoot, name)
         if (dest.exists()) { prompt = Prompt("错误", "输出目录已经存在，请换一个模型名：$dest"); return }
+        val texRes = textureResolution()
         work("手动转换", "正在转换...", { log ->
             val shared = sharedModels ?: configureShared()
             shared.convert {
-                val out = ModelConverter.convert(File(src), File(bones), dest, id, mapping, variants, decoder, log)
+                val opt = ModelConverter.Options().mapping(mapping).variants(variants).textureResolution(texRes)
+                val out = listOf(ModelConverter.convert(File(src), File(bones), dest, id, opt, decoder, log))
                 Pair(out, out.flatMap { shared.publish(it) })
             }
         }) { (out, failures) ->
@@ -1002,7 +1106,9 @@ class AppState private constructor(private val context: Context) {
     })
 
     // ---------------------------------------------------------------- background work, errors
-    private val decoder = ModelConverter.TextureDecoder { NativeBridge.decodeTexture(it) }
+    private val decoder: ModelConverter.TextureDecoder = ModelConverter.SizedTextureDecoder { image, maxSide ->
+        NativeBridge.decodeTexture(image, maxSide)
+    }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text
         scope.launch {

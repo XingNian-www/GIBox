@@ -17,20 +17,22 @@ final class ModConfig {
         File[] files = dir.listFiles(f -> f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".ini")
             && !f.getName().toLowerCase(Locale.ROOT).startsWith("disabled"));
         List<File> out = new ArrayList<>(); if (files != null) Collections.addAll(out, files);
-        out.sort(Comparator.comparing(File::getName)); return out;
+        out.sort(ORDER); return out;
     }
     static String source(File file) {
         try {
             if (file.length() > 4L * 1024 * 1024) throw new IllegalArgumentException("INI 文件过大：" + file);
-            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "");
+            // Each parser consumes exactly one leading BOM. Preserve all other characters.
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
         } catch (IOException e) { throw new IllegalArgumentException("无法读取 INI：" + file, e); }
     }
     static boolean geometry(File file) {
         boolean vertex = false, draw = false; String section = "";
-        for (String raw : source(file).split("\\r?\\n")) {
-            int comment = raw.indexOf(';'); String l = (comment < 0 ? raw : raw.substring(0, comment)).trim();
-            if (l.startsWith("[") && l.endsWith("]")) section = l.substring(1, l.length() - 1).toLowerCase(Locale.ROOT);
-            else if (section.startsWith("textureoverride") || section.startsWith("commandlist")) {
+        for (MigotoIni.Section block : MigotoIni.mod(source(file)).sections.values()) {
+            section = MigotoIni.lower(block.local);
+            if (!section.startsWith("textureoverride") && !section.startsWith("commandlist")) continue;
+            for (MigotoIni.Line line : block.lines) {
+                String l = line.raw;
                 if (INDEX.matcher(l).matches()) return true;
                 vertex |= VERTEX.matcher(l).matches(); draw |= DRAW.matcher(l).matches();
             }
@@ -92,17 +94,18 @@ final class ModConfig {
     static File find(File dir) { return choose(allInis(dir)); }
     static List<File> allInis(File dir) {
         if (!dir.isDirectory()) throw new IllegalArgumentException("不是文件夹：" + dir);
-        List<File> files = new ArrayList<>(), level = new ArrayList<>(Collections.singletonList(dir));
-        for (int depth = 0; depth <= 4 && !level.isEmpty(); depth++) {
-            List<File> next = new ArrayList<>();
-            for (File d : level) {
-                files.addAll(inis(d));
-                File[] children = d.listFiles(f -> f.isDirectory() && !f.getName().startsWith(".")
-                    && !f.getName().toLowerCase(Locale.ROOT).startsWith("disabled"));
-                if (children != null) Collections.addAll(next, children);
-            }
-            level = next;
-        }
+        List<File> files = new ArrayList<>();
+        collect(dir, files, 0);
         return files;
+    }
+    private static final Comparator<File> ORDER = Comparator.comparing((File f) -> MigotoIni.lower(f.getName())).thenComparing(File::getName);
+    private static void collect(File dir, List<File> files, int depth) {
+        files.addAll(inis(dir));
+        if (depth >= 4) return;
+        File[] children = dir.listFiles(f -> f.isDirectory() && !f.getName().startsWith(".")
+            && !MigotoIni.lower(f.getName()).startsWith("disabled"));
+        if (children == null) return;
+        Arrays.sort(children, ORDER);
+        for (File child : children) collect(child, files, depth+1);
     }
 }

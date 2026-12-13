@@ -133,6 +133,21 @@ public final class ConverterTest {
    ok(out.getFloat(0)==.75f&&out.getInt(16)==4&&out.getFloat(4)==.25f&&out.getInt(20)==2&&fallback.vertices==1&&fallback.associations==1,"experimental fallback preserves the relative supported associations");
    for(float invalid:new float[]{-1,Float.NaN,Float.POSITIVE_INFINITY}){boolean refused=false;try{fallback.apply(new float[]{1,invalid,0,0},new int[]{0,119,0,0},114,"Blend.buf",1);}catch(IllegalArgumentException ex){refused=true;}ok(refused,"fallback still rejects malformed weights");}
    boolean refused=false;try{fallback.apply(new float[]{1,1,0,0},new int[]{-1,119,0,0},114,"Blend.buf",1);}catch(IllegalArgumentException ex){refused=true;}ok(refused,"fallback must not hide negative indices");}
+  // A named skeleton can have a smaller palette than the source export.
+  {float[] w={.9626414f,.03720447f,1.5373579e-4f,4.3690116e-7f};int[] ids={0,4,11,31};
+   ok(ModelConverter.cleanWeights(w,ids,12)==1&&ids[3]==0&&w[3]==0,"Nicole Bang vertex 0: clear dangling slot");
+   ByteBuffer skin=b(32);ModelConverter.tidy(w,ids,skin);
+   ok(Math.abs(skin.getFloat(0)+skin.getFloat(4)+skin.getFloat(8)-1)<1e-6,"normalize retained weights");
+   float[] small={1,1.02e-5f,1.02e-5f,0};
+   ok(ModelConverter.cleanWeights(small,new int[]{0,11,31,0},12)==1&&small[1]>0&&small[2]==0,"keep small valid weights");
+   for(float[] invalidWeights:new float[][]{{1,0,1e-5f,1e-5f},{0,0,1e-10f,0}}){boolean failed=false;
+    try{ModelConverter.cleanWeights(invalidWeights,new int[]{0,1,31,32},12);}catch(IllegalArgumentException ex){failed=true;}
+    ok(failed,"missing weight limit applies to total fraction");}
+   ok(ModelConverter.drawCount(14604,5622,20172)==5568,"trim stale triangle count at EOF");
+   ok(ModelConverter.drawCount(3,-1,12)==9&&ModelConverter.drawCount(3,6,12)==6,"unchanged auto and explicit draws");
+   for(int[] a:new int[][]{{-1,3,3},{3,3,3},{0,6,3},{0,300,299},{0,301,300},{0,12000,11880},{0,2147483646,3}}){boolean failed=false;
+    try{ModelConverter.drawCount(a[0],a[1],a[2]);}catch(IllegalArgumentException ex){failed=true;}
+    ok(failed,"reject invalid or substantially oversized index range");}}
   // Lumine's Body contains 20 vertices with a fourth, tiny weight on index 114. Test the actual vertex-7891 values,
   // then both conversion paths: named skeleton index validation and synthetic minimum-bone count calculation.
   {float[] w={.5608007311820984f,.3355036675930023f,.1036955714225769f,5.960464477539063e-8f};int[] ids={1,0,2,114};ByteBuffer out=b(32);

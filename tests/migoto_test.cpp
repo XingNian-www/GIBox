@@ -299,8 +299,33 @@ static void rehearsal(){
   CHECK(!r.ok&&says(r,"绘制过程中修改了 CommandList\\Mods\\R\\r.ini\\Pick local $f"));}   // a local of a list the draws run
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
+static void menu2dCapture(){
+ // Guide overlay (RenderImage.ini / ps-t127 + x87/y87/z87/w87) and interactive clickable menu (ps-t100 + cursor click).
+ std::string guide="[Constants]\nglobal $show = 0\n[KeyToggle]\nkey = tab\ntype = toggle\n$show = 1\n"
+  "[Present]\nif $show == 1\n x87 = 0.4\n y87 = 0.5\n z87 = 0.3\n w87 = 0.25\n ps-t127 = ResourceMenuImg\n run = CustomShaderDraw2D\nendif\n"
+  "[CustomShaderDraw2D]\nblend = ADD SRC_ALPHA INV_SRC_ALPHA\ndraw = 4, 0\n[ResourceMenuImg]\nfilename = menu.dds\n";
+ {Engine e;e.captureQuads=true;e.load({{"Mods\\M\\RenderImage.ini",guide}});e.start();
+  e.host["window_width"]=1920;e.host["window_height"]=1080;
+  e.frame(0.0);CHECK(e.quads.empty());
+  e.globals["$\\mods\\m\\renderimage.ini\\show"].value=1.0f;
+  e.quads.clear();e.frame(0.02);CHECK_EQ(e.quads.size(),size_t(1));
+  CHECK(std::fabs(e.quads[0].x-0.3f)<1e-4f&&std::fabs(e.quads[0].y-0.25f)<1e-4f&&std::fabs(e.quads[0].w-0.4f)<1e-4f&&std::fabs(e.quads[0].h-0.5f)<1e-4f);
+  CHECK(e.quads[0].slot=="ps-t127"&&e.quads[0].texture.find("menuimg")!=std::string::npos);}
+ std::string interactive="[Constants]\nglobal $menu = 1\nglobal $slot = 0\nglobal $clicked = 0\n"
+  "[KeyClick]\nkey = VK_LBUTTON\ntype = hold\n$clicked = 1\n"
+  "[Present]\nif $menu == 1\n x87 = 0.2\n y87 = 0.1\n z87 = 0.1\n w87 = 0.1\n"
+  " if $clicked == 1 && cursor_x >= 0.1 && cursor_x <= 0.3 && cursor_y >= 0.1 && cursor_y <= 0.2\n  $slot = 7\n endif\n"
+  " ps-t100 = ResourceBtn\n run = CustomShaderBtn\nendif\n"
+  "[CustomShaderBtn]\ndraw = 4, 0\n[ResourceBtn]\nfilename = btn.dds\n";
+ {Engine e;e.captureQuads=true;e.load({{"Mods\\M\\Menu.ini",interactive}});e.start();
+  e.host["window_width"]=1920;e.host["window_height"]=1080;e.host["cursor_x"]=0.2f;e.host["cursor_y"]=0.15f;e.host["cursor_showing"]=1.0f;
+  e.frame(0.0);CHECK_EQ(e.quads.size(),size_t(1));CHECK_EQ(int(var(e,"$\\mods\\m\\menu.ini\\slot")),0);
+  e.keyDown("Key\\Mods\\M\\Menu.ini\\Click");e.quads.clear();e.frame(0.02);e.quads.clear();e.frame(0.04);
+  CHECK_EQ(int(var(e,"$\\mods\\m\\menu.ini\\slot")),7);
+  CHECK_EQ(e.quads.size(),size_t(1));CHECK(e.quads[0].slot=="ps-t100");}}
+
 int main(){
- expressions();namespaces();conditions();prePost();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();menu2dCapture();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

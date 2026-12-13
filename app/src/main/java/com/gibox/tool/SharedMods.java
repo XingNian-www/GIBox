@@ -62,7 +62,7 @@ public final class SharedMods {
         if(!failed.isEmpty())throw new IOException("同步 MOD 开关失败："+String.join("；",failed));
     }
     private static boolean payload(File dir){return new File(dir,"model.json").isFile()||new File(dir,"texture.json").isFile()||new File(dir,"loading.json").isFile();}
-    private static boolean runtime(String name){return name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
+    private static boolean runtime(String name){return name.equals("morph-input.json")||name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
     private static void copy(File from,File to,boolean payloadOnly)throws Exception{
         Json.check(!Files.isSymbolicLink(from.toPath()),"转换目录不能包含符号链接："+from);
         if(from.isDirectory()){Files.createDirectories(to.toPath());File[] list=from.listFiles();if(list==null)throw new IOException("无法读取 "+from);for(File child:list)if(!payloadOnly||!runtime(child.getName()))copy(child,new File(to,child.getName()),payloadOnly);}

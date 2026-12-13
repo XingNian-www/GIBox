@@ -27,6 +27,7 @@ int main(int argc,char**argv){
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
+ if(argc==3&&std::string(argv[1])=="--menu2d"){std::cout<<menu2dJson(text(argv[2]))<<"\n";return 0;}
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
  if(argc==2){std::string p=argv[1];auto m=loadModelFile(p);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
   for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());}
@@ -155,6 +156,12 @@ int main(int argc,char**argv){
   assert(s1.w==2&&s1.h==1&&s1.pixels.size()==8);for(unsigned i=0;i<2;i++)for(unsigned c=0;c<4;c++){unsigned sum=0;for(unsigned y=0;y<2;y++)for(unsigned x=0;x<2;x++)sum+=big.pixels[((y*5)+i*2+x)*4+c];assert(s1.pixels[i*4+c]==uint8_t(sum/4));}
   auto same=shrinkTexture(big,8);assert(same.w==5&&same.h==3&&same.pixels==big.pixels);
   Texture tall{2,2048,Bytes(2*2048*4,9)};auto s2=shrinkTexture(tall,1024);assert(s2.w==1&&s2.h==1024&&s2.pixels==Bytes(1024*4,9));}
+ // Proportional area-averaged resizeTexture preserves aspect ratio for non-power-of-two sizes and uses exact 2x2 halving for octaves.
+ {Texture npot{300,200,Bytes(300*200*4)};for(size_t i=0;i<npot.pixels.size();i+=4){npot.pixels[i]=40;npot.pixels[i+1]=120;npot.pixels[i+2]=200;npot.pixels[i+3]=255;}
+  auto r1=resizeTexture(npot,200);assert(r1.w==200&&r1.h==133&&r1.pixels.size()==200*133*4);
+  assert(r1.pixels[0]==40&&r1.pixels[1]==120&&r1.pixels[2]==200&&r1.pixels[3]==255);
+  auto r2=resizeTexture(npot,512);assert(r2.w==300&&r2.h==200&&r2.pixels==npot.pixels);
+  Texture oct{64,32,Bytes(64*32*4,80)};auto r3=resizeTexture(oct,16);assert(r3.w==16&&r3.h==8&&r3.pixels==Bytes(16*8*4,80));}
  Fingerprint t{"Body","Avatar_Body_LOD1",23521,3,142},live{"Body","avatar_body (Clone)",23521,3,142};assert(matches(t,live)&&fingerprintOf(JsonParser(fingerprintJson(t)).parse()).mesh==t.mesh);
  assert(lowerLod("Body_LOD3")&&lowerLod("body_lod1 (Clone)")&&lowerLod("Body_LOD12 Instance")&&!lowerLod("Body")&&!lowerLod("Body_LOD0")&&!lowerLod("Body_LOD")&&!lowerLod("Body_LODx")&&!lowerLod("Lod1_Body"));
  live.mesh="avatar_body Instance";assert(matches(t,live));live.vertices++;assert(!matches(t,live));live.vertices--;live.mesh="Avatar_Face";assert(!matches(t,live));
@@ -182,6 +189,15 @@ int main(int argc,char**argv){
   m=mergeDraws({{6,3},{0,3}},{a,a},true);assert(m.size()==1&&joinedIndices(idx,m[0])==fixture::words32({6,7,8,0,1,2}));   // draw order, not buffer order
   m=mergeDraws({{0,0},{3,3}},{a,a},true);assert(m.size()==1&&m[0].ranges.size()==1&&m[0].ranges[0].start==3&&m[0].count==3);
   activeDraws({{{0,3},a,mid}},Assignment{{"$mid",0}},subs,rows);m=mergeDraws(subs,rows,true);assert(m.size()==1&&m[0].count==0&&joinedIndices(idx,m[0]).empty());   // nothing drawn
+  // Compact `when` formats: negated `deny` tuples and DNF `clauses` (including >16 vars up to 32).
+  {Variants vs;for(int i=0;i<20;i++)vs.vars.push_back({"$v"+std::to_string(i),{0,1,2,3}});
+   When wDeny=whenOf(JsonParser("{\"vars\":[\"$v0\",\"$v1\"],\"deny\":[[0,0],[1,2]]}").parse(),vs,"deny-test");
+   assert(wDeny.negate&&!drawn(wDeny,{{"$v0",0},{"$v1",0}})&&!drawn(wDeny,{{"$v0",1},{"$v1",2}})&&drawn(wDeny,{{"$v0",0},{"$v1",1}})&&drawn(wDeny,{{"$v0",3},{"$v1",3}}));
+   When wClauses=whenOf(JsonParser("{\"clauses\":[{\"$v0\":[1],\"$v1\":[0,2]},{\"$v19\":[3]}]}").parse(),vs,"clauses-test");
+   assert(wClauses.clauses.size()==2&&drawn(wClauses,{{"$v0",1},{"$v1",2},{"$v19",0}})&&drawn(wClauses,{{"$v0",0},{"$v1",0},{"$v19",3}})&&!drawn(wClauses,{{"$v0",1},{"$v1",1},{"$v19",0}}));
+   rejects([&]{whenOf(JsonParser("{\"clauses\":[{\"$nope\":[0]}]}").parse(),vs,"bad-var");});
+   rejects([&]{whenOf(JsonParser("{\"clauses\":[{\"$v0\":[99]}]}").parse(),vs,"bad-val");});
+  }
   rejects([&]{joinedIndices(idx,MergedDraw{a,{{9,6}},6});});rejects([&]{mergeDraws({{0,3}},{},true);});}
  // Texture swaps ("textures"): a material of its own onto a game renderer; always among the materials an assignment needs.
  {auto swaps=[](const std::string& list){return [list](Spec& x){x.textures=true;x.extraMaterials=1;x.edit=[list](std::string& j){replaceIn(j,",\"parts\":[",",\"textures\":"+list+",\"parts\":[");};};};
@@ -340,6 +356,43 @@ int main(int argc,char**argv){
   assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);
   assert(abi::at(abi::filterMesh)==uintptr_t(abi::filterMesh)&&std::string(abi::loadingChecks[0].hex)==cnLoading);}
+
+ // menu2dJson: autoOpen guide overlay, interactive click mutation, and key dispatch.
+ {std::string ini="[Constants]\nglobal $menu = 0\nglobal $outfit = 0\nglobal $click = 0\n"
+   "[KeyMenu]\nkey = tab\ntype = toggle\n$menu = 1\n"
+   "[KeyClick]\nkey = VK_LBUTTON\ntype = hold\n$click = 1\n"
+   "[Present]\nif $menu == 1\n x87 = 0.25\n y87 = 0.25\n z87 = 0.1\n w87 = 0.1\n"
+   " if $click == 1 && cursor_x >= 0.1 && cursor_x <= 0.35 && cursor_y >= 0.1 && cursor_y <= 0.35\n  $outfit = 3\n endif\n"
+   " ps-t100 = ResourcePanel\n run = CustomShaderPanel\nendif\n"
+   "[CustomShaderPanel]\ndraw = 4, 0\n[ResourcePanel]\nfilename = panel.dds\n";
+  std::string req="{\"main\":\"m\",\"width\":1920,\"height\":1080,\"autoOpen\":true,\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}";
+  std::string r1=menu2dJson(req);
+  assert(r1.find("\"ok\":true")!=std::string::npos&&r1.find("\"quads\":[{")!=std::string::npos&&r1.find("\"slot\":\"ps-t100\"")!=std::string::npos);
+  std::string req2="{\"main\":\"m\",\"width\":1920,\"height\":1080,\"vars\":{\"$menu\":1},\"actions\":[{\"type\":\"click\",\"x\":0.2,\"y\":0.2}],\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}";
+  std::string r2=menu2dJson(req2);
+  assert(r2.find("\"ok\":true")!=std::string::npos&&r2.find("\"$outfit\":3")!=std::string::npos);}
+ // The menu hotkey takes effect after Present pre. The next frame has two layers and no explicit clears.
+ {std::string ini="[Constants]\nglobal $open = 0\n[KeyShowMenu]\nkey = M\ntype = toggle\n$open = 1\n"
+   "[Present]\nif $open\nx87 = 0.5\ny87 = 0.25\nps-t100 = ResourceA\nrun = CustomShaderA\n"
+   "x88 = 0.125\ny88 = 0.5\nz88 = 0.25\nps-t127 = ResourceB\nrun = CustomShaderB\nendif\n"
+   "[CustomShaderA]\ndraw = 4,0\n[CustomShaderB]\ndraw = 4,0\n[ResourceA]\nfilename = a.dds\n[ResourceB]\nfilename = b.dds\n";
+  auto result=JsonParser(menu2dJson("{\"autoOpen\":true,\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}")).parse();
+  auto& q=result.at("quads").array;assert(q.size()==2 && q[0].at("slot").string=="ps-t100" && q[1].at("slot").string=="ps-t127");
+  assert(q[1].at("w").number==0.125 && q[1].at("x").number==0.25);}
+ // One live game session keeps toggle saves and run-list state even when a frame is fully hidden.
+ {std::string ini="[Constants]\nglobal $panel = 0\nglobal $active\n[KeyX]\nkey = P\ncondition = $active\ntype = toggle\n$panel = 1\n"
+   "[KeyY]\nkey = Y\nrun = CommandListOuter\n[CommandListOuter]\nrun = CommandListInner\n[CommandListInner]\n$panel = 1 - $panel\n"
+   "[Present]\npost $active = 0\nif $panel\nx87 = 0.4\ny87 = 0.5\nps-t127 = ResourceGuide\nrun = CustomShaderGuide\nendif\n"
+   "[CustomShaderGuide]\ndraw = 4,0\n[ResourceGuide]\nfilename = guide.dds\n";
+  auto press=[&](std::string key,int visible){
+   std::string req="{\"keyboardSession\":\"game-a\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}],\"actions\":[{\"type\":\"key\",\"section\":"+quote("Key\\m\\"+key)+"}]}";
+   auto result=JsonParser(menu2dJson(req)).parse();assert(result.at("ok").boolean && result.at("quads").array.size()==size_t(visible));};
+  press("X",1);press("X",0);press("X",1);press("X",0);press("Y",1);press("Y",0);}
+ // Active draws > 64 (up to 256) merge into <= 64 submeshes when consecutive material+slot match.
+ {std::vector<DrawSpec> draws;for(int i=0;i<90;i++){DrawSpec d;d.sub={uint32_t(i*3),3};d.row={"Material"+std::to_string(i/30),unsigned(i/30)};draws.push_back(d);}
+  std::vector<Submesh> subs;std::vector<Material> rows;
+  activeDraws(draws,{},subs,rows);assert(subs.size()==90);
+  auto merged=mergeDraws(subs,rows,true);assert(merged.size()==3&&merged[0].count==90&&merged[1].count==90&&merged[2].count==90);}
 
  std::cout<<"Native core: PASS (global client build table selected by Build ID; GIBox model format: manifest, model.bin views, CRC-32, value/range/reference checks, variants, on-demand textures, learned.json, skeleton.json; bones, JSON, ELF notes, DDS, targets)\n";
 }

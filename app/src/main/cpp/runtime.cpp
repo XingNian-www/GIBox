@@ -4,6 +4,7 @@
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
 #include "model.hpp"
+#include "morph.hpp"
 #include "loading_images.hpp"
 #include "logfmt.hpp"
 #include "texture_diag.hpp"
@@ -204,7 +205,8 @@ struct Runtime::Impl {
 
  // ---- shared with the worker (guarded by sm)
  std::mutex sm;std::optional<ControlState> pendingControl;std::string controlError;std::vector<ModelInfo> scanned;bool scannedFresh=false;
- struct LoadResult {std::string generation,error;std::shared_ptr<ModelFile> data;uint64_t bytes=0;};
+ struct LoadResult {std::string generation,error;std::shared_ptr<ModelFile> data;uint64_t bytes=0;
+  std::unique_ptr<MorphRun> morph;std::string morphError;};
  // Textures read later for a built set (variant switch): path|generation, and the materials now holding pixels.
  struct AnimationResult {std::string path,generation,error;uint64_t token=0,us=0;size_t index=0;std::shared_ptr<ModelFile> data;};std::deque<AnimationResult> animationResults;
  struct TextureResult {std::string path,generation,error;std::map<std::string,MaterialFile> materials;};std::deque<TextureResult> textureResults;std::set<std::string> textureInflight;
@@ -218,6 +220,7 @@ struct Runtime::Impl {
  struct MatTex {bool original=true;Ptr main=0,light=0,normal=0;};
  struct BuiltPart {std::string name,avatar;Ptr mesh=0;Fingerprint target;std::vector<std::string> bones;Bytes indices;std::vector<DrawSpec> draws;std::vector<MergedDraw> subs;std::vector<Material> rows;  // all draws; the submeshes in effect, and the material row of each
   Ptr animationOwner=0;Ptr originMesh=0,originMaterials=0;RestoreBackup* backup=nullptr;
+  uint64_t morphRevision=0;  // last applied revision on this clone, including an independently built LOD
   Owned dynamicRoots;std::map<std::string,Ptr> dynamicArrays;std::string dynamicShape;std::vector<int> boneMapping,targetParents;Bytes targetBinds;
   size_t index=0;bool lod=false,npc=false;  // the model part it builds; lod: built on a lower-LOD renderer whose bone list differs from the full mesh's
   int bindable=-1;};  // last incoming bone-name hash count compatibility, for log suppression; origin pair pinned by the set
@@ -228,6 +231,7 @@ struct Runtime::Impl {
  struct LogicRun {std::unique_ptr<LogicDriver> driver;bool failed=false,fresh=false,noted=false;uint64_t misses=0,lastStats=0;unsigned missLines=0;std::string missLogged;std::map<std::string,int> pushed;Assignment want;bool persistDue=false;uint64_t persistAt=0,persistSaves=0;};   // want: the outfit it picked (applyVariant may wait for textures)
  uint64_t animationToken=0;
  struct Set:Owned {std::vector<SceneTarget> sceneTargets;bool lost=false;std::string name,path,generation,outfit;unsigned id=0;std::shared_ptr<ModelFile> data;std::vector<Fingerprint> targets;std::vector<BuiltPart> parts;std::map<std::string,MatTex> textures;std::map<std::string,MaterialFile> mats;std::string meshKey;AnimationRun animation;uint64_t blobSize=0;std::string fileGeneration,textureWait;Variants variants;bool originalMaterials=false,built=false,mergeDraws=true;std::vector<TextureSwap> swaps;LogicSpec logicSpec;LogicRun logic;Assignment assignment;uint64_t used=0,bytes=0;
+  std::unique_ptr<MorphRun> morph;uint64_t nextMorph=0;std::optional<uint32_t> morphFrame;
   std::vector<std::unique_ptr<BuiltPart>> lods;std::set<std::pair<Ptr,Ptr>> lodWanted;std::set<std::string> lodFailed;};  // bytes: estimated memory of the built set; lods: parts built on lower-LOD renderers with other bone lists (lodWanted: renderer, native waiting for one)
  // source: for a renderer the game created from one of ours (adopted), the renderer whose material clones it shows.
  struct Attachment:Owned {Ptr renderer=0,native=0,original=0,originalMaterials=0,source=0;Set* set=nullptr;RestoreBackup* backup=nullptr;size_t part=0;BuiltPart* built=nullptr;bool adopted=false;std::map<std::string,Ptr> clones;std::string restoreError;
@@ -370,6 +374,11 @@ struct Runtime::Impl {
    LoadResult r;r.generation=m.generation;
    try{auto bin=m.path+"/model.bin";auto stamp=stampOf(bin);bool known=false;{std::lock_guard<std::mutex> l(sm);auto c=verifiedBins.find(bin);known=c!=verifiedBins.end()&&c->second==stamp;}
     r.data=loadModel(m,chosen,!known);r.bytes=loadedBytes(*r.data);
+    // Optional, parsed off the game thread. FrameLoop owns its own changing topology.
+    if(!r.data->animation.present())try{
+     auto run=std::make_unique<MorphRun>();
+     if(run->load(m.path,*r.data)){r.bytes+=run->bytes();r.morph=std::move(run);}
+    }catch(const std::exception& ex){r.morphError=ex.what();}
     if(!known){std::lock_guard<std::mutex> l(sm);verifiedBins[bin]=stamp;verifiedDirty=true;}}
    catch(const std::exception& ex){r.error=ex.what();}
    std::lock_guard<std::mutex> l(sm);loaded[m.path]=std::move(r);inflight.erase(key);urgentLoads.erase(key);};
@@ -2276,18 +2285,59 @@ struct Runtime::Impl {
   if(d.stats.misses>L.misses){L.misses=d.stats.misses;if(d.miss!=L.missLogged&&L.missLines<=8){L.missLogged=d.miss;
     log("logic-miss",s.name+(++L.missLines>8?"：还有选择与预先转换的内容不符，不再逐条记录（计入统计）":"：绘制段选中的内容没有预先转换的对应项，保持 "+shownText(s)+"。"+d.miss));}}
   return changed?d.frame():-1;}
+ // Only write the GIBox clone the renderer is actually displaying, never the game mesh.
+ void uploadMorph(Set& s,BuiltPart& bp,const MorphFrame& f){
+  Ptr mesh=bp.mesh;
+  require(mesh!=bp.originMesh&&(!bp.backup||mesh!=bp.backup->mesh),"形变网格不是独立副本");
+  Ptr data=load<Ptr>(load<Ptr>(mesh+0x10)+0x48);require(data!=0,"形变网格已失效");
+  unsigned n=load<uint32_t>(data+0x74);
+  require(n&&f.positions.size()==size_t(n)*12&&f.normals.size()==size_t(n)*12&&
+          (f.tangents.empty()||f.tangents.size()==size_t(n)*16),"形变顶点布局已改变");
+  if(!bp.morphRevision)e.action(abi::meshDynamic,mesh);
+  const auto& cls=arrayClasses;
+  Ptr pos=animationArray(bp,"pos",cls.v3,f.positions.data(),n,12);
+  Ptr norm=animationArray(bp,"norm",cls.v3,f.normals.data(),n,12);
+  Ptr tangent=f.tangents.empty()?0:animationArray(bp,".tangents",cls.v4,f.tangents.data(),n,16);
+  if(!bp.morphRevision)s.bytes+=f.positions.size()+f.normals.size()+f.tangents.size();
+  e.set(abi::setPositions,mesh,pos);e.set(abi::setNormals,mesh,norm);
+  if(tangent)e.set(abi::setTangents,mesh,tangent);
+  e.action(abi::meshFinish,mesh);e.op(abi::meshUpload,mesh,0);bp.morphRevision=f.revision;
+ }
+ void morphTick(Set& s,uint32_t frame,uint64_t now){
+  if(!s.morph||s.lost||now<s.nextMorph||s.morphFrame==frame)return;
+  s.morphFrame=frame;
+  try{
+   auto begin=std::chrono::steady_clock::now();bool evaluated=false;
+   for(auto& kv:attachments){auto& a=*kv.second;
+    if(a.set!=&s||!alive(a.renderer)||load<Ptr>(a.renderer+0x10)!=a.native)continue;
+    auto& bp=partOf(a);if(!alive(bp.mesh)||bp.mesh==a.original)continue;
+    for(auto& f:s.morph->frames())if(f.part==bp.index){
+     if(evaluated&&bp.morphRevision==f.revision)break;
+     if(meshGet(a.renderer)!=bp.mesh)break;
+     if(!evaluated){s.morph->setVariants(s.assignment);s.morph->update(now);evaluated=true;}
+     // Shared meshes upload once. A new LOD also gets the last unchanged result.
+     if(bp.morphRevision!=f.revision)uploadMorph(s,bp,f);
+     break;
+    }
+   }
+   // Throttle costly blends/uploads, using elapsed time rather than skipped frame counts.
+   auto us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count();
+   s.nextMorph=now+std::clamp<uint64_t>(uint64_t(us)/200,15,100);
+  }catch(const std::exception& ex){s.morph.reset();log("morph-error",s.name+"：已停止形变："+ex.what());}
+ }
  void animationTick(uint64_t now){if(inTick||!ctl.enabled)return;bool any=false;
-  for(auto& s:sets)any|=s->built&&wantedSet(*s)&&((animated(*s)&&s->animation.ready&&!s->animation.stopped)||(!animated(*s)&&(s->logic.driver||(ctl.exp.logicCore&&s->logicSpec.present()&&!s->logic.failed))));
+  for(auto& s:sets)any|=s->built&&wantedSet(*s)&&((animated(*s)&&s->animation.ready&&!s->animation.stopped)||(!animated(*s)&&(s->morph||s->logic.driver||(ctl.exp.logicCore&&s->logicSpec.present()&&!s->logic.failed))));
   if(!any)return;
   inTick=true;
   try{uint32_t frame=uint32_t(e.call<int32_t>(abi::frameCount,Ptr(0)));bool debug=logLevel.load(std::memory_order_relaxed)==int(Level::Debug);
    for(auto& ptr:sets){auto& s=*ptr;auto& a=s.animation;if(!s.built||!wantedSet(s))continue;
-    // An outfit model: the logic picks the converted outfit; nothing else runs per frame.
-    if(!animated(s)){logicSwitch(s);if(!s.logic.driver)continue;
+    // Fixed topology: apply the current outfit to ShapeKeys after logic selection.
+    if(!animated(s)){logicSwitch(s);if(s.logic.driver){
      try{int next=logicStep(s,frame,now);if(next>=0){s.logic.want=pick(s.variants,s.logicSpec.assignments[size_t(next)]);if(s.logic.want!=s.assignment){applyVariant(s,s.logic.want);if(debug)log("logic-outfit",s.name+"：引擎帧 "+std::to_string(frame)+"，"+choiceText(s,next));}}
       if(debug&&now>=s.logic.lastStats+5000){auto& st=s.logic.driver->stats;log("logic-stats",s.name+"："+shownText(s)+"，Present "+std::to_string(st.presents)+" 次，切换 "+std::to_string(st.changes)+" 次，未匹配 "+std::to_string(st.misses)+" 次，逻辑平均 "+std::to_string(st.presents?st.stepUs/st.presents:0)+" us，最长 "+std::to_string(st.maxStepUs)+" us");s.logic.lastStats=now;}}
      catch(const std::exception& ex){s.logic.failed=true;stopLogic(s,"logic-error",ex.what());}
-     continue;}
+     }
+     morphTick(s,frame,now);continue;}
     if(!a.ready||a.stopped)continue;
     try{logicSwitch(s);bool changed=false;size_t next=a.loop.current;
      if(s.logic.driver){try{int f=logicStep(s,frame,now);if(f>=0){changed=true;next=size_t(f);}}
@@ -2301,10 +2351,14 @@ struct Runtime::Impl {
   }catch(const std::exception& ex){for(auto& s:sets)if(s->animation.ready&&!s->animation.stopped){s->animation.stopped=true;s->animation.error=ex.what();log("animation-error",s->name+"：读取引擎帧计数失败："+ex.what());}}
   inTick=false;
  }
- void freeAnimation(Set& s){for(auto& part:s.parts)freeOwned(part.dynamicRoots);}
+ void freeAnimation(Set& s){for(auto& part:s.parts)freeOwned(part.dynamicRoots);
+  for(auto& part:s.lods)freeOwned(part->dynamicRoots);}
 
  Set* startSet(const ModelInfo& m,LoadResult& res,const std::vector<Fingerprint>& targets,uint64_t now){
   auto s=std::make_unique<Set>();s->name=m.name;s->path=m.path;s->generation=m.generation;s->id=m.id;s->sceneTargets=m.sceneTargets;s->outfit=modelOutfit(m);s->data=res.data;s->targets=targets;s->variants=res.data->variants;s->originalMaterials=res.data->originalMaterials;
+  if(!res.morphError.empty())log("morph-error",m.name+"：形变加载失败，使用基础模型："+res.morphError);
+  if(res.morph){s->morph=std::move(res.morph);s->bytes+=s->morph->bytes();
+   log("morph-ready",m.name+"：已加载形变部件 "+std::to_string(s->morph->frames().size())+" 个");}
   // Estimated memory once built: vertex arrays and the clone's skin, indices (ours and the engine's), RGBA textures.
   for(auto& p:res.data->parts){s->bytes+=uint64_t(p.geo.n)*(12+12+8+32+32);for(auto& c:p.channels)s->bytes+=c.second.size();s->bytes+=uint64_t(p.geo.ni)*8;}
   if(res.data->animation.present()){auto& a=s->animation;a.loop=FrameLoop(res.data->animation);a.mode=ctl.exp.animationMode;a.token=++animationToken;a.started=now;a.cpu.resize(a.loop.spec.frames.size());a.meshes.resize(a.cpu.size());a.owned.resize(res.data->parts.size());a.back.resize(res.data->parts.size());a.cpu[0]=res.data;}

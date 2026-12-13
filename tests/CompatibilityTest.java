@@ -3,6 +3,7 @@ package com.gibox.tool;
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
 
@@ -449,12 +450,407 @@ public final class CompatibilityTest {
         ok(special.equals(Arrays.asList(
             Json.of("file",0,"section","KeyLook","type","cycle","bind",Arrays.asList("1"),"presets",Arrays.asList(
                 Json.of("values",Json.of("$a","0","$b","1"),"special",false),Json.of("values",Json.of("$a","1"),"special",true),
-                Json.of("values",Json.of("$b","1"),"special",true),Json.of("values",Json.of("$a","2"),"special",false))),
+                Json.of("values",Json.of("$b","1"),"special",true),Json.of("values",Json.of("$a","2","$b","1"),"special",true))),
             Json.of("file",0,"section","KeyExpr","type","activate","bind",Arrays.asList("2"),"presets",Arrays.asList(Json.of("values",empty,"special",true))))),"cycle presets by position, special ones: "+special);
+    }
+    private static void write(File f,byte[] data)throws Exception{f.getParentFile().mkdirs();Files.write(f.toPath(),data);}
+    /** Tier 1 compatibility & 2D menu packaging: multi-[Constants], elif, DRAW_TYPE, filter_index/vb0,
+     *  multi-level Resource = ref Resource, ORFix 3-slot fallback, coupled [Key*] bundling + per-draw grouping,
+     *  multi-scope layout(), >64 active draws merging to <=64 submeshes, and menu2d/ export. */
+    static void tier1AndMenu2d(File base)throws Exception{
+        // 1) Multi-[Constants], elif, DRAW_TYPE == 1, filter_index + vb0, multi-level ref, ORFix nameless 3-slot,
+        //    80 active draws merging into 2 submeshes, plus embedded 2D menu packaging.
+        File es=new File(base,"tier1-escoffier");
+        byte[] pos=new byte[40*6],blend=new byte[32*6],tex=new byte[20*6],ib=new byte[4*3*80];
+        ByteBuffer pb=ByteBuffer.wrap(pos).order(ByteOrder.LITTLE_ENDIAN),bl=ByteBuffer.wrap(blend).order(ByteOrder.LITTLE_ENDIAN),ix=ByteBuffer.wrap(ib).order(ByteOrder.LITTLE_ENDIAN);
+        for(int i=0;i<6;i++){pb.putFloat(i*40,i);pb.putFloat(i*40+12,1);bl.putFloat(i*32,1);}
+        for(int i=0;i<80;i++){ix.putInt(i*12,0);ix.putInt(i*12+4,1);ix.putInt(i*12+8,2);}
+        write(new File(es,"BodyPos.buf"),pos);write(new File(es,"BodyBlend.buf"),blend);write(new File(es,"BodyTex.buf"),tex);write(new File(es,"BodyIB.buf"),ib);
+        byte[] dds=new byte[128];dds[0]='D';dds[1]='D';dds[2]='S';dds[3]=' ';
+        write(new File(es,"tex0.dds"),dds);write(new File(es,"tex1.dds"),dds);write(new File(es,"tex2.dds"),dds);write(new File(es,"menu_btn.dds"),dds);
+        StringBuilder draws=new StringBuilder();
+        for(int i=0;i<80;i++)draws.append("drawindexed = 3, ").append(i*3).append(", 0\n");
+        write(new File(es,"Mod.ini"),(
+            "[Constants]\nglobal $style = 0\nglobal $mx = 0.15\n"
+            +"[Constants]\nglobal $open = 1\n"
+            +"[Present]\nif $mx < 0\n $mx = 0\nelif $mx > 1\n $mx = 1\nendif\n"
+            +"if $open == 1\n x87 = 0.2\n y87 = 0.2\n z87 = 0.1\n w87 = 0.1\n ps-t100 = ResourceMenuBtn\n run = CustomShaderMenu\nendif\n"
+            +"[CustomShaderMenu]\ndraw = 4, 0\n"
+            +"[ResourceMenuBtn]\nfilename = menu_btn.dds\n"
+            +"[ResourceSlot0]\n[ResourceSlot1]\n[ResourceSlot2]\n"
+            +"[ResourceRes0]\n[ResourceRes1]\n[ResourceRes2]\n"
+            +"[CommandListLoadRes]\nResourceRes0 = ref ResourceTex0\nResourceRes1 = ref ResourceTex1\nResourceRes2 = ref ResourceTex2\n"
+            +"[CommandListBindTex]\nrun = CommandListLoadRes\nResourceSlot0 = ref ResourceRes0\nResourceSlot1 = ref ResourceRes1\nResourceSlot2 = ref ResourceRes2\n"
+            +"ps-t0 = ref ResourceSlot0\nps-t1 = ref ResourceSlot1\nps-t2 = ref ResourceSlot2\nrun = CommandList\\global\\ORFix\\ORFix\n"
+            +"[TextureOverrideBodyVertexLimitRaise]\nhash = 11110001\nfilter_index = 3000\n"
+            +"[TextureOverrideBodyPosition]\nhash = 11110002\nif DRAW_TYPE == 1\n vb0 = ResourcePos\nendif\n"
+            +"[TextureOverrideBodyBlend]\nhash = 11110003\nvb1 = ResourceBlend\n"
+            +"[TextureOverrideBodyTexcoord]\nhash = 11110004\nif vb0 == 3000\n vb1 = ResourceTex\nendif\n"
+            +"[TextureOverrideBodyA]\nhash = 22220001\nmatch_first_index = 0\nif vb0 == 3000\n ib = ResourceIB\n run = CommandListBindTex\n"
+            +" if $style == 0\n"+draws+" elif $style == 1\n  drawindexed = 3, 0, 0\n endif\nendif\n"
+            +"[ResourcePos]\ntype = Buffer\nstride = 40\nfilename = BodyPos.buf\n"
+            +"[ResourceBlend]\ntype = Buffer\nstride = 32\nfilename = BodyBlend.buf\n"
+            +"[ResourceTex]\ntype = Buffer\nstride = 20\nfilename = BodyTex.buf\n"
+            +"[ResourceIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = BodyIB.buf\n"
+            +"[ResourceTex0]\nfilename = tex0.dds\n[ResourceTex1]\nfilename = tex1.dds\n[ResourceTex2]\nfilename = tex2.dds\n"
+        ).getBytes(StandardCharsets.UTF_8));
+        File esOut=new File(base,"tier1-escoffier-out");StringBuilder log=new StringBuilder();
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true).fallback("Body");
+        ModelConverter.convert(es,null,esOut,10000049,opt,CompatDecoder::decode,log);
+        ModelManifest m=ModelManifest.read(esOut);
+        ok(m.hasMenu2d&&new File(esOut,"menu2d/menu.json").isFile(),"tier1 2D menu packaged: "+log);
+        ok(m.vars.containsKey("$style")&&m.vars.get("$style").equals(Arrays.asList(0,1)),"tier1 elif variant: "+m.vars);
+        ok(log.toString().contains("已合并重复 Constants 段")&&log.toString().contains("已按 ORFix 识别贴图"),"tier1 log: "+log);
+
+        // 2) Coupled [Key*] cycle bundling + per-draw grouping (>16 raw vars & >4096 section product) + multi-scope layout().
+        File od=new File(base,"tier1-odette");
+        write(new File(od,"BodyPos.buf"),pos);write(new File(od,"BodyBlend.buf"),blend);write(new File(od,"BodyTex.buf"),tex);write(new File(od,"BodyIB.buf"),ib);
+        write(new File(od,"HairPos.buf"),pos);write(new File(od,"HairBlend.buf"),blend);write(new File(od,"HairTex.buf"),tex);write(new File(od,"HairIB.buf"),ib);
+        write(new File(od,"BodyDiffuse.dds"),dds);write(new File(od,"menu.dds"),dds);
+        StringBuilder odIni=new StringBuilder("[Constants]\n");
+        for(int k=0;k<7;k++){odIni.append("global persist $a").append(k).append(" = 0\nglobal persist $b").append(k).append(" = 0\nglobal persist $c").append(k).append(" = 1\n");}
+        for(int k=0;k<7;k++){
+            odIni.append("[KeySwap").append(k).append("]\nkey = ").append(k+1).append("\ntype = cycle\n")
+                .append("$a").append(k).append(" = 0,1,2,3\n$b").append(k).append(" = 0,1,0,1\n$c").append(k).append(" = 1,0,1,0\n");
+        }
+        odIni.append("[TextureOverrideBodyPosition]\nhash = 33330001\nvb0 = ResourceBodyPos\n")
+            .append("[TextureOverrideBodyBlend]\nhash = 33330002\nvb1 = ResourceBodyBlend\n")
+            .append("[TextureOverrideBodyTexcoord]\nhash = 33330003\nvb1 = ResourceBodyTex\n")
+            .append("[TextureOverrideHairPosition]\nhash = 44440001\nvb0 = ResourceHairPos\n")
+            .append("[TextureOverrideHairBlend]\nhash = 44440002\nvb1 = ResourceHairBlend\n")
+            .append("[TextureOverrideHairTexcoord]\nhash = 44440003\nvb1 = ResourceHairTex\n")
+            .append("[TextureOverrideBodyA]\nhash = 55550001\nmatch_first_index = 0\nib = ResourceBodyIB\nps-t0 = ResourceBodyDiffuse\n");
+        for(int k=0;k<7;k++){
+            odIni.append("if $a").append(k).append(" == 0 || $a").append(k).append(" == 2\n drawindexed = 3, ").append(k*3).append(", 0\nelif $b").append(k).append(" == 1 && $c").append(k).append(" == 0\n drawindexed = 3, ").append((k+10)*3).append(", 0\nendif\n");
+        }
+        odIni.append("[TextureOverrideHairA]\nhash = 66660001\nmatch_first_index = 0\nib = ResourceHairIB\nps-t0 = ResourceBodyDiffuse\ndrawindexed = 3, 0, 0\n")
+            .append("[ResourceBodyPos]\ntype = Buffer\nstride = 40\nfilename = BodyPos.buf\n")
+            .append("[ResourceBodyBlend]\ntype = Buffer\nstride = 32\nfilename = BodyBlend.buf\n")
+            .append("[ResourceBodyTex]\ntype = Buffer\nstride = 20\nfilename = BodyTex.buf\n")
+            .append("[ResourceBodyIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = BodyIB.buf\n")
+            .append("[ResourceHairPos]\ntype = Buffer\nstride = 40\nfilename = HairPos.buf\n")
+            .append("[ResourceHairBlend]\ntype = Buffer\nstride = 32\nfilename = HairBlend.buf\n")
+            .append("[ResourceHairTex]\ntype = Buffer\nstride = 20\nfilename = HairTex.buf\n")
+            .append("[ResourceHairIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = HairIB.buf\n")
+            .append("[ResourceBodyDiffuse]\nfilename = BodyDiffuse.dds\n");
+        write(new File(od,"OdetteTest.ini"),odIni.toString().getBytes(StandardCharsets.UTF_8));
+        write(new File(od,"RenderImage.ini"),(
+            "[Constants]\nglobal $show = 1\n[Present]\nif $show == 1\n x87 = 0.5\n y87 = 0.5\n z87 = 0.25\n w87 = 0.25\n ps-t127 = ResourceGuide\n run = CustomShaderGuide\nendif\n"
+            +"[CustomShaderGuide]\ndraw = 4, 0\n[ResourceGuide]\nfilename = menu.dds\n"
+        ).getBytes(StandardCharsets.UTF_8));
+        File odOut=new File(base,"tier1-odette-out");StringBuilder odLog=new StringBuilder();
+        ModelConverter.convert(od,null,odOut,10000049,opt,CompatDecoder::decode,odLog);
+        ModelManifest om=ModelManifest.read(odOut);
+        ok(om.vars.size()==7&&om.hasMenu2d,"21 raw vars collapsed into 7 bundles + per-draw grouping + 2D menu: "+om.vars+"\n"+odLog);
+        ok(odLog.toString().contains("已合并联动按键变量")&&odLog.toString().contains("按绘制段分组"),"odette log: "+odLog);
+        String menuJsonText=new String(Files.readAllBytes(new File(odOut,"menu2d/menu.json").toPath()),StandardCharsets.UTF_8);
+        ok(menuJsonText.contains("\"bundles\"")&&menuJsonText.contains("$keyswap0"),"menu.json preserves collapsed bundle map");
+        File guide=new File(base,"disabled-guide"),preview=new File(base,"disabled-guide-out");
+        guide.mkdirs();File main=new File(guide,"Hero.ini");write(main,"[Constants]\nglobal $x = 0\n".getBytes(StandardCharsets.UTF_8));
+        write(new File(guide,"DISABLED_RenderImage.ini"),"[CustomShaderMenu]\ndraw = 4, 0\n".getBytes(StandardCharsets.UTF_8));
+        write(new File(guide,"Menu.dds"),new byte[256]);
+        ok(ModelConverter.packageMenu2d(new ModelConverter.Ini(guide,main),guide,preview,null,null,new StringBuilder()),"guide packaged");
+        ok(new File(preview,"menu2d/guide.dds").length()==256&&!new File(preview,"menu2d/ini").exists(),"disabled script is not executed or copied");
+    }
+    private static void textureResolution(File base)throws Exception {
+        // 1) Non-power-of-two proportional resize preserves exact aspect ratio (3000x1500 -> 2048x1024)
+        byte[] npot=new byte[300*150*4];
+        for(int i=0;i<npot.length;i+=4){npot[i]=50;npot[i+1]=100;npot[i+2]=(byte)200;npot[i+3]=(byte)255;}
+        ModelConverter.ResizedImage r1=ModelConverter.resizeRgba(npot,300,150,200,false);
+        ok(r1.width==200&&r1.height==100&&r1.pixels.length==200*100*4,"proportional resize 300x150->200x100: "+r1.width+"x"+r1.height);
+        ok((r1.pixels[0]&255)==50&&(r1.pixels[1]&255)==100&&(r1.pixels[2]&255)==200,"color preserved");
+
+        // 2) Normal-map downscale renormalizes averaged tangent vectors to unit length
+        byte[] norm=new byte[128*128*4];
+        for(int y=0;y<128;y++)for(int x=0;x<128;x++){
+            int o=(y*128+x)*4;
+            boolean left=((x+y)&1)==0;
+            norm[o]=(byte)(left?16:240);norm[o+1]=(byte)128;norm[o+2]=(byte)192;norm[o+3]=(byte)255;
+        }
+        ModelConverter.ResizedImage rn=ModelConverter.resizeRgba(norm,128,128,64,true);
+        ok(rn.width==64&&rn.height==64,"normal resized to 64x64");
+        int nz=rn.pixels[2]&255;
+        ok(nz>=253,"normal map renormalized z to ~255 instead of 192: got "+nz);
+
+        // 3) Policy presets + auto OOM protection on >24 unique diffuse textures
+        ok(Arrays.equals(new ModelConverter.Options().textureResolution("auto").resolveTextureLimits(10,null),new int[]{2048,1024}),"auto <=24 => 2048/1024");
+        ok(Arrays.equals(new ModelConverter.Options().textureResolution("auto").resolveTextureLimits(30,null),new int[]{1024,1024}),"auto >24 => 1024/1024");
+        ok(Arrays.equals(new ModelConverter.Options().textureResolution("1024").resolveTextureLimits(4,null),new int[]{1024,1024}),"1024");
+        ok(Arrays.equals(new ModelConverter.Options().textureResolution("2048").resolveTextureLimits(30,null),new int[]{2048,2048}),"2048");
+        ok(Arrays.equals(new ModelConverter.Options().textureResolution("4096").resolveTextureLimits(30,null),new int[]{4096,4096}),"4096");
+
+        // 4) Full ModelConverter.convert with SizedTextureDecoder passes role-specific maxSide limits
+        File dir=new File(base,"res-mod");dir.mkdirs();
+        byte[] pos=new byte[40*3],blend=new byte[32*3],tex=new byte[20*3],ib=new byte[12];
+        ByteBuffer pb=ByteBuffer.wrap(pos).order(ByteOrder.LITTLE_ENDIAN),bl=ByteBuffer.wrap(blend).order(ByteOrder.LITTLE_ENDIAN),ix=ByteBuffer.wrap(ib).order(ByteOrder.LITTLE_ENDIAN);
+        for(int i=0;i<3;i++){pb.putFloat(i*40,i);pb.putFloat(i*40+12,1);bl.putFloat(i*32,1);ix.putInt(i*4,i);}
+        write(new File(dir,"Pos.buf"),pos);write(new File(dir,"Blend.buf"),blend);write(new File(dir,"Tex.buf"),tex);write(new File(dir,"IB.buf"),ib);
+        write(new File(dir,"Diffuse.dds"),new byte[]{'D'});write(new File(dir,"LightMap.dds"),new byte[]{'L'});write(new File(dir,"NormalMap.dds"),new byte[]{'N'});
+        write(new File(dir,"Mod.ini"),(
+            "[TextureOverrideBodyPosition]\nhash = 11110001\nvb0 = ResourcePos\n"
+            +"[TextureOverrideBodyBlend]\nhash = 11110002\nvb1 = ResourceBlend\n"
+            +"[TextureOverrideBodyTexcoord]\nhash = 11110003\nvb1 = ResourceTex\n"
+            +"[TextureOverrideBody]\nhash = 22220001\nmatch_first_index = 0\nib = ResourceIB\n"
+            +"ps-t0 = ResourceNormal\nps-t1 = ResourceDiffuse\nps-t2 = ResourceLight\ndrawindexed = 3, 0, 0\n"
+            +"[ResourcePos]\ntype = Buffer\nstride = 40\nfilename = Pos.buf\n"
+            +"[ResourceBlend]\ntype = Buffer\nstride = 32\nfilename = Blend.buf\n"
+            +"[ResourceTex]\ntype = Buffer\nstride = 20\nfilename = Tex.buf\n"
+            +"[ResourceIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = IB.buf\n"
+            +"[ResourceDiffuse]\nfilename = Diffuse.dds\n"
+            +"[ResourceLight]\nfilename = LightMap.dds\n"
+            +"[ResourceNormal]\nfilename = NormalMap.dds\n"
+        ).getBytes(StandardCharsets.UTF_8));
+        Map<Byte,Integer> seenLimits=new HashMap<>();
+        ModelConverter.SizedTextureDecoder sizedDecoder=(img,maxSide)->{
+            seenLimits.put(img[0],maxSide);
+            int s=Math.min(maxSide,2048);
+            ByteBuffer bb=ByteBuffer.allocate(8+4*s*1).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(s).putInt(1);
+            return bb.array();
+        };
+        File outAuto=new File(base,"res-out-auto");StringBuilder autoLog=new StringBuilder();
+        ModelConverter.convert(dir,null,outAuto,10000049,new ModelConverter.Options().replace(true).fallback("Body").textureResolution("auto"),sizedDecoder,autoLog);
+        ok(Integer.valueOf(2048).equals(seenLimits.get((byte)'D')),"auto diffuse maxSide=2048: "+seenLimits);
+        ok(Integer.valueOf(1024).equals(seenLimits.get((byte)'L')),"auto lightmap maxSide=1024: "+seenLimits);
+        ok(Integer.valueOf(1024).equals(seenLimits.get((byte)'N')),"auto normalmap maxSide=1024: "+seenLimits);
+        Map<String,Object> mj=Json.obj(Json.read(new File(outAuto,"model.json"),1L<<20),"model.json");
+        Map<String,Object> mat0=Json.obj(Json.arr(mj.get("materials"),"materials",1,10).get(0),"mat0");
+        ok(Json.integer(Json.obj(mat0.get("main"),"main").get("width"),"w",1,4096)==2048,"manifest main width=2048");
+        ok(Json.integer(Json.obj(mat0.get("lightmap"),"lightmap").get("width"),"w",1,4096)==1024,"manifest lightmap width=1024");
+
+        // 5) 4K loading image is proportionally downscaled to 2048x1152 instead of throwing
+        File lsMod=new File(base,"ls-4k");lsMod.mkdirs();
+        write(new File(lsMod,"ls.ini"),"[ResourceLS.0]\nfilename = bg.png\n".getBytes(StandardCharsets.UTF_8));
+        write(new File(lsMod,"bg.png"),new byte[]{1});
+        File lsOut=new File(base,"ls-4k-out");
+        LoadingImages.install(lsMod,lsOut,img->{
+            ByteBuffer bb=ByteBuffer.allocate(8+4*3840*2160).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putInt(3840).putInt(2160);return bb.array();
+        },new StringBuilder());
+        Map<String,Object> lj=Json.obj(Json.read(new File(lsOut,"loading.json"),1L<<20),"loading.json");
+        Map<String,Object> row0=Json.obj(Json.arr(lj.get("images"),"images",1,64).get(0),"row0");
+        ok(Json.integer(row0.get("width"),"w",1,2048)==2048&&Json.integer(row0.get("height"),"h",1,2048)==1152,"4K loading image resized to 2048x1152: "+row0);
+    }
+    private static void combinationReduction(File base)throws Exception {
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true).names(Collections.singletonList("combomod"));
+        // 1) Branch-scoped guard-aware pruning + dead UI pruning + ValueQuotient + compact DNF clauses:
+        //    6 outfits ($outfit=0..5), each with 2 exclusive toggles ($t0..$t11) => raw Cartesian 6 * 2^12 = 24,576 in ONE section!
+        //    Plus $skin=0..15 where only 0, 1, >=2 are tested (13 redundant values collapsed by ValueQuotient),
+        //    plus dead pure-UI variables ($ui_panel, $menu_hint) that never affect rendering.
+        File mega=new File(base,"mega-combo");mega.mkdirs();
+        ByteBuffer pbuf=ByteBuffer.allocate(3*40).order(ByteOrder.LITTLE_ENDIAN);
+        for(int v=0;v<3;v++){pbuf.putFloat(v).putFloat(0).putFloat(0).putFloat(0).putFloat(0).putFloat(1).putFloat(1).putFloat(0).putFloat(0).putFloat(1);}
+        ByteBuffer bbuf=ByteBuffer.allocate(3*32).order(ByteOrder.LITTLE_ENDIAN);
+        for(int v=0;v<3;v++){bbuf.putFloat(1).putFloat(0).putFloat(0).putFloat(0).putInt(0).putInt(0).putInt(0).putInt(0);}
+        ByteBuffer tbuf=ByteBuffer.allocate(3*20).order(ByteOrder.LITTLE_ENDIAN);
+        for(int v=0;v<3;v++){tbuf.putInt(0xffffffff).putFloat(0).putFloat(0).putFloat(0).putFloat(0);}
+        ByteBuffer ibuf=ByteBuffer.allocate(40*3*4).order(ByteOrder.LITTLE_ENDIAN);
+        for(int i=0;i<40;i++){ibuf.putInt(0).putInt(1).putInt(2);}
+        write(new File(mega,"Pos.buf"),pbuf.array());write(new File(mega,"Blend.buf"),bbuf.array());
+        write(new File(mega,"Tex.buf"),tbuf.array());write(new File(mega,"IB.buf"),ibuf.array());
+        write(new File(mega,"Diffuse0.dds"),new byte[]{1});write(new File(mega,"Diffuse1.dds"),new byte[]{2});write(new File(mega,"Diffuse2.dds"),new byte[]{3});
+        StringBuilder ini=new StringBuilder("[Constants]\nglobal persist $outfit = 0\nglobal persist $skin = 0\nglobal $ui_panel = 0\nglobal $menu_hint = 0\n");
+        for(int i=0;i<12;i++)ini.append("global persist $t").append(i).append(" = 0\n");
+        ini.append("[KeyOutfit]\nkey = o\ntype = cycle\n$outfit = 0,1,2,3,4,5\n")
+           .append("[KeySkin]\nkey = s\ntype = cycle\n$skin = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n")
+           .append("[KeyUI]\nkey = u\ntype = cycle\n$ui_panel = 0,1,2,3\n");
+        for(int i=0;i<12;i++)ini.append("[KeyT").append(i).append("]\nkey = f").append(i).append("\ntype = cycle\n$t").append(i).append(" = 0,1\n");
+        ini.append("[TextureOverrideBodyPosition]\nhash = 77770001\nvb0 = ResourcePos\n")
+           .append("[TextureOverrideBodyBlend]\nhash = 77770002\nvb1 = ResourceBlend\n")
+           .append("[TextureOverrideBodyTexcoord]\nhash = 77770003\nvb2 = ResourceTex\n")
+           .append("[TextureOverrideBodyA]\nhash = 77770004\nmatch_first_index = 0\nib = ResourceIB\n")
+           .append("if $ui_panel == 1\n  $menu_hint = 1\nendif\n")
+           .append("if $skin == 0\n  ps-t0 = ResourceDiffuse0\nelif $skin == 1\n  ps-t0 = ResourceDiffuse1\nelse\n  ps-t0 = ResourceDiffuse2\nendif\n")
+           .append("drawindexed = 3, 0, 0\n");
+        for(int o=0;o<6;o++){
+            ini.append(o==0?"if ":"elif ").append("$outfit == ").append(o).append('\n');
+            ini.append("  drawindexed = 3, ").append((1+o*3)*3).append(", 0\n");
+            ini.append("  if $t").append(o*2).append(" == 1\n    drawindexed = 3, ").append((2+o*3)*3).append(", 0\n  endif\n");
+            ini.append("  if $t").append(o*2+1).append(" == 1\n    drawindexed = 3, ").append((3+o*3)*3).append(", 0\n  endif\n");
+        }
+        ini.append("endif\n")
+           .append("[ResourcePos]\ntype = Buffer\nstride = 40\nfilename = Pos.buf\n")
+           .append("[ResourceBlend]\ntype = Buffer\nstride = 32\nfilename = Blend.buf\n")
+           .append("[ResourceTex]\ntype = Buffer\nstride = 20\nfilename = Tex.buf\n")
+           .append("[ResourceIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = IB.buf\n")
+           .append("[ResourceDiffuse0]\nfilename = Diffuse0.dds\n[ResourceDiffuse1]\nfilename = Diffuse1.dds\n[ResourceDiffuse2]\nfilename = Diffuse2.dds\n");
+        write(new File(mega,"MegaCombo.ini"),ini.toString().getBytes(StandardCharsets.UTF_8));
+        File megaOut=new File(base,"mega-combo-out");StringBuilder megaLog=new StringBuilder();
+        ModelConverter.convert(mega,null,megaOut,10000049,opt,CompatDecoder::decode,megaLog);
+        ModelManifest mm=ModelManifest.read(megaOut);
+        ok(!mm.vars.containsKey("$ui_panel")&&!mm.vars.containsKey("$menu_hint"),"dead pure-UI vars pruned: "+mm.vars);
+        ok(mm.vars.size()==14&&mm.vars.get("$skin").size()==16,"all 14 active vars & full 16 $skin values kept: "+mm.vars);
+        ok(megaLog.toString().contains("已自动合并等价变量取值")&&megaLog.toString().contains("条件树剪枝"),"value quotient + guard pruning logged: "+megaLog);
+        // Verify random combinations including non-representative $skin=7 and $skin=15!
+        Map<String,Integer> st1=new HashMap<>();st1.put("$outfit",4);st1.put("$skin",15);st1.put("$t8",1);st1.put("$t9",0);st1.put("$t0",1);
+        List<Object> d1=Fixtures.draws(megaOut,0,st1);
+        ok(d1.size()==3,"outfit=4,t8=1,t9=0,t0=1(ignored) => base + outfit4 + t8 = 3 draws, got "+d1.size());
+        Map<String,Integer> st2=new HashMap<>();st2.put("$outfit",4);st2.put("$skin",7);st2.put("$t8",1);st2.put("$t9",1);
+        List<Object> d2=Fixtures.draws(megaOut,0,st2);
+        ok(d2.size()==4,"outfit=4,skin=7,t8=1,t9=1 => 4 draws, got "+d2.size());
+        if(nativeChecker!=null){Process p=new ProcessBuilder(nativeChecker,megaOut.getAbsolutePath()).inheritIO().start();ok(p.waitFor()==0,"native loader accepts mega-combo model");}
+
+        // 2) >16 effective variables (20 independent toggles = 1,048,576 combinations!) + compact DNF clauses/deny!
+        File wide=new File(base,"wide-20vars");wide.mkdirs();
+        write(new File(wide,"Pos.buf"),pbuf.array());write(new File(wide,"Blend.buf"),bbuf.array());
+        write(new File(wide,"Tex.buf"),tbuf.array());write(new File(wide,"IB.buf"),ibuf.array());
+        write(new File(wide,"Diffuse0.dds"),new byte[]{1});
+        StringBuilder wini=new StringBuilder("[Constants]\n");
+        for(int i=0;i<20;i++)wini.append("global persist $w").append(i).append(" = 0\n");
+        for(int i=0;i<20;i++)wini.append("[KeyW").append(i).append("]\nkey = k").append(i).append("\ntype = cycle\n$w").append(i).append(" = 0,1\n");
+        wini.append("[TextureOverrideBodyPosition]\nhash = 88880001\nvb0 = ResourcePos\n")
+            .append("[TextureOverrideBodyBlend]\nhash = 88880002\nvb1 = ResourceBlend\n")
+            .append("[TextureOverrideBodyTexcoord]\nhash = 88880003\nvb2 = ResourceTex\n")
+            .append("[TextureOverrideBodyA]\nhash = 88880004\nmatch_first_index = 0\nib = ResourceIB\nps-t0 = ResourceDiffuse0\n")
+            .append("drawindexed = 3, 0, 0\n")
+            // A shared draw active whenever NOT ($w0==1 && $w1==1 && ... && $w7==1) => 255/256 tuples -> should compress to tiny `deny`!
+            .append("if !($w0 == 1 && $w1 == 1 && $w2 == 1 && $w3 == 1 && $w4 == 1 && $w5 == 1 && $w6 == 1 && $w7 == 1)\n  drawindexed = 3, 3, 0\nendif\n");
+        for(int i=0;i<20;i++){
+            wini.append("if $w").append(i).append(" == 1\n  drawindexed = 3, ").append((2+i)*3).append(", 0\nendif\n");
+        }
+        wini.append("[ResourcePos]\ntype = Buffer\nstride = 40\nfilename = Pos.buf\n")
+            .append("[ResourceBlend]\ntype = Buffer\nstride = 32\nfilename = Blend.buf\n")
+            .append("[ResourceTex]\ntype = Buffer\nstride = 20\nfilename = Tex.buf\n")
+            .append("[ResourceIB]\ntype = Buffer\nformat = DXGI_FORMAT_R32_UINT\nfilename = IB.buf\n")
+            .append("[ResourceDiffuse0]\nfilename = Diffuse0.dds\n");
+        write(new File(wide,"Wide20.ini"),wini.toString().getBytes(StandardCharsets.UTF_8));
+        File wideOut=new File(base,"wide-20vars-out");StringBuilder wideLog=new StringBuilder();
+        ModelConverter.convert(wide,null,wideOut,10000049,opt,CompatDecoder::decode,wideLog);
+        ModelManifest wm=ModelManifest.read(wideOut);
+        ok(wm.vars.size()==20,"20 active variant variables (>1M combos) preserved: "+wm.vars.size()+"\n"+wideLog);
+        String wideJson=new String(Files.readAllBytes(new File(wideOut,"model.json").toPath()),StandardCharsets.UTF_8);
+        ok(wideJson.contains("\"deny\"")||wideJson.contains("\"clauses\""),"compact when (deny/clauses) emitted instead of 255 allow tuples");
+        Map<String,Integer> allOff=new HashMap<>(),allEightOn=new HashMap<>();
+        for(int i=0;i<8;i++)allEightOn.put("$w"+i,1);
+        ok(Fixtures.draws(wideOut,0,allOff).size()==2,"all off => base + shared(deny) = 2 draws");
+        ok(Fixtures.draws(wideOut,0,allEightOn).size()==9,"w0..w7 all on => base + 8 toggles (shared hidden by deny) = 9 draws, got "+Fixtures.draws(wideOut,0,allEightOn).size());
+        if(nativeChecker!=null){Process p=new ProcessBuilder(nativeChecker,wideOut.getAbsolutePath()).inheritIO().start();ok(p.waitFor()==0,"native loader accepts 20-var compact when model");}
+        // Even though wide-20vars uses PerDrawPlan (no logic.keys), keys.json must still be packaged!
+        ok(wm.hasKeys,"wide-20vars has keys.json despite PerDrawPlan");
+        KeyBinds.KeySet wks=KeyBinds.load(wideOut,null);
+        ok(wks.entries.size()>=10,"wide-20vars keys.json loaded without source dir: "+wks.entries.size());
+    }
+    private static void virtualKeyboard(File base)throws Exception {
+        // 1) Chord parsing and modifier matching
+        KeyBinds.KeyChord c1=KeyBinds.KeyChord.parse("no_modifiers 1");
+        ok(c1!=null&&c1.matches("1",0)&&!c1.matches("1",KeyBinds.MOD_ALT),"no_modifiers 1 matches plain 1 only");
+        KeyBinds.KeyChord c2=KeyBinds.KeyChord.parse("ctrl alt VK_UP");
+        ok(c2!=null&&c2.matches("UP",KeyBinds.MOD_CTRL|KeyBinds.MOD_ALT)&&!c2.matches("UP",KeyBinds.MOD_CTRL),"ctrl alt VK_UP requires both");
+        KeyBinds.KeyChord c3=KeyBinds.KeyChord.parse("shift numpad5");
+        ok(c3!=null&&c3.matches("NUM5",KeyBinds.MOD_SHIFT)&&"SHIFT+NUM 5".equals(c3.label()),"shift numpad5: "+(c3==null?null:c3.label()));
+        KeyBinds.KeyChord cm=KeyBinds.KeyChord.parse("VK_LBUTTON");
+        ok(cm!=null&&cm.mouse&&!cm.matches("LBUTTON",0),"mouse chord ignored for keyboard trigger");
+
+        // 2) Full INI extraction, JSON round-trip, cycle/back/toggle/hold/condition/bundle projection
+        String iniText="[Constants]\nglobal persist $outfit = 0\nglobal persist $wings = 0\nglobal $glow = 0\nglobal $a = 0\nglobal $b = 0\n"
+            +"[KeyOutfit]\nkey = no_modifiers 1\nback = alt 1\ntype = cycle\n$outfit = 0,1,2\n"
+            +"[KeyWings]\nkey = ctrl k\ncondition = $active == 1 && $outfit == 1\ntype = toggle\n$wings = 1\n"
+            +"[KeyGlow]\nkey = shift g\ntype = hold\n$glow = 1\n"
+            +"[KeyBundle]\nkey = numpad7\ntype = cycle\n$a = 0,1\n$b = 0,2\n";
+        Map<String,KeyBinds.Bundle> bundles=new LinkedHashMap<>();
+        bundles.put("$keybundle",new KeyBinds.Bundle("$keybundle",Arrays.asList("$a","$b"),Arrays.asList(Arrays.asList(0,0),Arrays.asList(1,2))));
+        KeyBinds.KeySet extracted=KeyBinds.extractFromTexts(Collections.singletonList(iniText),bundles,null);
+        File kf=new File(base,"keys-test.json");
+        KeyBinds.writeJson(kf,extracted);
+        KeyBinds.KeySet ks=KeyBinds.readJson(kf);
+        ok(ks.entries.size()==4&&ks.bundles.containsKey("$keybundle"),"keys.json round-trip: "+ks.entries.size());
+
+        Map<String,Integer> modelVars=new LinkedHashMap<>();
+        modelVars.put("$outfit",0);modelVars.put("$wings",0);modelVars.put("$glow",0);modelVars.put("$keybundle",0);
+        Map<String,List<Integer>> choices=new LinkedHashMap<>();
+        choices.put("$outfit",Arrays.asList(0,1,2));
+        choices.put("$wings",Arrays.asList(0,1));
+        choices.put("$glow",Arrays.asList(0,1));
+        choices.put("$keybundle",Arrays.asList(0,1));
+        Map<String,Integer> sessionRaw=new LinkedHashMap<>(),cycles=new HashMap<>();
+        Set<String> holds=new HashSet<>();
+
+        // Press Ctrl+K while $outfit==0 -> condition blocks it
+        KeyBinds.TriggerResult blocked=KeyBinds.trigger(ks,"K",KeyBinds.MOD_CTRL,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(!blocked.handled(),"Ctrl+K blocked when $outfit==0");
+
+        // Press plain 1 -> $outfit 0 -> 1
+        KeyBinds.TriggerResult r1=KeyBinds.trigger(ks,"1",0,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(r1.handled()&&Integer.valueOf(1).equals(r1.modelUpdates.get("$outfit")),"1 cycles $outfit to 1: "+r1.modelUpdates);
+        modelVars.putAll(r1.modelUpdates);sessionRaw.putAll(r1.rawState);
+
+        // Now Ctrl+K works -> toggles $wings to 1, then back to 0
+        KeyBinds.TriggerResult r2=KeyBinds.trigger(ks,"K",KeyBinds.MOD_CTRL,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(r2.handled()&&Integer.valueOf(1).equals(r2.modelUpdates.get("$wings")),"Ctrl+K toggles $wings on");
+        modelVars.putAll(r2.modelUpdates);sessionRaw.putAll(r2.rawState);
+        KeyBinds.TriggerResult r3=KeyBinds.trigger(ks,"K",KeyBinds.MOD_CTRL,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(r3.handled()&&Integer.valueOf(0).equals(r3.modelUpdates.get("$wings")),"Ctrl+K toggles $wings off");
+        modelVars.putAll(r3.modelUpdates);sessionRaw.putAll(r3.rawState);
+
+        // Alt+1 -> back reverses $outfit 1 -> 0
+        KeyBinds.TriggerResult rBack=KeyBinds.trigger(ks,"1",KeyBinds.MOD_ALT,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(rBack.handled()&&Integer.valueOf(0).equals(rBack.modelUpdates.get("$outfit")),"Alt+1 reverses $outfit to 0: "+rBack.modelUpdates);
+        modelVars.putAll(rBack.modelUpdates);sessionRaw.putAll(rBack.rawState);
+
+        // Shift+G -> hold down then hold up
+        KeyBinds.TriggerResult rHold1=KeyBinds.trigger(ks,"G",KeyBinds.MOD_SHIFT,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(rHold1.handled()&&Integer.valueOf(1).equals(rHold1.modelUpdates.get("$glow")),"Shift+G hold down -> 1");
+        modelVars.putAll(rHold1.modelUpdates);sessionRaw.putAll(rHold1.rawState);
+        KeyBinds.TriggerResult rHold2=KeyBinds.trigger(ks,"G",KeyBinds.MOD_SHIFT,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(rHold2.handled()&&Integer.valueOf(0).equals(rHold2.modelUpdates.get("$glow")),"Shift+G hold up -> 0");
+
+        // Numpad 7 -> updates collapsed bundle $keybundle from 0 to 1
+        KeyBinds.TriggerResult rBun=KeyBinds.trigger(ks,"NUM7",0,modelVars,sessionRaw,choices,ks.defaults,cycles,holds);
+        ok(rBun.handled()&&Integer.valueOf(1).equals(rBun.modelUpdates.get("$keybundle")),"NUM7 projects ($a=1,$b=2) to $keybundle=1: "+rBun.modelUpdates);
+
+        // Same sections must reach the converter, geometry picker and both key consumers.
+        File unified=new File(base,"unified");unified.mkdirs();
+        File main=new File(unified,"Main.ini");
+        String sample="\uFEFFnamespace = Hero\r\n[TextureOverrideBody] trailing\nib = ResourceIB\n"
+            +"[ResourceIB]\nfilename = a;b.buf\n[KeyA] ; note\nkey =\nkey = ;\ntype = cycle\n$x = 0,1\n"
+            +"[keyA]\nkey = Z\n[KeyEmpty]\nkey =\n[KeyEmpty]\nkey = Y\n";
+        write(main,sample.getBytes(StandardCharsets.UTF_8));
+        ok(ModConfig.geometry(main),"geometry header with trailing text");
+        ModelConverter.Ini unifiedIni=new ModelConverter.Ini(unified,main);
+        ok(unifiedIni.sections.get("resourceib").lines.contains("filename = a;b.buf"),"resource semicolon");
+        List<String> sameNs=Arrays.asList(sample,"namespace=hero\n[KeyA]\nkey = 9");
+        List<Object> logic=ModelConverter.logicKeys(sameNs);
+        KeyBinds.KeySet keyboard=KeyBinds.extractFromTexts(sameNs,null,null);
+        ok(logic.size()==1 && Collections.singletonList(";").equals(Json.obj(logic.get(0),"key").get("bind"))
+            && keyboard.entries.size()==1 && keyboard.match(";",0).size()==1,"key consumers disagree: "+logic);
+
+        // Semicolon, literal plus and legacy cache upgrades.
+        KeyBinds.KeyChord cSemi=KeyBinds.KeyChord.parse(";");
+        ok(cSemi!=null&&cSemi.matches(";",0)&&";".equals(cSemi.label()),"semicolon chord parsed: "+(cSemi==null?null:cSemi.label()));
+        KeyBinds.KeyChord cCtrlSemi=KeyBinds.KeyChord.parse("ctrl+;");
+        ok(cCtrlSemi!=null&&cCtrlSemi.matches(";",KeyBinds.MOD_CTRL),"ctrl+; chord parsed");
+        KeyBinds.KeyChord cPlus=KeyBinds.KeyChord.parse("+");
+        ok(cPlus!=null&&cPlus.matches("NUM+",0),"literal '+' chord parsed");
+
+        String odetteIni="[Constants]\n; comment line\nglobal persist $tattoo = 0 ; inline comment\n"
+            +"[KeySwapTattoo]\nkey = ;\nback = alt ;\ncondition = $active == 1\ntype = cycle\n$tattoo = 0,1,2\n";
+        File odModel=new File(base,"odette-model"),odSrc=new File(base,"odette-src");
+        odModel.mkdirs();odSrc.mkdirs();
+        write(new File(odSrc,"Odette.ini"),odetteIni.getBytes(StandardCharsets.UTF_8));
+        // Simulate a stale v1 keys.json written before ';' fix (missing KeySwapTattoo)
+        write(new File(odModel,KeyBinds.FILE),"{\"format\":\"gibox-keys\",\"version\":1,\"keys\":[]}".getBytes(StandardCharsets.UTF_8));
+        KeyBinds.KeySet upgraded=KeyBinds.load(odModel,odSrc);
+        ok(upgraded.version==KeyBinds.FORMAT_VERSION&&upgraded.entries.size()==1,"v1 keys.json auto-upgraded to v2 with ';': "+upgraded.entries.size());
+        // Verify upgraded v2 keys.json was persisted to modelDir (so in-game Xposed keyboard sees it with sourceDir=null!)
+        KeyBinds.KeySet fromDisk=KeyBinds.load(odModel,null);
+        ok(fromDisk.entries.size()==1&&fromDisk.entries.get(0).binds.get(0).matches(";",0),"in-game load sees persisted ';' key");
+        Map<String,Integer> tVars=new LinkedHashMap<>();tVars.put("$tattoo",0);
+        Map<String,List<Integer>> tChoices=Collections.singletonMap("$tattoo",Arrays.asList(0,1,2));
+        KeyBinds.TriggerResult rSemi=KeyBinds.trigger(fromDisk,";",0,tVars,new LinkedHashMap<>(),tChoices,fromDisk.defaults,new HashMap<>(),new HashSet<>());
+        ok(rSemi.handled()&&Integer.valueOf(1).equals(rSemi.modelUpdates.get("$tattoo")),"pressing ';' cycles $tattoo 0->1: "+rSemi.modelUpdates);
+        tVars.putAll(rSemi.modelUpdates);
+        KeyBinds.TriggerResult rSemiBack=KeyBinds.trigger(fromDisk,";",KeyBinds.MOD_ALT,tVars,new LinkedHashMap<>(),tChoices,fromDisk.defaults,new HashMap<>(),new HashSet<>());
+        ok(rSemiBack.handled()&&Integer.valueOf(0).equals(rSemiBack.modelUpdates.get("$tattoo")),"pressing 'alt ;' reverses $tattoo 1->0: "+rSemiBack.modelUpdates);
+    }
+    static final class CompatDecoder {
+        static byte[] decode(byte[] src){
+            ByteBuffer b=ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(1).putInt(1).putInt(0xffffffff);return b.array();
+        }
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges, ambiguity, INI schemes)");}
+        try{logicKeys();legacy(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);tier1AndMenu2d(base);textureResolution(base);combinationReduction(base);virtualKeyboard(base);System.out.println("Compatibility: PASS (virtual keyboard KeyBinds/keys.json, combination reduction guard-pruning/ValueQuotient/dead-UI/compact-when/20-vars, Tier 1 multi-Constants/elif/DRAW_TYPE/filter_index/ref-chain/ORFix/bundles/per-draw/256-draws/2D-menu, texture resolution auto/1K/2K/4K/NPOT/normal-renorm/4K-loading, texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges, ambiguity, INI schemes)");}
         finally{ModelConverter.remove(base);}
     }
 }

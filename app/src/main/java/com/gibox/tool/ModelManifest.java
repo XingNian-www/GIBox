@@ -50,6 +50,10 @@ public final class ModelManifest {
     public boolean driven;
     /** A texture-only mod (texture.json, TextureMod): no mesh; variants as in version 2. */
     public boolean textureMod;
+    /** Whether the converted model directory contains a packaged 2D menu (menu2d/menu.json). */
+    public boolean hasMenu2d;
+    /** Whether the converted model directory contains packaged PC key bindings (keys.json). */
+    public boolean hasKeys;
     public final List<Key> keys = new ArrayList<>();
 
     /** A lower level of detail by mesh name (Body_LOD1, Body_LOD3 …); the plain name and _LOD0 are the full mesh (core.hpp lowerLod). */
@@ -80,7 +84,7 @@ public final class ModelManifest {
         Object v = m.get("variants");
         if (v != null) {
             Map<String, Object> vo = Json.obj(v, "variants");
-            for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
+            for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 32)) {
                 Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
                 List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             }
@@ -102,7 +106,7 @@ public final class ModelManifest {
         if (gate != null) {
             Json.check(version >= 3, "replaceWhen 需要模型格式版本 3");
             Map<String, Object> g = Json.obj(gate, "replaceWhen");
-            for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, 16)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
+            for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, 32)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
             for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, 4096)) {
                 List<Integer> row = new ArrayList<>(); List<?> a = Json.arr(x, "replaceWhen.allow", r.replaceVars.size(), r.replaceVars.size());
                 for (int i = 0; i < a.size(); i++) { int value = (int) Json.integer(a.get(i), "replaceWhen.allow", -1000000, 1000000); Json.check(r.vars.get(r.replaceVars.get(i)).contains(value), "replaceWhen 取值不在可选值里：" + r.replaceVars.get(i)); row.add(value); }
@@ -116,6 +120,8 @@ public final class ModelManifest {
         }
         Object s = m.get("source");
         if (s != null) { Map<String, Object> so = Json.obj(s, "source"); if (so.get("path") instanceof String) r.sourcePath = (String) so.get("path"); if (so.get("signature") instanceof String) r.sourceSignature = (String) so.get("signature"); }
+        r.hasMenu2d = new File(dir, "menu2d/menu.json").isFile();
+        r.hasKeys = new File(dir, KeyBinds.FILE).isFile();
         File learned = new File(dir, "learned.json");
         if (learned.isFile()) try {
             Map<String, Object> l = Json.obj(Json.read(learned, 1L << 20), "learned.json");
@@ -151,7 +157,7 @@ public final class ModelManifest {
         r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", Characters.SCENE, 10001999);
         Json.check(Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
         Map<String, Object> vo = Json.obj(m.get("variants"), "variants"); Map<String, Object> d = Json.obj(vo.get("default"), "variants.default");
-        for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
+        for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 32)) {
             Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
             List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             int v = (int) Json.integer(d.get(n), "variants.default." + n, -1000000, 1000000); Json.check(values.contains(v), "默认值不在可选值里：" + n); r.defaults.put(n, v);

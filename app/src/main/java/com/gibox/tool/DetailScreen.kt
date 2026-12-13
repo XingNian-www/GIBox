@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 private data class ModDetails(
     val manifest: ModelManifest?,
     val variants: Variants?,
+    val keySet: KeyBinds.KeySet?,
     val schemes: List<Pair<String, String>>,
     val scheme: String,
     val animationBoneFallback: Boolean,
@@ -35,10 +36,12 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         value = withContext(Dispatchers.IO) {
             val manifest = model?.let { runCatching { ModelManifest.read(it) }.getOrNull() }
             val variants = manifest?.let(Variants::fromManifest)
+            val keySet = if (model != null || source != null) runCatching { KeyBinds.load(model, source) }.getOrNull() else null
             val schemes = state.schemes(source)
             ModDetails(
                 manifest = manifest,
                 variants = variants,
+                keySet = keySet,
                 schemes = schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
                 animationBoneFallback = state.animationBoneFallback(source),
@@ -95,9 +98,25 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                     if (mod.converted) "换一套会重新转换" else "选一套，再选择角色转换", Glyph.Wrench) { state.chooseScheme(mod, it) }
             }
         }
+        if (manifest?.hasMenu2d == true) {
+            Group(title = "2D 菜单") {
+                ActionRow(
+                    "打开交互式 2D 菜单",
+                    "渲染 MOD 自带菜单或按键图，点击槽位 / 按键后自动同步款式变量",
+                    Glyph.Grid,
+                    showNext = true,
+                ) { state.openMenu2d(mod.name) }
+            }
+        }
         val variants = modelDetails?.variants
+        val choices = remember(variants, revision, name) {
+            if (variants != null) state.variantChoices(variants, name) else emptyMap()
+        }
+        val keySet = modelDetails?.keySet
+        if (mod.converted && keySet != null && keySet.hasKeyboardKeys()) {
+            VirtualKeyboardPanel(state, mod, keySet, variants, choices)
+        }
         if (variants != null) {
-            val choices = remember(variants, revision, name) { state.variantChoices(variants, name) }
             val names = variants.values.keys.filterNot(variants::hidden)
             if (names.isNotEmpty() || variants.hasSwitch()) Group(title = "款式") {
                 if (variants.hasSwitch()) {

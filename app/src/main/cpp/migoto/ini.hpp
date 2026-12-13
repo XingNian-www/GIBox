@@ -59,10 +59,10 @@ struct IniSet {
  const Section* find(const std::string& name)const{auto it=sections.find(lower(name));return it==sections.end()?nullptr:&it->second;}
  // condition: the include condition evaluator (a static expression in the file's namespace); null accepts every file.
  void add(const IniFile& f,const std::function<bool(const std::string&,const std::string&)>& condition=nullptr){
-  std::vector<std::string> text;for(size_t pos=0;;){size_t end=f.text.find('\n',pos);if(end==std::string::npos){text.push_back(f.text.substr(pos));break;}text.push_back(f.text.substr(pos,end-pos));pos=end+1;}
+  std::vector<std::string> text;for(size_t pos=0;;){size_t end=f.text.find('\n',pos);if(end==std::string::npos){text.push_back(f.text.substr(pos));break;}size_t stop=end>pos&&f.text[end-1]=='\r'?end-1:end;text.push_back(f.text.substr(pos,stop-pos));pos=end+1;}
   if(!text.empty()&&startsWith(text[0],"\xEF\xBB\xBF"))text[0]=text[0].substr(3);
   std::string ns=f.path;const std::string& path=f.path;bool preamble=true,noEquals=false;Section* current=nullptr;
-  for(size_t n=0;n<text.size();n++){std::string line=trim(text[n]," \t\r");
+  for(size_t n=0;n<text.size();n++){std::string line=trim(text[n]);
    if(line.empty()||line[0]==';')continue;   // a ';' later in a line is not a comment
    if(line[0]=='['){preamble=false;size_t last=line.find(']');if(last==std::string::npos)last=line.size();std::string name=trim(line.substr(1,last-1)),full=name;
     // Included files may add lines to a global section; a namespaced section, or any section of d3dx.ini, is
@@ -79,9 +79,10 @@ struct IniSet {
      if(k=="condition"){if(condition&&!condition(v,ns)){warn(path,"condition = false, skipping \""+ns+"\"");return;}continue;}
      if(k=="namespace"){ns=v;continue;}}
     warn(path,"条目不在任何段内："+line);continue;}
-   if(!current)continue;   // the lines of a duplicate section that was not taken
+   if(!current || current->name.empty())continue;   // duplicate or unnamed section
    Line l;l.raw=line;l.ns=ns;l.file=path;l.number=int(n+1);
-   if(eq!=std::string::npos){l.hasEquals=true;l.key=trim(line.substr(0,eq));l.val=trim(line.substr(eq+1));
+   // At column zero IniHandler's find_last_not_of(..., delim-1) searches the whole line.
+   if(eq!=std::string::npos){l.hasEquals=true;l.key=eq==0?line:trim(line.substr(0,eq));l.val=trim(line.substr(eq+1));
     if(l.val.empty()){warn(path,"条目没有值：\""+line+"\"（["+current->name+"]）");continue;}}
    else if(!noEquals){warn(path,"格式错误的行：\""+line+"\"（["+current->name+"]）");continue;}
    current->lines.push_back(l);}

@@ -124,7 +124,23 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
             listOf(state.hideUid(), state.npcModels(), state.synthesisButton(), state.cameraFade() == "disabled")
         }
         val fit = remember(state.game, revision) { state.loadingFit() }
+        val inGameKb = remember(state.game, revision) { state.inGameKeyboard() }
+        val overlayOn = VirtualKeyboardOverlayService.running
         Group {
+            ToggleRow(
+                "游戏内虚拟键盘（Xposed 免权限）",
+                inGameKb,
+                "通过 Xposed 在游戏窗口内显示可拖动 PC 虚拟键盘，零悬浮窗权限、不杀后台，进游戏自动出现",
+                modifier = focusRow("游戏内虚拟键盘（Xposed 免权限）", target),
+            ) { state.setInGameKeyboard(it) }
+            Divider()
+            ToggleRow(
+                "独立进程悬浮键盘（支持 ROOT 授权）",
+                overlayOn,
+                "运行在 GIBox 自身进程，不向游戏挂窗口；无权限时支持 ROOT 一键静默授权",
+                modifier = focusRow("独立进程悬浮键盘（支持 ROOT 授权）", target),
+            ) { state.setFloatingKeyboard(it) }
+            Divider()
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
             ToggleRow("角色 MOD 同时替换对应 NPC", values[1], modifier = focusRow("角色 MOD 同时替换对应 NPC", target), change = state::setNpcModels)
@@ -145,6 +161,7 @@ internal fun SettingsScreen(state: AppState, target: String?) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
         val hashMode = remember(state.game, revision) { state.hashMode() }
+        val textureRes = remember(state.game, revision) { state.textureResolution() }
         Group {
             ActionRow("打开 Mods 文件夹", showNext = true,
                 modifier = focusRow("打开 Mods 文件夹", target)) { state.openFolder(state.modsRoot) }
@@ -154,6 +171,16 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
+            Divider()
+            ChoiceRow("MOD 贴图分辨率", textureRes,
+                listOf("auto" to "智能高清（推荐）", "1024" to "1K（省内存）", "2048" to "2K（全高清）", "4096" to "4K（原画）"),
+                when (textureRes) {
+                    "1024" -> "全部贴图最高 1024，体积最小、加载最快"
+                    "2048" -> "全部贴图最高 2048，画面清晰与内存均衡"
+                    "4096" -> "保留最高 4096 原画，显存与体积开销较大"
+                    else -> "主贴图最高 2048，光照/法线最高 1024；超多款式自动降档防爆内存"
+                } + "。对新导入或重新转换的 MOD 生效",
+                modifier = focusRow("MOD 贴图分辨率", target), change = state::setTextureResolution)
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {

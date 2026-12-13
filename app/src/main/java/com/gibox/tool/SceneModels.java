@@ -72,7 +72,10 @@ final class SceneModels {
         return out;
     }
     static Importer.Result convert(File mod,File src,File ini,File dest,File shared,ModelConverter.TextureDecoder decoder,StringBuilder log)throws Exception {
-        ModelConverter.Options opt=new ModelConverter.Options().ini(ini).replace(true).variants(true).textureMods(true)
+        return convert(mod,src,ini,dest,shared,decoder,log,"auto");
+    }
+    static Importer.Result convert(File mod,File src,File ini,File dest,File shared,ModelConverter.TextureDecoder decoder,StringBuilder log,String textureResolution)throws Exception {
+        ModelConverter.Options opt=new ModelConverter.Options().ini(ini).replace(true).variants(true).textureMods(true).textureResolution(textureResolution)
             .textureDiag(new File(shared,"texture-diag")).pcTextures(DeviceHashes.pcTextures(shared)).source(mod.getAbsolutePath(),ModLibrary.signature(mod));
         opt.core(request->{try{return NativeBridge.draws(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException(e.getMessage());}});
         opt.rehearsal(request->{try{return NativeBridge.rehearse(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException(e.getMessage());}});

@@ -35,7 +35,7 @@ public:
   engine.load(files);engine.start(persisted);
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first))unknown.push_back(r.second.name);
-  for(auto& p:spec.passes){migoto::Session::Pass x;x.name=p.name;for(auto& b:p.bindings)x.draw.bindings[b.first]=migoto::Ref::game(b.second);x.draw.checks=p.checks;x.draw.call=p.call;passes.push_back(std::move(x));}
+  for(auto& p:spec.passes){migoto::Session::Pass x;x.name=p.name;for(auto& b:p.bindings)x.draw.bindings[b.first]=migoto::Ref::game(b.second);x.draw.checks=p.checks;x.draw.call=p.call;x.draw.call.emplace("draw_type",1.0f);passes.push_back(std::move(x));}
   draws();}
  // The prebuilt choice (animation frame or outfit) the current selection matches; -1 when it matches none.
  int frame()const{return matched;}
@@ -73,7 +73,10 @@ public:
   return out;}
  // An outside choice (the App's outfit selection, until keys reach the core): the variable as the main INI names it.
  // False when the logic has no such variable. The next tick's draws see it.
- bool set(const std::string& name,int value){std::string low=name;for(auto& c:low)if(c>='A'&&c<='Z')c=char(c-'A'+'a');migoto::Var* v=engine.global(low,spec.mainNs);if(!v)return false;
+ bool set(const std::string& name,int value){std::string low=migoto::lower(name);
+  auto bi=spec.bundles.find(low);if(bi!=spec.bundles.end()){const auto& b=bi->second;if(value<0||size_t(value)>=b.presets.size())return false;
+   bool ok=true;for(size_t i=0;i<b.members.size();i++)ok&=set(b.members[i],b.presets[size_t(value)][i]);return ok;}
+  migoto::Var* v=engine.global(low,spec.mainNs);if(!v)return false;
   if(v->value!=float(value)){v->value=float(value);if(v->flags&migoto::VarPersist)engine.persistDirty=true;}return true;}
  // A press of a [Key] the model lists (cycle or toggle): down and up, dispatched in the next Present after its pre list,
  // as upstream dispatches input; the key's condition, run lists, transitions and assignments are the core's. False
@@ -106,9 +109,13 @@ public:
  size_t restoredCount()const{return restored.size();}
  bool persistChanged(){bool d=engine.persistDirty;engine.persistDirty=false;return d;}
  // Whether a variable the main INI names got its value from the saved persist values at start.
- bool restoredVar(const std::string& name){migoto::Var* v=engine.global(migoto::lower(name),spec.mainNs);if(v)for(auto& g:engine.globals)if(&g.second==v)return restored.count(g.first)>0;return false;}
- // Whether the main INI has this variable (a global).
- bool has(const std::string& name){return engine.global(migoto::lower(name),spec.mainNs)!=nullptr;}
+ bool restoredVar(const std::string& name){std::string low=migoto::lower(name);
+  auto bi=spec.bundles.find(low);if(bi!=spec.bundles.end()){for(auto& m:bi->second.members)if(restoredVar(m))return true;return false;}
+  migoto::Var* v=engine.global(low,spec.mainNs);if(v)for(auto& g:engine.globals)if(&g.second==v)return restored.count(g.first)>0;return false;}
+ // Whether the main INI has this variable (a global, or a bundle of globals).
+ bool has(const std::string& name){std::string low=migoto::lower(name);
+  auto bi=spec.bundles.find(low);if(bi!=spec.bundles.end()){for(auto& m:bi->second.members)if(!has(m))return false;return true;}
+  return engine.global(low,spec.mainNs)!=nullptr;}
  // Draws again now (after set), without a Present; true when the matched choice changed.
  bool reselect(){int before=matched;draws();if(matched!=before)stats.changes++;return matched!=before;}
  // The finite-state analysis of the loaded logic (it sets variables while it runs and puts them back).

@@ -12,6 +12,9 @@ final class GliderMod {
     private static String key(String s){return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","");}
     private static Map<String,String> values(ModelConverter.Section s){Map<String,String> out=new LinkedHashMap<>();for(String l:s.lines){int p=l.indexOf('=');if(p>=0)out.put(l.substring(0,p).trim().toLowerCase(Locale.ROOT),l.substring(p+1).trim());}return out;}
     static Importer.Result install(File root,File dest,ModelConverter.TextureDecoder decoder,StringBuilder log)throws Exception {
+        return install(root,dest,decoder,log,"auto");
+    }
+    static Importer.Result install(File root,File dest,ModelConverter.TextureDecoder decoder,StringBuilder log,String textureResolution)throws Exception {
         Outfits outfits=Outfits.current();
         List<Object> rules=new ArrayList<>(),resources=new ArrayList<>();Set<String> owners=new HashSet<>();
         for(File file:ModConfig.allInis(root)){
@@ -51,7 +54,7 @@ final class GliderMod {
         Json.check(!rules.isEmpty(),"未找到风之翼角色规则");
         Map<String,Object> doc=Json.of("format","gibox-texture-diag","version",1,"name",dest.getName(),"ini","SignatureGliders","character",Characters.SCENE,"rules",rules,"resources",resources,"variables",Collections.emptyList());
         log.append("风之翼：按实际所属角色和衣装匹配，不模拟全局 Present 计数；图鉴图标暂不替换。图片在游戏中按需读取，未展开角色不预载。\n");
-        ModelConverter.Options opt=new ModelConverter.Options().replace(true).source(root.getAbsolutePath(),ModLibrary.signature(root));
+        ModelConverter.Options opt=new ModelConverter.Options().replace(true).textureResolution(textureResolution).source(root.getAbsolutePath(),ModLibrary.signature(root));
         Importer.Result result=new Importer.Result();result.id=Characters.SCENE;result.model=TextureMod.installDocument(root,Characters.SCENE,dest,opt,decoder,log,doc);result.summary="按风之翼所属角色和衣装选择贴图；图鉴图标暂不替换";return result;
     }
 }

@@ -15,8 +15,8 @@
 #include <memory>
 namespace ms {
 namespace model {
-inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=16,maxPartDraws=1024,maxAllow=4096;
-inline constexpr uint64_t maxBlob=768ull*1024*1024;
+inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxActiveDraws=256,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=32,maxPartDraws=1024,maxAllow=4096,maxClauses=512;
+inline constexpr uint64_t maxBlob=1536ull*1024*1024;
 }
 
 inline uint32_t crc32(const uint8_t* p,size_t n,uint32_t crc=0){
@@ -57,10 +57,27 @@ inline Variants variantsOf(const Json& o,unsigned version){Variants v;
   v.defaults=v.combos[size_t(juint(o,"default",0,v.combos.size()-1))];}
  else v.defaults=assignment(jfield(o,"default"),"默认款式");
  return v;}
-// Version 2 "when": declared variables, each once; tuples of their listed values.
+// Version 2 "when": declared variables with allow/deny tuples, OR compact DNF "clauses" (each clause maps var -> allowed values).
 inline When whenOf(const Json& w,const Variants& v,const std::string& what){When out;if(w.type==Json::Null)return out;require(w.type==Json::Object,what+"：when 不是对象");
+ if(w.at("clauses").type!=Json::Null){
+  for(const auto& c:jarr(w,"clauses",1,model::maxClauses)){
+   require(c.type==Json::Object&&!c.object.empty()&&c.object.size()<=model::maxVars,what+"：when.clauses 无效");
+   std::map<std::string,std::vector<int>> cl;
+   for(const auto& kv:c.object){
+    auto* values=valuesOf(v,kv.first);require(values!=nullptr,what+"：when 引用了未声明的变量："+kv.first);
+    require(kv.second.type==Json::Array&&!kv.second.array.empty()&&kv.second.array.size()<=64,what+"：when.clauses 取值无效："+kv.first);
+    std::vector<int> allowed;allowed.reserve(kv.second.array.size());
+    for(const auto& item:kv.second.array){int x=jint(item,what+" 的 when 取值");require(std::find(values->begin(),values->end(),x)!=values->end(),what+"：when 中的取值未在变量中列出："+kv.first);allowed.push_back(x);}
+    cl.emplace(kv.first,std::move(allowed));
+   }
+   out.clauses.push_back(std::move(cl));
+  }
+  return out;
+ }
  for(auto& n:jarr(w,"vars",1,model::maxVars)){require(n.type==Json::String&&valuesOf(v,n.string)!=nullptr,what+"：when 引用了未声明的变量");require(std::find(out.vars.begin(),out.vars.end(),n.string)==out.vars.end(),what+"：when 中变量重复");out.vars.push_back(n.string);}
- for(auto& t:jarr(w,"allow",1,model::maxAllow)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
+ const bool hasDeny=w.at("deny").type!=Json::Null;
+ out.negate=hasDeny;
+ for(auto& t:jarr(w,hasDeny?"deny":"allow",1,model::maxAllow)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
   for(size_t i=0;i<t.array.size();i++){int x=jint(t.array[i],what+" 的 when 取值");auto* values=valuesOf(v,out.vars[i]);require(std::find(values->begin(),values->end(),x)!=values->end(),what+"：when 中的取值未在变量中列出："+out.vars[i]);tuple.push_back(x);}
   out.allow.insert(tuple);}
  return out;}
@@ -130,11 +147,11 @@ struct Geometry {unsigned n=0,ni=0;Bytes positions,normals,uvs,indices;
  const uint8_t* pos()const{return positions.data();}const uint8_t* norm()const{return normals.data();}const uint8_t* uv()const{return uvs.data();}const uint8_t* idx()const{return indices.data();}};
 // One draw of a part: an index range, the material in a renderer slot, and when it is drawn.
 struct DrawSpec {Submesh sub;Material row;When when;};
-// The draws in effect for an assignment, in file order; none: one empty draw, so the part shows nothing (at most 64).
+// The draws in effect for an assignment, in file order; none: one empty draw, so the part shows nothing.
 inline void activeDraws(const std::vector<DrawSpec>& draws,const Assignment& a,std::vector<Submesh>& subs,std::vector<Material>& rows){subs.clear();rows.clear();
  for(auto& d:draws)if(drawn(d.when,a)){subs.push_back(d.sub);rows.push_back(d.row);}
  if(subs.empty()&&!draws.empty()){subs.push_back({0,0});rows.push_back({draws[0].row.name,0});}
- require(subs.size()<=64,"同时绘制超过 64 次");}
+ require(subs.size()<=model::maxActiveDraws,"同时绘制超过 256 次");}
 // One submesh of a part: the index ranges it draws, in draw order, and the material row of the renderer slot it uses.
 struct MergedDraw {Material row;std::vector<Submesh> ranges;unsigned count=0;};
 // The draws in effect as submeshes. merge: neighbours with the same row (material name and slot, so the same Material on
@@ -148,6 +165,7 @@ inline std::vector<MergedDraw> mergeDraws(const std::vector<Submesh>& subs,const
   auto& d=out.back();if(!subs[i].count)continue;auto& last=d.ranges.back();
   if(!last.count)last=subs[i];else if(last.start+last.count==subs[i].start)last.count+=subs[i].count;else d.ranges.push_back(subs[i]);
   d.count+=subs[i].count;}
+ require(out.size()<=model::maxDraws,"同时绘制子网格超过 64 个");
  return out;}
 // A submesh's indices (4 bytes each), its ranges joined in order.
 inline Bytes joinedIndices(const Bytes& indices,const MergedDraw& d){Bytes out;out.reserve(4ull*d.count);
@@ -196,6 +214,9 @@ struct LogicSpec {
  // The [Key] sections the App offers as buttons (cycle and toggle; 0.7.37): the file they are in, the section as
  // that file writes it, their type. A press goes to the core as a key event, never straight to a variable.
  struct Key {size_t file=0;std::string section,type;bool back=false;};std::vector<Key> keys;   // back: a cycle with back = (the App's "previous")
+ // Collapsed coupled-key virtual variables: one variant variable expands to multiple INI globals per preset index.
+ struct Bundle {std::vector<std::string> members;std::vector<std::vector<int>> presets;};
+ std::map<std::string,Bundle> bundles;
  // An outfit model whose Present program follows the game (clock, its draws; 0.7.40): the converter could not show
  // it finite, converted every outfit its draws can show, and the core picks among them by real time and keys.
  bool driven=false;
@@ -221,7 +242,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
    x.bindings[kv.first]=uint32_t(std::stoul(kv.second.string,nullptr,16));}
   for(auto& c:jarr(p,"checks",1,32)){require(c.type==Json::String&&logicSlot(c.string),"logic：检查项无效："+x.name);x.checks.push_back(c.string);}
   const auto& call=p.at("call");if(call.type!=Json::Null){require(call.type==Json::Object&&call.object.size()<=6,"logic：调用参数无效："+x.name);
-   static const std::set<std::string> keys={"vertex_count","index_count","instance_count","first_vertex","first_index","first_instance"};
+   static const std::set<std::string> keys={"vertex_count","index_count","instance_count","first_vertex","first_index","first_instance","draw_type"};
    for(auto& kv:call.object){require(keys.count(kv.first),"logic：未知的调用参数："+kv.first);x.call[kv.first]=float(jnum(kv.second,0,0xffffffffull,"logic 调用参数 "+kv.first));}}
   l.passes.push_back(std::move(x));}
  const auto& parts=jfield(j,"fields");require(parts.type==Json::Object&&!parts.object.empty()&&parts.object.size()<=256,"logic：fields 无效");
@@ -242,6 +263,13 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
  l.driven=jbool(j,"driven",false);require(!l.driven||!animation.present(),"logic：driven 仅用于款式模型");
  const auto& keys=j.at("keys");if(keys.type!=Json::Null)for(auto& k:jarr(j,"keys",0,256)){LogicSpec::Key x;x.file=size_t(juint(k,"file",0,l.files.size()-1));x.section=jstr(k,"section",256);x.type=jstr(k,"type",16);x.back=jbool(k,"back",false);
   require(x.section.size()>3&&(x.section[0]|32)=='k'&&(x.section[1]|32)=='e'&&(x.section[2]|32)=='y'&&x.section.find_first_of("\\[]\r\n")==std::string::npos,"logic：按键段名无效："+x.section);require(x.type=="cycle"||x.type=="toggle"||x.type=="activate"||x.type=="hold","logic：按键类型无效："+x.type);l.keys.push_back(std::move(x));}
+ const auto& bundles=j.at("bundles");if(bundles.type!=Json::Null){require(bundles.type==Json::Object&&bundles.object.size()<=model::maxVars,"logic：bundles 无效");
+  for(auto& kv:bundles.object){require(kv.first.size()>1&&kv.first[0]=='$'&&kv.second.type==Json::Object,"logic：bundle 无效："+kv.first);LogicSpec::Bundle b;
+   for(auto& m:jarr(kv.second,"members",2,64)){require(m.type==Json::String&&m.string.size()>1&&m.string[0]=='$',"logic：bundle 成员无效");b.members.push_back(m.string);}
+   for(auto& pr:jarr(kv.second,"presets",1,64)){require(pr.type==Json::Array&&pr.array.size()==b.members.size(),"logic：bundle 预设长度不符");std::vector<int> row;
+    for(auto& v:pr.array)row.push_back(jint(v,"logic：bundle 预设值"));
+    b.presets.push_back(std::move(row));}
+   l.bundles[kv.first]=std::move(b);}}
  return l;}
 struct ModelFile {std::string name,path,generation;unsigned id=0;std::vector<std::string> names;bool originalMaterials=false,diffuseOnly=false;Variants variants;std::vector<PartFile> parts;std::map<std::string,MaterialFile> materials;uint64_t blobSize=0;uint32_t blobCrc=0;AnimationSpec animation;std::vector<TextureSwap> swaps;LogicSpec logic;};
 

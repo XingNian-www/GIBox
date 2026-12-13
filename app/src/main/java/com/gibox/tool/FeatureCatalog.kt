@@ -3,7 +3,9 @@ package com.gibox.tool
 internal data class Feature(val title:String,val words:String,val page:Screen,val icon:Glyph)
 internal val features = listOf(
     Feature("模组管理","Mod Management MOD 导入 启用 款式 角色 场景 风之翼 加载图片 重新转换",Screen.Mods,Glyph.Parcel),
-    Feature("辅助功能","Accessibility 隐藏用户UID 角色 MOD 同时替换对应 NPC 随身合成台 取消角色渐隐 加载图片比例",Screen.Accessibility,Glyph.Accessibility),
+    Feature("辅助功能","Accessibility 游戏内虚拟键盘 Xposed 悬浮虚拟键盘 ROOT PC 按键 隐藏用户UID 角色 MOD 同时替换对应 NPC 随身合成台 取消角色渐隐 加载图片比例",Screen.Accessibility,Glyph.Accessibility),
+    Feature("游戏内虚拟键盘（Xposed 免权限）","PC 键盘 快捷键 悬浮窗 虚拟键盘 Xposed 免权限 按键切换",Screen.Accessibility,Glyph.Grid),
+    Feature("独立进程悬浮键盘（支持 ROOT 授权）","PC 键盘 独立悬浮窗 ROOT appops 虚拟键盘",Screen.Accessibility,Glyph.Grid),
     Feature("设置","Settings 打开目录 文件夹 hash 模式 匹配 采集 完整诊断 替换方式 动画 3DMigoto 骨骼 手动转换",Screen.Settings,Glyph.Wrench),
     Feature("关于","About Version 版本 开源 许可证 查看源代码 View Source Code GitHub",Screen.About,Glyph.Info),
     Feature("调试","调试设置 Debug",Screen.Debug,Glyph.Wrench),

@@ -77,6 +77,8 @@ public final class Control {
         JSONArray a = load(pkg).optJSONArray("selected"); if (a != null) for (int i = 0; i < a.length(); i++) if (model.equals(a.optString(i))) return true; return false;
     }
     public static boolean enabled(String pkg) { return load(pkg).optBoolean("enabled", false); }
+    public static boolean inGameKeyboard(String pkg) { return load(pkg).optBoolean("inGameKeyboard", false); }
+    public static synchronized void setInGameKeyboard(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("inGameKeyboard", on); save(pkg, j); }
     public static boolean synthesisButton(String pkg) { return load(pkg).optBoolean("synthesisButton", false); }
     public static synchronized void setSynthesisButton(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("synthesisButton", on); save(pkg, j); }
     public static String cameraFade(String pkg){return cameraFade(load(pkg));}
@@ -89,6 +91,10 @@ public final class Control {
     public static String loadingFit(String pkg){return loadingFit(load(pkg));}
     static String loadingFit(JSONObject control){String v=control.optString("loadingFit","original");for(String s:LOADING_FITS)if(s.equals(v))return v;return "original";}
     public static synchronized void setLoadingFit(String pkg,String value)throws Exception{boolean valid=false;for(String s:LOADING_FITS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("加载图片比例无效");JSONObject j=load(pkg);j.put("loadingFit",value);save(pkg,j);}
+    public static final String[] TEXTURE_RESOLUTIONS={"auto","1024","2048","4096"};
+    public static String textureResolution(String pkg){return textureResolution(load(pkg));}
+    static String textureResolution(JSONObject control){String v=control.optString("textureResolution","auto");for(String s:TEXTURE_RESOLUTIONS)if(s.equals(v))return v;return "auto";}
+    public static synchronized void setTextureResolution(String pkg,String value)throws Exception{boolean valid=false;for(String s:TEXTURE_RESOLUTIONS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("MOD 贴图分辨率档位无效");JSONObject j=load(pkg);j.put("textureResolution",value);save(pkg,j);}
     public static boolean npcModels(String pkg) { return load(pkg).optBoolean("npcModels", false); }
     public static synchronized void setNpcModels(String pkg, boolean on) throws Exception { JSONObject j=load(pkg); j.put("npcModels", on); save(pkg,j); }
     /** Replaced characters held at the full model (LOD0) by the game's own LOD component (control.json "lodPin", default on). */

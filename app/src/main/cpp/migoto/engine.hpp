@@ -51,6 +51,7 @@ struct DrawInfo {
  std::map<std::string,float> call;   // vertex_count, index_count, instance_count, first_vertex, first_index, first_instance, ...
 };
 struct IssuedDraw {std::string kind,where;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;};
+struct Quad2D {float x=0,y=0,w=0,h=0;std::string texture,shader,slot;};
 struct DrawResult {
  bool skip=false;                        // handling = skip: the game's own draw does not happen
  std::vector<IssuedDraw> draws;          // draws the command lists issue, with the slots at that moment
@@ -85,7 +86,7 @@ struct Preset {
 struct KeySection {std::string name,ns,type;std::vector<std::string> keys,backs;std::vector<Preset> presets;int current=-1;bool wrap=true,smart=true;int delay=0,releaseDelay=0;};
 
 struct RunState:Context {
- Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
+ Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot,customShader;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
 };
@@ -96,6 +97,12 @@ public:
  Diagnostics diag;IniSet ini;std::vector<Event>* trace=nullptr;
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
+ std::map<std::string,std::unique_ptr<ListSection>> customShaderLists;   // populated when captureQuads is enabled
+ bool captureQuads=false;
+ // Menu capture only: a previous layer may leave both banks and multiple textures bound.
+ std::string menuTextureSlot;
+ int menuParamBank=87;
+ std::vector<Quad2D> quads;
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::vector<KeySection> keys;
@@ -123,6 +130,7 @@ public:
   if(!ns.empty()&&namespacedSection(name,ns,n)){auto it=m.find(lower(n));if(it!=m.end())return &it->second;}
   auto it=m.find(lower(name));return it==m.end()?nullptr:&it->second;}
  ListSection* listSection(const std::string& name,const std::string& ns){auto* p=bySection(lists,name,ns);return p?p->get():nullptr;}
+ ListSection* customShaderSection(const std::string& name,const std::string& ns){auto* p=bySection(customShaderLists,name,ns);return p?p->get():nullptr;}
  std::string resourceKey(const std::string& name,const std::string& ns){auto* r=bySection(resources,name,ns);return r?lower(r->name):std::string();}
  std::vector<const TextureOverride*> matches(uint32_t hash,const DrawInfo* d){std::vector<const TextureOverride*> out;auto it=overrides.find(hash);if(it==overrides.end())return out;
   for(auto& t:it->second){if(t.drawMatch){if(!d)continue;bool ok=true;for(auto& m:t.match){auto c=d->call.find(m.first);
@@ -209,7 +217,9 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
  if(explicitList)explicitList->commands.push_back(c);else if(sensible)sensible->commands.push_back(c);else{pre.commands.push_back(c);post.commands.push_back(c);}}
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
- void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
+ void run(RunState& s)override{float v=value(s);if(param){
+   if(s.e.captureQuads && (index==87||index==88) && (comp=='x'||comp=='y'))s.e.menuParamBank=index;
+   auto k=std::make_pair(index,comp);float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
   float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if((var->flags&VarPersist)&&v!=b)s.e.persistDirty=true;}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
@@ -222,8 +232,16 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
 struct Skip:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
-struct CustomShaderRun:Command {Kind kind()const override{return Kind::CustomShader;}std::string name,where;void run(RunState& s)override{s.e.note(Event::Unported,where,"run = "+name);if(s.result)s.result->customShaders.push_back(name);}};
-struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);}};
+struct CustomShaderRun:Command {Kind kind()const override{return Kind::CustomShader;}std::string name,ns,where;bool together=false;void run(RunState& s)override{
+  if(s.e.captureQuads){if(ListSection* target=s.e.customShaderSection(name,ns)){if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (2d pre+post)":s.post?" (2d post)":" (2d pre)"));
+    std::string prev=s.customShader;s.customShader=target->name;
+    if(together){bool prevPost=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=prevPost;}
+    else s.e.runList(s.post?target->post:target->pre,s);
+    s.customShader=prev;return;}}
+  s.e.note(Event::Unported,where,"run = "+name);if(s.result)s.result->customShaders.push_back(name);}};
+struct ClearSlot:Command {Kind kind()const override{return Kind::Unported;}std::string slot,where,what;void run(RunState& s)override{
+  if(s.e.captureQuads&&s.bindings){s.bindings->erase(slot);return;}s.e.note(Event::Unported,where,what);}};
+struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{if(!s.e.captureQuads)s.e.note(Event::Unported,where,what);}};
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false;
  Ref resolve(RunState& s){if(src=="null")return Ref{Ref::Null,0,{}};
@@ -231,12 +249,22 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   auto c=s.e.customResources.find(src);if(c!=s.e.customResources.end())return c->second;return Ref::mod(src);}
  void run(RunState& s)override{Ref r=resolve(s);std::string to=dst=="this"?s.thisSlot:dst;
   if(dstResource){s.e.customResources[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;}
-  if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
+  if(!s.draw&&!s.e.captureQuads&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
+  if(s.e.captureQuads && startsWith(to,"ps-t") && r.kind==Ref::Mod)s.e.menuTextureSlot=to;
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;
+ void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(float(toInt32(a(s))));d.bindings=*s.bindings;
+  if(s.e.captureQuads&&!s.customShader.empty()&&type=="draw"&&s.e.quads.size()<1024){
+   int bank=s.e.menuParamBank;
+   float w=s.param(bank,'x'),h=s.param(bank,'y'),x=s.param(bank,'z'),y=s.param(bank,'w');
+   std::string tex,slot;
+   const char* preferred[]={s.e.menuTextureSlot.c_str(),"ps-t100","ps-t127","ps-t101","ps-t126","ps-t0"};
+   for(const char* p:preferred){auto it=d.bindings.find(p);if(it!=d.bindings.end()&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=p;break;}}
+   if(tex.empty())for(auto it=d.bindings.rbegin();it!=d.bindings.rend();++it)if(startsWith(it->first,"ps-t")&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=it->first;break;}
+   if(w>0&&h>0&&std::isfinite(x)&&std::isfinite(y)&&std::isfinite(w)&&std::isfinite(h)&&!tex.empty())s.e.quads.push_back({x,y,w,h,tex,s.customShader,slot});
+   return;}
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
-  s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
+  s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else if(!s.e.captureQuads)s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
 // ------------------------------------------------------------------ context
 inline RunState::RunState(Engine& engine):e(engine){}
@@ -283,6 +311,9 @@ inline void Engine::parseConstantsGlobals(std::vector<Line>& rest){
   Var var;var.name=name;var.value=v;var.flags=flags;globals[name]=var;initial[name]=v;}}
 
 // The keys of a [TextureOverride] that are its own settings, not commands (IniHandler.cpp TextureOverrideIniKeys).
+inline const std::set<std::string>& customShaderKeys(){static const std::set<std::string> k={"vs","ps","hs","ds","gs","cs","blend","blend_factor","alpha","cull","fill","topology",
+ "sampler","depth_enable","depth_write_mask","depth_func","stencil_enable","stencil_read_mask","stencil_write_mask","front","back","max_executions_per_frame",
+ "substream_output","model","o0","o1","o2","o3","o4","o5","o6","o7","od","d","u0","u1","u2","u3","u4","u5","u6","u7"};return k;}
 inline const std::set<std::string>& overrideKeys(){static const std::set<std::string> k={"hash","format","width","height","width_multiply","height_multiply",
  "override_byte_stride","override_vertex_count","uav_byte_stride","iteration","filter_index","expand_region_copy","deny_cpu_read","match_priority",
  "match_type","match_usage","match_bind_flags","match_cpu_access_flags","match_misc_flags","match_byte_width","match_stride","match_mips","match_format",
@@ -339,15 +370,20 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   if(!slotName(val)&&val!="this")return false;
   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
  if(key=="run"){
-  if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->where=where;c->line=line.raw;
-   limitation(where,"Android 上不运行自定义着色器（仅记录）");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+  if(startsWith(val,"customshader")||startsWith(val,"builtincustomshader")){auto c=std::make_shared<CustomShaderRun>();c->name=val;c->ns=ns;c->where=where;c->line=line.raw;c->together=explicitList!=nullptr;
+   if(!captureQuads)limitation(where,"Android 上不运行自定义着色器（仅记录）");
+   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
   if(startsWith(val,"commandlist")||startsWith(val,"builtincommandlist")){ListSection* t=listSection(val,ns);
    if(!t&&startsWith(val,"builtincommandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;   // defined inside 3DMigoto, not in an INI
-    limitation(where,"内置命令列表作用于 D3D 状态，不可用");add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
+    if(!captureQuads)limitation(where,"内置命令列表作用于 D3D 状态，不可用");
+    add(c,explicitList,nullptr,ls.pre,ls.post);return true;}
    if(!t)return false;
    auto c=std::make_shared<RunList>();c->target=t;c->together=explicitList!=nullptr;c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
  if(key=="handling"){if(val=="skip"){auto c=std::make_shared<Skip>();c->where=where;c->line=line.raw;add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
   if(val=="abort"){auto c=std::make_shared<Abort>();c->where=where;c->line=line.raw;add(c,explicitList,nullptr,ls.pre,ls.post);return true;}}
+ if(key=="clear"&&slotName(val)){auto c=std::make_shared<ClearSlot>();c->slot=val;c->where=where;c->what=line.raw;c->line=line.raw;
+  if(!captureQuads)limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");
+  add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","clear","analyse_options","dump","special","store"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,key=="preset"||key=="exclude_preset"?nullptr:&ls.pre,ls.pre,ls.post);return true;}
@@ -409,7 +445,8 @@ inline void Engine::parseKey(const Section& s){
  if(k.delay||k.releaseDelay)limitation("["+s.name+"]","按键 delay / release_delay 未移植");
  auto parseRun=[&](Preset& p,const std::string& text){if(text.empty())return;std::string v=lower(trim(text));ListSection* t=listSection(v,k.ns);
   if(!t){warning("["+s.name+"]","无效的 run=\""+text+"\"");return;}
-  p.run=std::make_unique<ListSection>();p.run->name=s.name+" run";auto c=std::make_shared<RunList>();c->target=t;c->where="["+s.name+"] run = "+v;
+  if(!p.run){p.run=std::make_unique<ListSection>();p.run->name=s.name+" run";}
+  auto c=std::make_shared<RunList>();c->target=t;c->where="["+s.name+"] run = "+v;
   add(c,nullptr,nullptr,p.run->pre,p.run->post);p.run->post.post=true;};
  auto parseCondition=[&](Preset& p,const std::string& text){if(text.empty())return;
   try{p.condition=expression(text,k.ns,nullptr,false);p.conditional=true;}catch(const SyntaxError& e){warning("["+s.name+"]","无效的 condition = \""+text+"\"："+e.what());}};
@@ -423,15 +460,21 @@ inline void Engine::parseKey(const Section& s){
   parseCondition(p,get("condition"));parseRun(p,get("run"));k.presets.push_back(std::move(p));}
  else{k.wrap=get("wrap").empty()?true:(lower(get("wrap"))!="0"&&lower(get("wrap"))!="false"&&lower(get("wrap"))!="no"&&lower(get("wrap"))!="off");
   k.smart=get("smart").empty()?true:(lower(get("smart"))!="0"&&lower(get("smart"))!="false"&&lower(get("smart"))!="no"&&lower(get("smart"))!="off");
-  auto split=[](const std::string& t){std::vector<std::string> out;if(t.empty())return out;size_t start=0;for(;;){size_t c=t.find(',',start);out.push_back(trim(t.substr(start,c==std::string::npos?std::string::npos:c-start)," "));if(c==std::string::npos)break;start=c+1;}return out;};
+  auto split=[](const std::string& t){std::vector<std::string> out;if(t.empty())return out;size_t start=0;for(;;){size_t c=t.find(',',start);out.push_back(trim(t.substr(start,c==std::string::npos?std::string::npos:c-start)," "));if(c==std::string::npos||c+1==t.size())break;start=c+1;}return out;};
   std::vector<std::pair<std::string,std::vector<std::string>>> columns;for(auto& v:vars)columns.push_back({v.first,split(v.second)});
   auto tr=split(get("transition")),rtr=split(get("release_transition")),tt=split(get("transition_type")),rtt=split(get("release_transition_type")),cond=split(get("condition")),run=split(get("run"));
   size_t n=0;for(auto& c:columns)n=std::max(n,c.second.size());for(auto* c:{&tr,&rtr,&tt,&rtt,&cond,&run})n=std::max(n,c->size());
-  auto at=[](const std::vector<std::string>& c,size_t i){return i<c.size()?c[i]:std::string();};
+  // KeyOverrideCycleParam::next leaves cur intact on EOF (but not on an interior blank).
+  auto at=[](const std::vector<std::string>& c,size_t i){return c.empty()?std::string():c[std::min(i,c.size()-1)];};
+  // Override.cpp reuses both lists across rows, copying their current prefix into each preset.
+  // Bound quadratic growth on untrusted inputs; ordinary variable-only cycles are unaffected.
+  if(!run.empty()&&n>256){limitation("["+s.name+"]","含 run 的 cycle 超过 256 档");return;}
   for(size_t i=0;i<n;i++){Preset p;
    for(auto& c:columns){std::string cell=at(c.second,i);if(cell.empty())continue;char* end=nullptr;float f=std::strtof(cell.c_str(),&end);if(end==cell.c_str())continue;   // sscanf("%f"): a blank entry leaves it alone
     int pi;char pc;if(iniParam(c.first,pi,pc))p.params[{pi,pc}]=f;else if(Var* var=lookupVar(c.first,k.ns))p.vars[var]=f;}
    p.transition=std::atoi(at(tr,i).c_str());p.releaseTransition=std::atoi(at(rtr,i).c_str());p.cosine=lower(at(tt,i))=="cosine";p.releaseCosine=lower(at(rtt,i))=="cosine";
+   if(i && k.presets.back().run){p.run=std::make_unique<ListSection>();auto& prev=*k.presets.back().run;
+    p.run->name=prev.name;p.run->pre=prev.pre;p.run->post=prev.post;}
    parseCondition(p,at(cond,i));parseRun(p,at(run,i));k.presets.push_back(std::move(p));}}
  keys.push_back(std::move(k));}
 
@@ -440,7 +483,9 @@ inline void Engine::load(const std::vector<IniFile>& files){
  for(auto& f:files)ini.add(f,[this](const std::string& cond,const std::string& ns){bool ok;float v=staticValue(lower(cond),ns,"include 条件",ok);return ok&&v!=0;});
  std::vector<Line> constants;parseConstantsGlobals(constants);
  // Every command list section exists before any is parsed, so a run may name one defined later.
- for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||istarts(s.name,"ShaderOverride")||istarts(s.name,"ShaderRegex")||istarts(s.name,"CustomShader")||istarts(s.name,"BuiltInCustomShader")||istarts(s.name,"Clear"))continue;
+ for(auto& kv:ini.sections){const Section& s=kv.second;
+  if(captureQuads&&istarts(s.name,"CustomShader")){auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;customShaderLists[kv.first]=std::move(ls);continue;}
+  if(!isCommandListSection(s.name)||istarts(s.name,"ShaderOverride")||istarts(s.name,"ShaderRegex")||istarts(s.name,"CustomShader")||istarts(s.name,"BuiltInCustomShader")||istarts(s.name,"Clear"))continue;
   auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;lists[kv.first]=std::move(ls);}
  for(auto& kv:ini.sections){const Section& s=kv.second;
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
@@ -453,6 +498,7 @@ inline void Engine::load(const std::vector<IniFile>& files){
   if(lower(ls.name)=="constants"){parseList(ls,constants,{});continue;}
   bool texture=istarts(ls.name,"TextureOverride");parseList(ls,s->lines,texture?overrideKeys():std::set<std::string>());
   if(texture)parseTextureOverride(*s,ls);}
+ if(captureQuads)for(auto& kv:customShaderLists){ListSection& ls=*kv.second;const Section* s=ini.find(ls.name);if(s)parseList(ls,s->lines,customShaderKeys());}
  for(auto& kv:overrides)std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return a.priority!=b.priority?a.priority<b.priority:a.name<b.name;});
  for(auto* s:ini.withPrefix("Key"))parseKey(*s);}
 

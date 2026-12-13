@@ -12,8 +12,18 @@ final class Fixtures {
  /** A version 2 part's draws in effect for some variable values (the others at their defaults), as the runtime picks them. */
  static List<Object> draws(File d,int part,Map<String,Integer> chosen)throws Exception{ModelManifest m=ModelManifest.read(d);Map<String,Integer> a=new HashMap<>(m.defaults);a.putAll(chosen);List<Object> out=new ArrayList<>();
   for(Object o:Json.arr(part(d,part).get("draws"),"draws",1,1024)){Map<String,Object> x=Json.obj(o,"draw");Object w=x.get("when");boolean on=w==null;
-   if(w!=null){Map<String,Object> wm=Json.obj(w,"when");List<Object> vars=Json.arr(wm.get("vars"),"vars",1,16);
-    for(Object t:Json.arr(wm.get("allow"),"allow",1,4096)){List<Object> tuple=Json.arr(t,"tuple",vars.size(),vars.size());boolean all=true;for(int i=0;i<vars.size();i++)all&=Json.integer(tuple.get(i),"value",-1000000,1000000)==a.get((String)vars.get(i));on|=all;}}
+   if(w!=null){Map<String,Object> wm=Json.obj(w,"when");
+    if(wm.get("clauses")!=null){
+     for(Object co:Json.arr(wm.get("clauses"),"clauses",1,512)){Map<String,Object> cm=Json.obj(co,"clause");boolean all=true;
+      for(Map.Entry<String,Object> ce:cm.entrySet()){Integer val=a.get(ce.getKey());boolean hit=false;
+       for(Object vo:Json.arr(ce.getValue(),"vals",1,64))if(val!=null&&Json.integer(vo,"value",-1000000,1000000)==val){hit=true;break;}
+       all&=hit;}
+      on|=all;}
+    }else{
+     List<Object> vars=Json.arr(wm.get("vars"),"vars",1,32);boolean deny=wm.get("deny")!=null;boolean hit=false;
+     for(Object t:Json.arr(wm.get(deny?"deny":"allow"),deny?"deny":"allow",1,4096)){List<Object> tuple=Json.arr(t,"tuple",vars.size(),vars.size());boolean all=true;for(int i=0;i<vars.size();i++)all&=Json.integer(tuple.get(i),"value",-1000000,1000000)==a.get((String)vars.get(i));hit|=all;}
+     on=deny?!hit:hit;
+    }}
    if(on)out.add(x);}
   return out;}
  static Map<String,Integer> set(String var,int value){return Collections.singletonMap(var,value);}

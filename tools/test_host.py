@@ -33,6 +33,10 @@ run(['g++',*flags,'tests/migoto_parity.cpp','-o',out/'migoto_parity'])
 if (root/'tests/runtime_test.cpp').exists():
     run(['g++',*flags,'-pthread','tests/runtime_test.cpp','app/src/main/cpp/runtime.cpp','-o',out/'runtime_test'])
     run([out/'runtime_test'])
+    run(['g++',*flags,'-pthread','tests/morph_runtime_test.cpp','app/src/main/cpp/runtime.cpp','-o',out/'morph_runtime_test'])
+    run([out/'morph_runtime_test'])
+run(['g++',*flags,'tests/morph_test.cpp','-o',out/'morph_test'])
+run([out/'morph_test'])
 # A module targeting Xposed API 102 cannot load de.robv.android.xposed classes: whatever the modern entry reaches
 # (ModernEntry -> Loader -> Control, NativeBridge) must not refer to them, or loading it fails (0.7.66 / 0.7.67).
 for name in ['ModernEntry','Loader','Control','NativeBridge','ModuleStatus','SharedMods']:
@@ -49,9 +53,16 @@ stubs=host_stubs.write(stubsrc)
 run([java,'com.sun.tools.javac.Main','--release','8','-d',stubclasses,*stubs])
 sources=sorted((root/'app/src/main/java').rglob('*.java'))
 run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
+run(['g++',*flags,'tests/ini_dump.cpp','-o',out/'ini_dump'])
+run(['python3','-I','tools/ini_parity.py'])
+run(['python3','-I','tools/expr_parity.py'])
+run(['python3','-I','tools/key_parity.py'])
+run([java,'-cp',classes,'com.gibox.tool.MorphCompilerTest'])
+run([java,'-cp',classes,'com.gibox.tool.GameMenuTest',out/'core_test'])
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])
+run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.KeyboardWindowTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.SharedModsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.GliderModTest'])
 patterns=out/'gimi-patterns'
