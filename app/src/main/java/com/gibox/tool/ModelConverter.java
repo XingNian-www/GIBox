@@ -113,18 +113,19 @@ public final class ModelConverter {
             }
             for(Section s:blocks){String key=lower(s.name);Section previous=sections.get(key);
                 if(previous==null)sections.put(key,s);
-                else if(key.equals("present")){previous.lines.addAll(s.lines);compatibility.add("已合并重复 Present 段");}
+                else if(key.equals("present")||key.equals("constants")){previous.lines.addAll(s.lines);compatibility.add("已合并重复 "+(key.equals("present")?"Present":"Constants")+" 段");}
                 else if(key.startsWith("key")&&previous.lines.equals(s.lines))compatibility.add("已忽略完全相同的重复按键段："+s.name);
                 // 3DMigoto (IniHandler) parses only the first of two sections with one name and warns about the rest.
                 else compatibility.add("重复的 INI 段 ["+s.name+"]：与 3DMigoto 一样只用第一个，后面的忽略");
             }
             Pattern decl=Pattern.compile("(?i)^(?:global\\s+)?(?:persist\\s+)?(\\$[a-z_][a-z0-9_]*)(?:\\s*=\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?))?\\s*$");
             Pattern cmp=Pattern.compile("(\\$[A-Za-z_][A-Za-z0-9_]*)\\s*(?:===|!==|==|!=|<=|>=|<|>)\\s*(-?\\d+)");
+            Set<Section> drawing=conversionSections(this);
             for(Section section:sections.values())for(String l:section.lines){Matcher m=decl.matcher(l);
                 if(m.matches()&&(lower(section.name).equals("constants")||lower(section.name).equals("persist"))){String v=lower(m.group(1));double n=m.group(2)==null?0:Double.parseDouble(m.group(2));check(Double.isFinite(n),"变量初始值无效："+v);numbers.put(v,n);
                     if(n==Math.rint(n)&&n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE){vars.put(v,(int)n);choices.computeIfAbsent(v,k->new TreeSet<>()).add((int)n);}}
                 // Present counters and fractional periods are not model variants.
-                if(!lower(section.name).equals("present")){Matcher c=cmp.matcher(l);while(c.find())choices.computeIfAbsent(lower(c.group(1)),k->new TreeSet<>()).add(Integer.parseInt(c.group(2)));}
+                if(drawing.contains(section)&&!controlSection(section.name)){Matcher c=cmp.matcher(l);while(c.find())choices.computeIfAbsent(lower(c.group(1)),k->new TreeSet<>()).add(Integer.parseInt(c.group(2)));}
                 if(lower(section.name).startsWith("key")){int eq=l.indexOf('=');if(eq>0&&l.substring(0,eq).trim().startsWith("$")){String v=lower(l.substring(0,eq).trim());for(String v0:l.substring(eq+1).split(","))if(v0.trim().matches("-?\\d+"))choices.computeIfAbsent(v,k->new TreeSet<>()).add(Integer.parseInt(v0.trim()));}}
             }
             for(String v:choices.keySet()){check(!numbers.containsKey(v)||vars.containsKey(v),"模型款式使用非整数变量："+v);check(vars.containsKey(v),"条件变量缺少初始值："+v);}
@@ -1210,7 +1211,13 @@ public final class ModelConverter {
     private static int indexCount(Draw draw,long length,int stride){
         check(length<=256L*1024*1024&&length%stride==0,"索引流长度");
         int count=draw.count==-1?(int)(length/stride)-draw.start:draw.count;
-        check(draw.start>=0&&count>0&&count%3==0&&(long)draw.start+count<=length/stride,"drawindexed 范围");return count;
+        int remaining=(int)(length/stride)-draw.start;
+        check(draw.start>=0&&remaining>0&&count>0&&count%3==0,"drawindexed 范围");
+        if(count<=remaining)return count;
+        // Only tolerate a short final tail of complete triangles in an explicit draw.
+        int excess=count-remaining;
+        check(remaining%3==0&&excess<=96&&excess*50L<=count,"drawindexed 范围");
+        return remaining;
     }
     private static String vertexStreams(Resource pos,Resource blend,Resource tex,boolean rigid,boolean flipped){
         return identity(pos)+"|"+(rigid?"rigid":identity(blend))+"|"+identity(tex)+"|"+flipped;

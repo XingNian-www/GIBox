@@ -56,7 +56,8 @@ public class GameMenuTest {
         restored.frame(null,null,engine);
         check(Json.obj(restored.request.get("vars"),"seed").get("$amount").equals(0.375));
         Path ini=root.resolve("buttons.ini");
-        write(ini,"[Constants]\nglobal persist $coat = 1\nglobal $style = 0\nglobal $timer = 0\n"
+        write(ini,"[Constants]\nglobal persist $coat = 1\nglobal $mx = 0.5\n[Constants]\nglobal $style = 0\nglobal $timer = 0\n"
+            +"[CommandListCursor]\nif $mx > 0.2\n$timer = 1\nendif\n"
             +"[KeyMouse]\nkey = VK_LBUTTON\nrun = CommandListClick\n[CommandListClick]\nrun = CommandListNested\n"
             +"[CommandListNested]\n$coat = 1 - $coat\n$style = $style + 1\nif $style > 2\n$style = 0\nendif\n"
             +"[CommandListOther]\n$timer = 1 - $timer\n"
