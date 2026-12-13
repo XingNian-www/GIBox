@@ -208,6 +208,14 @@ int main(int argc,char**argv){
   auto ref=detail::textureRef(JsonParser(R"({"width":2,"height":2,"mips":2,"colorSpace":"linear","data":[0,20]})").parse(),20,"mip");
   assert(ref.mips==2&&ref.linear(false)&&ref.decoded(authored.pixels).mips==2);
   source.pop_back();rejects([&]{decodeModelDds(source,false);});
+  set(12,1);set(16,4096);source.resize(148+4*(4096+2048),0);source[148+4*4096]=77;
+  auto original=decodeModelDds(source,false);
+  assert(original.w==1024&&original.pixels==decodeModelDds(source,false,TextureColor::Role,1024).pixels);
+  auto half=decodeModelDds(source,false,TextureColor::Role,2048);
+  assert(half.w==2048&&half.h==1&&half.mips==12&&half.pixels[0]==77);
+  auto full=decodeModelDds(source,false,TextureColor::Role,4096);
+  assert(full.w==4096&&full.mips==13&&full.pixels[4*4096]==77);
+  rejects([&]{decodeModelDds(source,false,TextureColor::Role,0);});
  }
  {Bytes source(148+16);auto set=[&](size_t at,uint32_t value){put32(source.data()+at,value);};
   set(0,0x20534444);set(4,124);set(12,3);set(16,4);set(28,2);set(76,32);set(80,4);set(84,0x30315844);

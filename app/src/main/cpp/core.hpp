@@ -127,7 +127,7 @@ inline void remap(Skin& s,const std::vector<int>& map){
 Texture decodeDds(const Bytes& b);
 std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
 std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
-Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role);
+Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role,unsigned limit=1024);
 std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);
 

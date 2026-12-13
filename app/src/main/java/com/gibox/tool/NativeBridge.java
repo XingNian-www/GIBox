@@ -16,9 +16,13 @@ public final class NativeBridge {
         return decodeDds(image);
     }
     static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace) {
+        return decodeModelTexture(image, linear, colorSpace, 1024);
+    }
+    static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace, int limit) {
         if (image.length < 4 || image[0] != 'D' || image[1] != 'D' || image[2] != 'S' || image[3] != ' ')
             return decodeTexture(image);
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        if (limit != 1024) return decodeModelDdsLimited(image, linear, colorSpace, limit);
         return decodeModelDds(image, linear, colorSpace);
     }
     static synchronized byte[] compressedTexture(byte[] image) {
@@ -94,6 +98,7 @@ public final class NativeBridge {
     static native void inputReset();
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
+    private static native byte[] decodeModelDdsLimited(byte[] dds, boolean linear, int colorSpace, int limit);
     private static native byte[] packDdsBlocks(byte[] dds);
     private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit);
 }

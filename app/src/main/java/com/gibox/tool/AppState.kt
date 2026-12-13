@@ -816,6 +816,14 @@ class AppState private constructor(private val context: Context) {
         Control.setExperiment(pkg, key, value)
         AppLog.info(pkg, LOGGER, "experiment $key = $value")
     }
+    fun textureResolution(): String = Control.textureResolution(currentControl)
+    fun setTextureResolution(value: String) = savePreference("保存 MOD 贴图分辨率") { pkg ->
+        Control.setTextureResolution(pkg, value)
+    }
+    private fun conversionDecoder(): ModelConverter.TextureDecoder {
+        val limit = textureResolution().toIntOrNull() ?: return decoder
+        return if (limit == 1024) decoder else createDecoder(limit)
+    }
     fun hashMode(): String = Control.hashMode(currentControl)
     fun setHashMode(mode: String) = savePreference("保存 hash 模式") { pkg ->
         Control.setHashMode(pkg, mode)
@@ -927,6 +935,7 @@ class AppState private constructor(private val context: Context) {
         if (busy != null) return
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
+        val modelDecoder = conversionDecoder()
         convertJob(activate = true) { log, use3dm ->
             val pending = Importer.prepare(source, modsRoot, log)
             try {
@@ -943,7 +952,7 @@ class AppState private constructor(private val context: Context) {
                     ModLibrary.setOverride(pending, "name", name)
                     ModLibrary.setOverride(pending, "id", null)
                     val installed = Importer.commit(pending, modsRoot, name)
-                    Importer.convertAuto(installed, modelsRoot, boneRoot, decoder, log, use3dm)
+                    Importer.convertAuto(installed, modelsRoot, boneRoot, modelDecoder, log, use3dm)
                 }
             } finally { Importer.discard(pending) }
         }
@@ -993,8 +1002,9 @@ class AppState private constructor(private val context: Context) {
 
     fun reconvert(mod: Importer.Mod) {
         if (mod.source == null) return
+        val modelDecoder = conversionDecoder()
         convertJob { log, use3dm ->
-            Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm)
+            Importer.reconvert(mod, modelsRoot, boneRoot, modelDecoder, log, use3dm)
         }
     }
 
@@ -1038,6 +1048,7 @@ class AppState private constructor(private val context: Context) {
             title = "一键重新转换", text = "重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
             onConfirm = {
                 val use3dm = !experiment("skip3dmConversion")
+                val modelDecoder = conversionDecoder()
                 AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
                 work("重新转换", "正在转换...", { _ ->
                     val failed = ArrayList<String>()
@@ -1045,7 +1056,7 @@ class AppState private constructor(private val context: Context) {
                         val name = label(mod.name)
                         val log = StringBuilder()
                         try {
-                            val (_, notes) = convertShared { Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm) }
+                            val (_, notes) = convertShared { Importer.reconvert(mod, modelsRoot, boneRoot, modelDecoder, log, use3dm) }
                             AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
                             for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
                         } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
@@ -1092,12 +1103,13 @@ class AppState private constructor(private val context: Context) {
     fun manualConvert(src: String, bones: String, id: Int, name: String, mapping: String, variants: Boolean) {
         val dest = File(modelsRoot, name)
         if (dest.exists()) { prompt = Prompt("错误", "输出目录已经存在，请换一个模型名：$dest"); return }
+        val modelDecoder = conversionDecoder()
         work("手动转换", "正在转换...", { log ->
             val shared = sharedModels ?: configureShared()
             shared.convert {
                 val options = ModelConverter.Options().mapping(mapping).variants(variants).replace(true)
                 options.indexedVulkan = true
-                val out = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
+                val out = ModelConverter.convert(File(src), File(bones), dest, id, options, modelDecoder, log)
                 Pair(out, shared.publish(out))
             }
         }) { (out, failures) ->
@@ -1219,7 +1231,11 @@ class AppState private constructor(private val context: Context) {
     })
 
     // ---------------------------------------------------------------- background work, errors
-    private val decoder = object : ModelConverter.TextureDecoder {
+    private val decoder = createDecoder(1024)
+    private fun createDecoder(limit: Int): ModelConverter.TextureDecoder = object : ModelConverter.TextureDecoder {
+        override fun modelTextureLimit() = limit
+        override fun decodeMaterial(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
+            NativeBridge.decodeModelTexture(image, linear, colorSpace, limit)
         override fun decode(image: ByteArray): ByteArray = NativeBridge.decodeTexture(image)
         override fun decodeModel(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
             NativeBridge.decodeModelTexture(image, linear, colorSpace)

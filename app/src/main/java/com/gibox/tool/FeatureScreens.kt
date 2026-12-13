@@ -158,6 +158,7 @@ internal fun SettingsScreen(state: AppState, target: String?) {
     PreferencePage("设置", state::back) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
+        val textureResolution = remember(state.game, revision) { state.textureResolution() }
         val hashMode = remember(state.game, revision) { state.hashMode() }
         Group {
             ActionRow("打开 Mods 文件夹", showNext = true,
@@ -168,6 +169,11 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
+            Divider()
+            ChoiceRow("MOD 贴图分辨率", textureResolution,
+                listOf("auto" to "默认", "1024" to "1K", "2048" to "2K", "4096" to "4K"),
+                "仅限制新导入或重新转换的模型贴图长边，不放大小图。默认上限 1024，高分辨率会增加内存和存储占用",
+                modifier = focusRow("MOD 贴图分辨率", target), change = state::setTextureResolution)
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {

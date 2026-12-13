@@ -119,6 +119,16 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) x = new JSONObject();
         x.put(key, value); j.put("experiments", x); save(pkg, j);
     }
+    static String textureResolution(JSONObject control) {
+        String mode = control.optString("textureResolution", "auto");
+        return mode.equals("1024") || mode.equals("2048") || mode.equals("4096") ? mode : "auto";
+    }
+    static synchronized void setTextureResolution(String pkg, String mode) throws Exception {
+        JSONObject j = load(pkg);
+        if (mode.equals("auto")) j.remove("textureResolution");
+        else j.put("textureResolution", mode);
+        save(pkg, j);
+    }
     /** "hashMode" (1.0.3, read by the game at its start): off / match (each index upload hashed once, as uploaded, against
      *  the mods' rules, like XXMI in normal play) / collect (also every shown mesh, characters, NPCs and monsters, into
      *  hash-map.json and hash-report.txt) / full (every hash form, ib-hashes.txt, per-mesh candidates). Without it, the
