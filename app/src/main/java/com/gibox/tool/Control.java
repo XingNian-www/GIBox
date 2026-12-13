@@ -167,10 +167,10 @@ public final class Control {
     public static void pressKey(String pkg, String model, int file, String section, boolean back) throws Exception { keyInput(pkg, model, file, section, back, -1, null); }
     /** One key input: a press (back: a cycle's back =), "select" a cycle's preset by position (activated as stepping to it
      *  would: its condition, transition and run list), or "hold" "down" / "up" for a hold key. */
-    public static synchronized void keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
-        keyInputWithVariables(pkg, model, file, section, back, select, hold, java.util.Collections.emptyMap());
+    public static synchronized long keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
+        return keyInputWithVariables(pkg, model, file, section, back, select, hold, java.util.Collections.emptyMap());
     }
-    public static synchronized void keyInputWithVariables(String pkg, String model, int file, String section, boolean back,
+    public static synchronized long keyInputWithVariables(String pkg, String model, int file, String section, boolean back,
             int select, String hold, java.util.Map<String,Integer> values) throws Exception {
         JSONObject j = load(pkg);
         updateVariables(j, model, values);
@@ -179,8 +179,11 @@ public final class Control {
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);
         if (select >= 0) p.put("select", select); if (hold != null) p.put("hold", hold); keep.put(p);
+        // A suspended renderer may resume much later. Releases must always get through.
+        if (!"up".equals(hold)) p.put("expires", System.currentTimeMillis() + 15000L);
         all.put(model, keep); j.put("keys", all);
         save(pkg, j);
+        return seq;
     }
     public static int variable(String pkg, String model, String var, int fallback) {
         JSONObject all = load(pkg).optJSONObject("variables"); JSONObject m = all == null ? null : all.optJSONObject(model); return m == null ? fallback : m.optInt(var, fallback);
@@ -190,6 +193,8 @@ public final class Control {
         public boolean loaded; public String state = "", detail = "", scan = "", model = ""; public int characterId; public final List<String> models = new ArrayList<>();
         public long boneRefreshRequest; public int boneRefreshCharacter; public String boneRefreshState = "", boneRefreshDetail = "";
         /** Per model the logic core runs, its keys in model.json order: see KeyState. */
+        public final java.util.Map<String, Long> keySequences = new java.util.HashMap<>();
+        public final java.util.Map<String, String> keyResults = new java.util.HashMap<>();
         public final java.util.Map<String, List<KeyState>> keys = new java.util.HashMap<>();
         public final java.util.Map<String, java.util.Map<String, Integer>> liveVariables = new java.util.HashMap<>();
     }
@@ -198,16 +203,16 @@ public final class Control {
     public static final class KeyState {
         public String section = "";
         public int file = -1;
-        public int current = -1;
+        public int current = -1, available = -1, choices = -1;
         public boolean active, matches;
 
         @Override public boolean equals(Object other) {
             if (!(other instanceof KeyState)) return false;
             KeyState key = (KeyState) other;
-            return file == key.file && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
+            return file == key.file && available == key.available && choices == key.choices && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
         }
 
-        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches); }
+        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices); }
     }
     public static Status status(String pkg) {
         Status st = new Status();
@@ -228,8 +233,17 @@ public final class Control {
             JSONObject keys = j.optJSONObject("keys");
             if (keys != null) for (java.util.Iterator<String> it = keys.keys(); it.hasNext(); ) {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();
-                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.file = x.optInt("file", -1); k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
+                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.file = x.optInt("file", -1); k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false);
+                    k.available = x.optInt("available", -1); k.choices = x.optInt("choices", -1); } out.add(k); }
                 st.keys.put(model, out);
+            }
+            JSONObject results = j.optJSONObject("keyResults");
+            if (results != null) for (java.util.Iterator<String> it = results.keys(); it.hasNext();) {
+                String name = it.next();
+                JSONObject result = results.optJSONObject(name);
+                if (result == null) continue;
+                st.keySequences.put(name, result.optLong("seq", 0));
+                st.keyResults.put(name, result.optString("result", ""));
             }
             JSONObject live = j.optJSONObject("liveVariables");
             if (live != null) for (java.util.Iterator<String> it = live.keys(); it.hasNext(); ) {

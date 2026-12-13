@@ -499,6 +499,16 @@ public final class CompatibilityTest {
         boolean back=false;for(ModelManifest.Key k:read.keys)back|=k.section.equals("KeySel")&&k.back;ok(back,"the cycle key with back = is listed with back");
         ok(log.toString().contains("Present 程序跟随游戏")&&log.toString().contains("读取了 time"),"the conversion log says why and what the core does: "+log);
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native driver picks every converted outfit of a driven model");
+        // The live engine knows whether all columns are safe even when a package has stale metadata.
+        ModelManifest.Key cycle=read.keys.get(0);
+        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==0,
+            "live direct selection overrides stale choices, with a bounded count");
+        ok(ModelManifest.Key.selectedChoice(null,2)==null&&ModelManifest.Key.selectedChoice(-1,2)==null
+                &&ModelManifest.Key.selectedChoice(-2,2)==null&&ModelManifest.Key.selectedChoice(0,0)==null,
+            "opening before the first status or with no preset selected must leave every chip unselected");
+        ok(ModelManifest.Key.selectedChoice(0,2)==0&&ModelManifest.Key.selectedChoice(2,3)==2
+                &&ModelManifest.Key.selectedChoice(2,2)==null&&ModelManifest.Key.selectedChoice(1,2)==1,
+            "a shrinking choice list clears the stale preset until the next valid snapshot");
         // Old metadata cannot distinguish a single guard from run=. Only the saved INI can.
         String guarded=text.replace("$sel = 0,1","condition = $press == 1\n$sel = 0,1");
         List<Object> oldKeys=ModelConverter.logicKeys(Arrays.asList(guarded));
@@ -1290,9 +1300,50 @@ public final class CompatibilityTest {
             Collections.singletonList("mymod"));
         ok("03000000010000000000000000000000".equals(indirect.get("resource\\mymod\\args")),"packed indirect argument byte order");
     }
+    private static void dependencyBuffers(File base)throws Exception{
+        File root=new File(base,"references"),out=new File(base,"ref-output");
+        ok(root.mkdir()&&out.mkdir(),"create dependencies");
+        GimiPatternsTest.put(root,"seed.bin",new byte[70560]);
+        GimiPatternsTest.put(root,"unused.bin",new byte[24]);
+        String entry="[Present]\nif $active\nrun = CommandList\\shared\\Choose\nendif\n";
+        StringBuilder refs=new StringBuilder("[CommandListChoose]\nrun = CustomShaderEdit\n[CustomShaderEdit]\n");
+        StringBuilder resources=new StringBuilder();
+        for(int k=0;k<132;k++){
+            refs.append("if $n == ").append(k).append("\ncs-t0 = copy ResourceA").append(k).append("\nendif\n");
+            resources.append("[ResourceA").append(k).append("]\ntype = ")
+                    .append(k%2==0?"RWBuffer":"RWStructuredBuffer").append("\nstride = 40\nfilename = seed.bin\n");
+        }
+        resources.append("[ResourceDead]\ntype = RWBuffer\nfilename = unused.bin\n");
+        Map<String,Object> doc=new LinkedHashMap<>();
+        TextureIni.writeModelStages(root,null,null,Arrays.asList(new File(root,"entry.ini"),new File(root,"common.ini")),
+            Arrays.asList(entry,refs.toString()+resources),Arrays.asList("caller","shared"),out,doc,new StringBuilder());
+        List<Object> rows=Json.arr(doc.get("gpuBuffers"),"aliased file buffers",132,132);
+        for(Object row:rows)ok("buffers/0.bin".equals(Json.obj(row,"row").get("file")),"physical sharing");
+        ok(new File(out,"buffers").list().length==1,"unique file count");
+        // A sibling model owns its converted VB, but a CommandList invoked on
+        // that same hash and a standalone INI still need their file bindings.
+        File mesh=new File(root,"mesh.ini"),other=new File(root,"extra.ini"),out2=new File(base,"ref-streams");
+        ok(out2.mkdir(),"create streams");
+        String main="[TextureOverrideMesh]\nhash = aabbccdd\nvb0 = ResourcePacked\nrun = CommandListMore\n"
+            +"[CommandListMore]\ncs-t0 = ResourceLive\n[ResourcePacked]\nfilename = unused.bin\n"
+            +"[ResourceLive]\nfilename = seed.bin\ntype = Buffer\n";
+        String extra="[TextureOverrideMore]\nhash = 11223344\nvb0 = ResourceFile\n[ResourceFile]\nfilename = unused.bin\n";
+        Map<String,Object> streams=new LinkedHashMap<>();
+        TextureIni.writeModelStages(root,null,null,Arrays.asList(mesh,other),Arrays.asList(main,extra),Arrays.asList("mesh","independent"),
+            out2,streams,new StringBuilder(),Collections.singleton(mesh.getCanonicalFile()));
+        List<Object> files=Json.arr(streams.get("gpuBuffers"),"live buffers",2,2);
+        Set<Object> names=new HashSet<>();
+        for(Object row:files)names.add(Json.obj(row,"live").get("resource"));
+        ok(names.contains("resource\\mesh\\live")&&names.contains("resource\\independent\\file"),"independent stream ownership");
+        List<String> issues=new ArrayList<>();
+        String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[ResourceNext]\n";
+        TextureIni.diagnose(new File(root,"broken.ini"),bad,issues);
+        ok(issues.size()==4&&issues.get(0).contains("broken.ini:1")&&issues.get(2).contains(":3")
+            &&issues.get(3).contains(":5"),"line diagnostics and recovery "+issues);
+    }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);tier1AndMenu2d(base);textureResolution(base);combinationReduction(base);virtualKeyboard(base);System.out.println("Compatibility: PASS (keyboard, menu, texture resolution, combinations, texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);tier1AndMenu2d(base);textureResolution(base);combinationReduction(base);virtualKeyboard(base);System.out.println("Compatibility: PASS (keyboard, menu, texture resolution, combinations, texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

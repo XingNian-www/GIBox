@@ -12,6 +12,7 @@ final class TextureIni {
     private final File root;
     private final LinkedHashMap<File,String> sources = new LinkedHashMap<>();
     final Map<String,File> files = new HashMap<>();
+    private final Set<String> runtimeTargets = new HashSet<>();
     private final Map<String,File> buffers = new LinkedHashMap<>();
     private final Map<String,Map<String,File>> shaders = new LinkedHashMap<>();
     private final List<String> shaderErrors = new ArrayList<>();
@@ -30,6 +31,131 @@ final class TextureIni {
         if(namespace.isEmpty())return section;
         int n=section.startsWith("builtincustomshader")?"builtincustomshader".length():"customshader".length();
         return section.substring(0,n)+"\\"+lower(namespace)+"\\"+section.substring(n);
+    }
+
+    // Only diagnose. ParseIniSectionLine takes the rest of a line when ']' is
+    // missing. Joining lines would also change command ownership and hashes.
+    private static final java.util.regex.Pattern SECTION=java.util.regex.Pattern.compile(
+        "(?:textureoverride|shaderoverride|commandlist|customshader|shaderregex|builtincommandlist|builtincustomshader|pool|resource|key|include|preset).*|constants|present|clearrendertargetview|cleardepthstencilview|clearunorderedaccessview(?:uint|float)|hunting|logging|system|input|device|rendering|loader|profile|stereo|convergencemap");
+    static void diagnose(File file,String text,Collection<String> warnings){
+        Map<String,Integer> headers=new HashMap<>();
+        int line=0;String owner="";boolean suspect=false;
+        for(String raw:text.split("\\R")){
+            ++line;
+            String l=ModelConverter.clean(raw);
+            if(l.isEmpty())continue;
+            String issue=null;
+            if(l.startsWith("[")){
+                int end=l.indexOf(']');
+                owner=l.substring(1,end<0?l.length():end).trim();
+                String key=lower(owner);
+                Integer previous=headers.putIfAbsent(key,line);
+                suspect=!SECTION.matcher(key).matches();
+                if(end<0){suspect=true;issue="INI 段缺少右方括号，按 XXMI 读取至行末，请检查段名是否被其他命令截断";}
+                else if(suspect)issue="未知的 INI 段类型，请检查前缀";
+                else if(previous!=null)issue="重复段，首次定义在第 "+previous+" 行，请核对作用域和执行顺序";
+            }else if(l.endsWith("]")&&!l.contains("=")&&!l.contains("[")&&!l.contains(" ")){
+                issue="疑似截断段头或缺少左方括号，请核对完整段名";
+                suspect=true;
+            }else if(suspect&&l.contains("=")){
+                issue="命令归入 ["+owner+"]，请检查此前的段头";
+                suspect=false;
+            }
+            if(issue!=null)warnings.add(file.getPath()+":"+line+" "+issue+"："+l);
+        }
+    }
+
+    // Retain all INIs for variable/Key/Present evaluation. Traverse asset references
+    // independently, without evaluating a condition or expanding a Cycle.
+    private static final class Dependencies {
+        private static final String[] PREFIXES={"builtincustomshader","customshader","commandlist","resource","preset","pool"};
+        private static final java.util.regex.Pattern REF=java.util.regex.Pattern.compile(
+            "(?<![a-z0-9_$])(?:builtincustomshader|customshader|commandlist|resource|preset|pool)[^,=()<>!;\\[\\]]*");
+        private final Map<String,Set<String>> edges=new HashMap<>();
+        private final Set<String> roots=new HashSet<>(),dynamic=new HashSet<>();
+        private final Set<String> packed=new HashSet<>(),inputs=new HashSet<>();
+        void packedInputs(Object passes){
+            if(!(passes instanceof List))return;
+            for(Object pass:(List<?>)passes)if(pass instanceof Map){
+                Object bindings=((Map<?,?>)pass).get("bindings");
+                if(bindings instanceof Map)for(Object hash:((Map<?,?>)bindings).values())
+                    if(hash instanceof String)inputs.add(lower((String)hash));
+            }
+        }
+        private static String symbol(String name,String ns){
+            for(String prefix:PREFIXES)if(name.startsWith(prefix)){
+                String suffix=name.substring(prefix.length());
+                if(suffix.startsWith("\\")||ns.isEmpty())return name;
+                return prefix+"\\"+ns+"\\"+suffix;
+            }
+            return name;
+        }
+        private void refs(String line,String ns,Set<String> uses){
+            java.util.regex.Matcher m=REF.matcher(line);
+            while(m.find()){
+                String name=m.group().trim();
+                if(name.contains("$")||name.contains("*"))dynamic.add(ns);
+                // A section name may include spaces. Keep both the full name
+                // and any shorter token preceding flags or expression operands.
+                while(!name.isEmpty()){
+                    uses.add(symbol(name,ns));
+                    int space=name.lastIndexOf(' ');
+                    if(space<0)break;
+                    name=name.substring(0,space).trim();
+                }
+            }
+        }
+        void add(String src,String namespace,boolean mesh){
+            String ns=lower(namespace);
+            Set<String> uses=null,streams=null;
+            String section="",hash="",id="";
+            boolean command=false;
+            for(String raw:(src+"\n[]").split("\\R")){
+                String line=lower(ModelConverter.clean(raw));
+                if(line.isEmpty())continue;
+                if(line.startsWith("[")){
+                    if(uses!=null&&(!section.startsWith("textureoverride")||!packed.contains(hash))) {
+                        // Suppress only the stream assignments already converted to model geometry.
+                        // A command list invoked by the very same hash can still consume other resources.
+                        if(!section.startsWith("textureoverride")||(!mesh&&!inputs.contains(hash)))uses.addAll(streams);
+                        if(command)edges.computeIfAbsent(id,k->new HashSet<>()).addAll(uses);
+                        else roots.addAll(uses);
+                    }
+                    int end=line.indexOf(']');
+                    section=line.substring(1,end<0?line.length():end).trim();
+                    command=section.startsWith("commandlist")||shaderSection(section)||section.startsWith("resource");
+                    id=symbol(section,ns);hash="";uses=new HashSet<>();streams=new HashSet<>();
+                    continue;
+                }
+                if(uses==null)continue;
+                int eq=line.indexOf('=');
+                String key=eq<0?"":line.substring(0,eq).trim();
+                if(key.equals("hash"))hash=line.substring(eq+1).trim();
+                if(key.equals("filename")||key.equals("data"))continue;
+                boolean stream=(key.equals("ib")||key.matches("vb[0-9]+"))&&!lower(line).contains(" copy ");
+                refs(line,ns,stream?streams:uses);
+            }
+        }
+        Set<String> reachable(){
+            for(String ns:dynamic)for(String key:edges.keySet())if(key.startsWith("resource\\"+ns+"\\")||ns.isEmpty())roots.add(key);
+            ArrayDeque<String> pending=new ArrayDeque<>(roots);
+            while(!pending.isEmpty()){
+                String ref=pending.removeFirst();
+                for(String target:edges.getOrDefault(ref,Collections.emptySet()))if(roots.add(target))pending.add(target);
+            }
+            return roots;
+        }
+    }
+
+    static String digest(File file)throws Exception{
+        java.security.MessageDigest hash=java.security.MessageDigest.getInstance("SHA-256");
+        byte[] chunk=new byte[65536];
+        try(java.io.InputStream input=Files.newInputStream(file.toPath())){
+            for(int n;(n=input.read(chunk))!=-1;)hash.update(chunk,0,n);
+        }
+        StringBuilder hex=new StringBuilder(64);
+        for(byte b:hash.digest())hex.append(Integer.toHexString(256+(b&255)).substring(1));
+        return hex.toString();
     }
 
     static boolean geometryAsset(String filename) {
@@ -51,7 +177,7 @@ final class TextureIni {
             int eq=line.indexOf('=');
             if(section.isEmpty()||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("type"))continue;
             String value=ModelConverter.clean(line.substring(eq+1));
-            if(value.trim().equalsIgnoreCase("buffer")||value.trim().equalsIgnoreCase("structuredbuffer"))declared.add(section);
+            if(lower(value.trim()).matches("(rw)?(structured|byteaddress|raw)?buffer"))declared.add(section);
             section="";
         }
         return declared;
@@ -94,11 +220,24 @@ final class TextureIni {
         }
         @SuppressWarnings("unchecked")
         List<Object> resources=(List<Object>)doc.get("resources");
+        Set<String> needed=null;
+        if(sharedIni&&doc.get("packedHashes") instanceof List){
+            Dependencies graph=new Dependencies();
+            for(Object hash:(List<?>)doc.get("packedHashes"))graph.packed.add(lower(hash.toString()));
+            Object inputs=doc.remove("packedInputs");
+            if(inputs instanceof List)for(Object hash:(List<?>)inputs)graph.inputs.add(lower(hash.toString()));
+            for(Map.Entry<File,String> src:ini.sources.entrySet())
+                graph.add(src.getValue(),ModelConverter.logicNamespace(root,src.getKey(),src.getValue()),false);
+            needed=graph.reachable();
+        }
         Map<String,Integer> rows=new HashMap<>();
         for(int i=0;i<resources.size();i++)rows.put((String)((Map<?,?>)resources.get(i)).get("name"),i);
         for(Map.Entry<File,String> source:ini.sources.entrySet()){
             File file=source.getKey();
             boolean primary=!component&&file.equals(entry.getCanonicalFile());
+            Set<String> warnings=new LinkedHashSet<>();
+            diagnose(file,source.getValue(),warnings);
+            for(String warning:warnings)log.append(warning).append('\n');
             String ns=sharedIni?ModelConverter.logicNamespace(root,file,source.getValue()):
                 namespace(source.getValue(),primary?"":component?ini.componentPath(file):ini.path(file));
             String section="";
@@ -115,8 +254,12 @@ final class TextureIni {
                     continue;
                 }
                 int eq=line.indexOf('=');
+                if(eq>0&&primary){
+                    String target=lower(line.substring(0,eq).trim()).replaceFirst("^(pre|post)\\s+","");
+                    if(target.startsWith("resource"))ini.runtimeTargets.add(target);
+                }
                 if(eq>=0&&shaderSection(section)){
-                    ini.shaderLine(file,ns,section,line,eq);
+                    if(needed==null||needed.contains(qualified(section,ns)))ini.shaderLine(file,ns,section,line,eq);
                     continue;
                 }
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
@@ -124,6 +267,7 @@ final class TextureIni {
                 boolean geometry=geometryAsset(path)||fileBuffers.contains(section);
                 if(!geometry&&!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
                 String resource=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
+                if(needed!=null&&!needed.contains(resource))continue;
                 try{
                     File asset=ini.resolve(file,path);
                     if(!asset.isFile())continue;
@@ -214,6 +358,7 @@ final class TextureIni {
     }
 
     boolean hasGeometry() { return hasOverrides&&!buffers.isEmpty(); }
+    boolean assignedAtRuntime(String name) { return runtimeTargets.contains(lower(name)); }
     boolean bufferResource(String name) { return buffers.containsKey(name); }
     boolean hasExternalCalls() {
         if(!hasOverrides&&!hasPresent)return false;
@@ -277,14 +422,23 @@ final class TextureIni {
         if(!buffers.isEmpty()){
             List<Object> assets=new ArrayList<>();
             long bytes=0;
+            Map<String,Integer> stored=new HashMap<>();
             Files.createDirectory(new File(dir,"buffers").toPath());
             for(Map.Entry<String,File> entry:buffers.entrySet()){
                 File source=entry.getValue();
                 long size=source.length();
-                if(size<=0||size>(16L<<20)||bytes+size>(32L<<20)||assets.size()>=128){
+                if(size<=0||size>(16L<<20)){
                     log.append("INI 缓冲区超出导入预算或为空：").append(entry.getKey()).append('\n');
                     continue;
                 }
+                String digest=digest(source);
+                Integer prior=stored.get(digest);
+                if(prior!=null){
+                    assets.add(Json.of("resource",entry.getKey(),"file","buffers/"+prior+".bin","bytes",size,"storageIndex",prior));
+                    continue;
+                }
+                Json.check(bytes+size<=(32L<<20),"独立 Buffer 唯一数据超过 32 MiB："+entry.getKey());
+                stored.put(digest,assets.size());
                 String file="buffers/"+assets.size()+".bin";
                 File target=new File(dir,file);
                 Files.copy(source.toPath(),target.toPath());
@@ -294,7 +448,7 @@ final class TextureIni {
             }
             if(!assets.isEmpty()){
                 manifest.put("gpuBuffers",assets);
-                log.append("Vulkan 原始 INI：保留 ").append(assets.size()).append(" 个独立缓冲区，共 ").append(bytes).append(" 字节\n");
+                log.append("Vulkan 原始 INI：保留 ").append(assets.size()).append(" 个独立缓冲区，实际文件 ").append(stored.size()).append(" 个，共 ").append(bytes).append(" 字节\n");
             }
         }
     }
@@ -317,18 +471,30 @@ final class TextureIni {
 
     static void writeModelStages(File root,File shared,File managed,List<File> inis,List<String> sources,List<String> namespaces,
                                  File out,Map<String,Object> manifest,StringBuilder log)throws Exception{
+        writeModelStages(root,shared,managed,inis,sources,namespaces,out,manifest,log,Collections.emptySet());
+    }
+
+    static void writeModelStages(File root,File shared,File managed,List<File> inis,List<String> sources,List<String> namespaces,
+                                 File out,Map<String,Object> manifest,StringBuilder log,Set<File> bundleMeshes)throws Exception{
         TextureIni program=new TextureIni(root);
         program.managedIncludes=managed;
         if(shared!=null){
             program.libraryIncludes=new File(shared,"Libraries");
             program.bundledIncludes=new File(shared,BundledLibraries.DIR+"/sources/Libraries");
         }
-        program.readModelResources(inis,sources,namespaces,log);
+        program.readModelResources(inis,sources,namespaces,log,manifest.get("passes"),bundleMeshes);
         if(!program.shaders.isEmpty()||!program.shaderErrors.isEmpty())program.writeShaders(out,manifest,log);
         program.writeBuffers(out,manifest,log);
     }
 
-    private void readModelResources(List<File> inis,List<String> sources,List<String> namespaces,StringBuilder log)throws Exception{
+    private void readModelResources(List<File> inis,List<String> sources,List<String> namespaces,StringBuilder log,Object passes,Set<File> bundleMeshes)throws Exception{
+        Set<String> needed=null;
+        if(inis.size()>1||passes instanceof List){
+            Dependencies graph=new Dependencies();
+            graph.packedInputs(passes);
+            for(int i=0;i<inis.size();i++)graph.add(sources.get(i),namespaces.get(i),bundleMeshes.contains(inis.get(i).getCanonicalFile()));
+            needed=graph.reachable();
+        }
         for(int i=0;i<inis.size();i++){
             String ns=namespaces.get(i);
             String section="";
@@ -342,15 +508,16 @@ final class TextureIni {
                     continue;
                 }
                 int eq=line.indexOf('=');
-                if(log!=null&&eq>=0&&shaderSection(section))shaderLine(inis.get(i),ns,section,line,eq);
-                if(eq<0||!declaredBuffers.contains(section)||!line.substring(0,eq).trim().equalsIgnoreCase("filename"))continue;
+                if(log!=null&&eq>=0&&shaderSection(section)&&(needed==null||needed.contains(qualified(section,ns))))
+                    shaderLine(inis.get(i),ns,section,line,eq);
+                if(eq<0||!section.startsWith("resource")||!line.substring(0,eq).trim().equalsIgnoreCase("filename"))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
-                if(lower(path).matches(".*\\.(ib|vb[0-9]*)"))continue;
+                if(!declaredBuffers.contains(section)&&!geometryAsset(path))continue;
                 try{
                     File source=resolve(inis.get(i),path);
-                    if(source.isFile()&&source.length()>0&&source.length()<=(64L<<10)){
+                    if(source.isFile()&&source.length()>0&&source.length()<=(16L<<20)){
                         String key=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
-                        buffers.putIfAbsent(key,source);
+                        if(needed==null||needed.contains(key))buffers.putIfAbsent(key,source);
                     }
                 }catch(IllegalArgumentException error){
                     if(log!=null)log.append("模型 INI Buffer：").append(error.getMessage()).append('\n');
@@ -363,13 +530,13 @@ final class TextureIni {
         Map<String,Object> packed=new LinkedHashMap<>();
         if(root==null||sources.stream().noneMatch(s->{String x=lower(s);return x.contains("drawindexedinstancedindirect")||x.contains("drawinstancedindirect")||x.contains("dispatchindirect");}))return packed;
         TextureIni program=new TextureIni(root);
-        program.readModelResources(inis,sources,namespaces,null);
+        program.readModelResources(inis,sources,namespaces,null,null,Collections.emptySet());
         final char[] hex="0123456789abcdef".toCharArray();
         long remaining=1L<<20;
         for(Map.Entry<String,File> entry:program.buffers.entrySet()){
             File file=entry.getValue();
             long size=file.length();
-            if(size<4||size>65536||size>remaining||packed.size()>=128)continue;
+            if(size<4||size>65536||size>remaining)continue;
             byte[] bytes=Files.readAllBytes(file.toPath());
             if(bytes.length!=size)continue;
             char[] value=new char[bytes.length*2];

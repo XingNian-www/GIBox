@@ -142,14 +142,10 @@ public final class Importer {
         if (ModConfig.scheme(mod, rel) == null) throw new IllegalArgumentException("不是此 MOD 中的模型 INI：" + rel);
         ModLibrary.setOverride(mod, "ini", rel);
     }
-    /** The outfit chosen for the mod (modelswap.txt "outfit", a prefab of Outfits); null: the one its hashes name. */
+    /** The outfit chosen for the mod (modelswap.txt "outfit", a prefab of Outfits); null: no outfit selected. */
     public static String outfit(File mod) { return ModLibrary.overrides(mod).get("outfit"); }
     public static void setOutfit(File mod, String prefab) throws Exception { ModLibrary.setOverride(mod, "outfit", prefab == null || prefab.isEmpty() ? null : prefab); }
-    /** Which outfit of `id` the mod's INI hashes name (the picker's suggestion); an empty guess when they name none. */
-    public static Outfits.Guess guessOutfit(File mod, int id, File boneRoot) {
-        try { File ini = ModLibrary.mainIni(mod); return Outfits.current().guess(id, ModelConverter.overrideHashes(ModConfig.switchedOn(mod, ini), ini), boneRoot.getAbsoluteFile().getParentFile()); }
-        catch (Exception e) { return new Outfits.Guess(); }
-    }
+
     /** The ordinary import route. The library labels never supply conversion inputs. */
     public static Result convertAuto(File mod, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder,
                                      StringBuilder log, boolean use3dm) throws Exception {
@@ -209,6 +205,7 @@ public final class Importer {
                 String path=Integer.toString(parts.size());
                 File output=new File(staging,path);
                 ModelConverter.Options options=directOptions(mod,ini,shared,use3dm,true).textureResolution(textureResolution);
+                for(File mesh:meshes)options.bundleMeshes.add(mesh.getCanonicalFile());
                 ModelConverter.convert(mod,null,output,0,options,decoder,log);
                 parts.add(path);
             }
@@ -227,6 +224,14 @@ public final class Importer {
                 for(Object part:parts){
                     File file=new File(staging,part+"/model.json");
                     Map<String,Object> model=Json.obj(Json.read(file,4L<<20),"model");
+                    // Skin input hashes are consumed by the same packed model as its IB.
+                    Object logic=model.get("logic");
+                    Object passes=logic instanceof Map?((Map<?,?>)logic).get("passes"):null;
+                    if(passes instanceof List)for(Object pass:(List<?>)passes){
+                        Object bindings=Json.obj(pass,"pass").get("bindings");
+                        if(bindings instanceof Map)for(Object hash:((Map<?,?>)bindings).values())
+                            if(hash instanceof String)options.packedInputs.add((String)hash);
+                    }
                     for(Object member:Json.arr(model.get("parts"),"parts",1,64)){
                         Object draws=Json.obj(member,"part").get("sourceDraws");
                         if(!(draws instanceof List))continue;
@@ -260,6 +265,7 @@ public final class Importer {
                 LoadingImages.Profile.install(mod,profile,new File(staging,path),decoder,log);parts.add(path);
             }
             Json.check(!parts.isEmpty()&&parts.size()<=32,"合集转换产物数量无效");
+            poolAssets(staging,parts,log);
             Map<String,Object> manifest=Json.of("format","gibox-mod-bundle","version",1,"name",name,
                 "generation",UUID.randomUUID().toString(),"parts",parts);
             Files.write(new File(staging,ModelManifest.BUNDLE).toPath(),Json.write(manifest).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -268,6 +274,39 @@ public final class Importer {
         Result result=new Result();result.model=dest;
         result.summary="已安装一个 MOD，包含原始模型、贴图或 UI 配置";
         return result;
+    }
+
+    // Shared storage is immutable. Keep all logical resource definitions and
+    // independent writable instances. Android media storage cannot rely on hardlinks.
+    static void poolAssets(File bundle,List<Object> parts,StringBuilder log)throws Exception{
+        Map<String,File> first=new HashMap<>();
+        File storage=new File(bundle,"assets");
+        int count=0,duplicates=0;long saved=0;
+        for(Object part:parts)for(String path:new String[]{"gpu","buffers","shaders","textures"}){
+            File dir=new File(new File(bundle,part.toString()),path);
+            File[] files=dir.listFiles(File::isFile);
+            if(files==null)continue;
+            for(File file:files){
+                if(file.length()<=128||file.getName().endsWith(".shared"))continue;
+                ++count;
+                String hash=TextureIni.digest(file);
+                File previous=first.putIfAbsent(hash,file);
+                if(previous==null)continue;
+                byte[] pointer=hash.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                File object=new File(storage,hash);
+                if(!object.isFile()){
+                    Files.createDirectories(storage.toPath());
+                    Files.move(previous.toPath(),object.toPath());
+                    Files.write(new File(previous.getPath()+".shared").toPath(),pointer);
+                    saved-=pointer.length;
+                }
+                saved+=file.length()-pointer.length;
+                Files.write(new File(file.getPath()+".shared").toPath(),pointer);
+                Files.delete(file.toPath());++duplicates;
+            }
+        }
+        log.append("组合包独立资源：").append(count).append(" 个，重复 ").append(duplicates)
+            .append(" 个，共节省 ").append(saved).append(" 字节\n");
     }
 
     private static ModelConverter.Options directOptions(File mod,File ini,File shared,boolean use3dm,boolean multiple) throws Exception {
@@ -329,28 +368,25 @@ public final class Importer {
             if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(result.id));return result;
         }
         if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));
-        // The outfit (Outfits, 0.7.94): the one chosen with the character (modelswap.txt "outfit"), else the one the INI's
-        // hashes name, else the original. A mod made for another outfit than the one chosen is refused: its bone indices
-        // follow that outfit's bone list, and on another outfit the model is torn apart (Shenhe's Frostflower Dew mod on
-        // the original look, 0.7.93).
-        Outfits table = Outfits.current(); Outfits.Outfit outfit = null; String outfitNote = "";
-        if (!table.of(id).isEmpty()) {
+        // Validate an explicit legacy selection but never guess a costume or
+        // borrow the default rig when more than one outfit exists.
+        Outfits table = Outfits.current();
+        Outfits.Outfit outfit = table.byPrefab(o.get("outfit"));
+        if (outfit != null && outfit.character != id) outfit = null;
+        boolean unknownOutfit = outfit == null && !table.of(id).isEmpty();
+        if (outfit != null) {
             Outfits.Guess g = table.guess(id, ModelConverter.overrideHashes(src, ini), boneRoot.getAbsoluteFile().getParentFile());
-            outfit = table.byPrefab(o.get("outfit")); if (outfit != null && outfit.character != id) outfit = null;
-            if (outfit == null) outfit = g.outfit != null ? g.outfit : table.original(id);
             if (g.outfit != null && g.outfit != outfit)
                 throw new IllegalArgumentException("此 MOD 适用于「" + g.outfit.name + "」（INI 哈希 " + g.how + "），但所选外观为「" + outfit.name + "」：两套外观的骨骼不同，转换后会错位。请改选「" + g.outfit.name + "」");
-            outfitNote = "外观：" + outfit.name + "（" + outfit.prefab + "）" + (g.outfit != null ? "；依据 INI 哈希识别：" + g.how
-                : g.conflict.isEmpty() ? "；未能依据 INI 哈希识别外观，按所选外观转换" : "；INI 哈希指向多套外观（" + String.join("、", g.conflict) + "），按所选外观转换");
         }
         // The skeleton: the table made from the game's files first (1.0.4: equal, bit for bit, to what the game records),
         // then the library the game recorded on this device.
         File sharedDir = boneRoot.getAbsoluteFile().getParentFile(); ModLibrary.Character recorded = null; String boneSource = "";
         OfflineSkeletons offline = OfflineSkeletons.load(sharedDir);
-        String offlinePrefab = offline == null ? null : offline.prefabFor(id, outfit != null ? outfit.prefab : null);
+        String offlinePrefab = unknownOutfit || offline == null ? null : offline.prefabFor(id, outfit != null ? outfit.prefab : null);
         if (offlinePrefab != null) try { recorded = offline.library(offlinePrefab, id, new File(sharedDir, "skeletons-offline")); boneSource = "离线骨骼表（" + offlinePrefab + "）"; }
             catch (Exception e) { log.append("离线骨骼表不可用：").append(e.getMessage()).append("，改用本机记录的骨骼库\n"); }
-        if (recorded == null) { recorded = outfit != null ? ModLibrary.recorded(boneRoot, id, outfit.prefab) : ModLibrary.recorded(boneRoot, id); if (recorded != null) boneSource = "本机记录的骨骼库"; }
+        if (!unknownOutfit && recorded == null) { recorded = outfit != null ? ModLibrary.recorded(boneRoot, id, outfit.prefab) : ModLibrary.recorded(boneRoot, id); if (recorded != null) boneSource = "本机记录的骨骼库"; }
         Characters.Avatar avatar = Characters.byId(id);
         // A record of a lower level of detail (made right after loading, before 0.6.5) has a shorter bone list than the
         // full model the mod is made for: it is not used. The game records the full model the next time the character appears.
@@ -373,7 +409,7 @@ public final class Importer {
         }
         if (o.containsKey("ini")) log.append("INI 方案：").append(o.get("ini")).append('\n');
         opt.source(mod.getAbsolutePath(), ModLibrary.signature(mod));
-        if (outfit != null) { opt.outfit(outfit.prefab); log.append(outfitNote).append('\n'); }
+        if (outfit != null) { opt.outfit(outfit.prefab); log.append("手动衣装：").append(outfit.name).append('\n'); }
         Result r = new Result(); r.id = id; r.library = recorded != null;
         if (!boneSource.isEmpty()) log.append("骨骼来源：").append(boneSource).append('\n');
         log.append("角色：").append(Characters.nameOf(id)).append("（").append(id).append("）").append(r.library ? "，使用骨骼库：" + recorded.bones : lodLibrary.isEmpty() ? (outfit != null ? "，骨骼库中尚无此外观" : "，骨骼库中尚无此角色") + "：按游戏原骨骼顺序转换" : "，骨骼库中此角色的记录为低精度模型 " + lodLibrary + "，不使用：按游戏原骨骼顺序转换").append('\n');
@@ -389,7 +425,8 @@ public final class Importer {
         r.summary = who + "（" + id + "）" + (r.library ? "：骨骼库已有" + (outfit != null ? "此外观" : "该角色") + "，进入游戏即可替换" : opt.reusedSkeleton ? "：复用本 MOD 已有骨骼记录，目标网格信息已保留"
             : outfit != null && !outfit.original() ? "：骨骼库中尚无此外观，在大世界穿上该外观或在衣装页预览后识别部件"
             : "：骨骼库中尚无该角色，" + (opt.names.isEmpty() ? "需要该角色在大世界出场一次后生效" : "在大世界、队伍界面或角色详情页出现时识别部件"));
-        if (offlinePrefab == null) r.summary += "\n内置表暂无此角色/外观骨骼：打开游戏图鉴中的该角色并停留，或在大世界切换到该角色，软件会自动采集。采集后可在角色页导出骨骼，供补充内置表。";
+        if (unknownOutfit) r.summary = who + " · 未识别衣装，按原始骨骼顺序转换";
+        else if (offlinePrefab == null) r.summary += "\n内置表暂无此角色/外观骨骼：打开游戏图鉴中的该角色并停留，或在大世界切换到该角色，软件会自动采集。采集后可在角色页导出骨骼，供补充内置表。";
         for (String l : log.toString().split("\n")) if (l.startsWith("款式变量") || l.startsWith("模型动画：") || l.startsWith("实时形变") || l.startsWith("动画骨骼兼容：") || l.contains("个顶点没有权重")) r.summary += "\n" + l;
         return r;
     }

@@ -57,9 +57,10 @@ struct BufferRef {
  uint64_t handle=0,generation=0,offset=0,size=0;
  uint32_t stride=0; // Raw access uses four bytes, which is not a D3D StructureByteStride.
  uint32_t misc=0; // Declared BUFFER_STRUCTURED / BUFFER_ALLOW_RAW_VIEWS only.
+ uint32_t format=0; // Optional backend texel format.
  explicit operator bool()const{return handle&&generation;}
  bool operator==(const BufferRef& other)const{
-  return std::tie(handle,generation,offset,size,stride,misc)==std::tie(other.handle,other.generation,other.offset,other.size,other.stride,other.misc);
+  return std::tie(handle,generation,offset,size,stride,misc,format)==std::tie(other.handle,other.generation,other.offset,other.size,other.stride,other.misc,other.format);
  }
 };
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
@@ -89,11 +90,13 @@ struct Ref {
 struct ResourceAllocation {Ref ref;const char* error=nullptr;};
 using AttachmentAllocation=ResourceAllocation;
 
+enum class BufferTexel {None,Float,UInt,SInt};
 struct BufferDeclaration {
  uint64_t size=0;
  uint32_t stride=0;
  const char* error=nullptr;
  uint32_t misc=0;
+ BufferTexel texel=BufferTexel::None;
 };
 struct FrameLimit {
  uint64_t frame=UINT64_MAX;
@@ -141,14 +144,30 @@ inline std::string attachmentFormat(const ResourceDef& definition){
     (type!=fields.end()&&lower(trim(type->second))!="texture2d"))return {};
  return lower(trim(format->second));
 }
+inline std::string bufferKind(std::string type){
+ type=lower(trim(type));
+ if(type=="rwbuffer")return "buffer";
+ if(type=="rwstructuredbuffer")return "structuredbuffer";
+ if(type=="rwbyteaddressbuffer"||type=="byteaddressbuffer"||type=="rwrawbuffer")return "rawbuffer";
+ return type;
+}
 inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& definition){
  const auto& fields=definition.values;
  const auto type=fields.find("type");
  if(type==fields.end()||fields.count("filename")||fields.count("data"))return {};
- const auto kind=lower(trim(type->second));
- if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
+ const auto kind=bufferKind(type->second);
+ BufferTexel texel=BufferTexel::None;
+ if(kind=="buffer"&&fields.count("format")&&(fields.count("array")||fields.count("byte_width"))){
+  auto format=lower(trim(fields.at("format")));
+  if(startsWith(format,"dxgi_format_"))format.erase(0,12);
+  if(format=="r32_float")texel=BufferTexel::Float;
+  else if(format=="r32_uint")texel=BufferTexel::UInt;
+  else if(format=="r32_sint")texel=BufferTexel::SInt;
+  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT 和 R32_SINT"};
+ }else if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
  for(const auto& field:fields){
   const auto& name=field.first;
+  if(name=="format"&&texel!=BufferTexel::None)continue;
   if(name!="type"&&name!="stride"&&name!="array"&&name!="byte_width"){
    return BufferDeclaration{0,0,"声明式 Vulkan Buffer 含有尚未支持的资源属性"};
   }
@@ -162,13 +181,13 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   const auto result=std::from_chars(value.data(),end,out);
   return result.ec==std::errc{}&&result.ptr==end?out:0;
  };
- const auto stride=number("stride",kind=="rawbuffer"?4:0);
+ const auto stride=number("stride",kind=="structuredbuffer"?0:4);
  const auto length=number("array",0);
  const uint64_t size=fields.count("byte_width")?number("byte_width",0):uint64_t(stride)*length;
- if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind=="rawbuffer"&&stride!=4)||!size||size%stride){
+ if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=4)||!size||size%stride){
   return BufferDeclaration{0,0,"声明式 Vulkan Buffer 的 stride、array 或 byte_width 无效"};
  }
- return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:0x20u};
+ return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:kind=="rawbuffer"?0x20u:0u,texel};
 }
 using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
 using CpuBuffers=std::map<std::string,CpuBuffer>;
@@ -501,7 +520,7 @@ struct TextureOverride {ListSection* list=nullptr;std::string name;uint32_t hash
 struct Transition {float start=0,target=0;double activation=0;int time=-1;bool cosine=false;};
 struct Preset {
  std::map<Var*,float> vars,saved;std::map<std::pair<int,char>,float> params,savedParams;int transition=0,releaseTransition=0;bool cosine=false,releaseCosine=false;
- bool conditional=false,active=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
+ bool conditional=false,active=false,inspectable=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
 };
 struct FramePreset {
  Preset settings;
@@ -514,7 +533,8 @@ struct KeySection {
  std::vector<std::string> keys,backs;
  std::vector<Preset> presets;
  Physical forward,back;
- int current=-1;bool wrap=true,smart=true,singleGuard=false,partialCycle=false;int delay=0,releaseDelay=0;
+ int available=-1;
+ int current=-1;bool wrap=true,smart=true,singleGuard=false,library=false,partialCycle=false;int delay=0,releaseDelay=0;
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
@@ -592,7 +612,15 @@ public:
  std::vector<CommandList*> pendingPost;
  // Select (GIBox, not upstream): a cycle key's preset by its index, activated as a press reaching it would activate it
  // (condition, transition, run); upstream only steps (Down / Back), and mods offer direct jumps as activate keys.
- struct Input {size_t key;enum Kind {Down,Up,Back,Select} kind;int index=-1;};std::vector<Input> queued;
+ struct Input {size_t key;enum Kind {Down,Up,Back,Select} kind;int index=-1;uint64_t seq=0;};std::vector<Input> queued;
+ // Only the latest App event drives UI feedback. Several INI sections may share the same chord.
+ enum class KeyResult {Rejected,Blocked,Applied,Expired};
+ uint64_t appSeq=0;KeyResult appResult=KeyResult::Rejected;
+ bool sampleKeyGuards=false;
+ void appRequest(uint64_t seq,bool expired=false){
+  if(!seq)return;
+  appSeq=seq;appResult=expired?KeyResult::Expired:KeyResult::Rejected;
+ }
 
  void note(Event::Kind k,const std::string& where,const std::string& detail,float before=0,float after=0){if(trace)trace->push_back({k,where,detail,before,after});}
  void limitation(const std::string& where,const std::string& m){diag.add(Diagnostic::Limitation,where,m);}
@@ -864,11 +892,8 @@ public:
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
- bool appKey(const KeySection& key,KeyInput in,int index=-1){
-  switch(in){
-   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;keyBack(key.name);break;
-   case KeyInput::Select:{
-    if(key.type!="cycle"||key.partialCycle||index<0||size_t(index)>=key.presets.size())return false;
+ static bool directCycle(const KeySection& key){
+    if(key.type!="cycle"||key.partialCycle||key.presets.empty())return false;
     const auto& first=key.presets.front();
     const auto sameTargets=[](const auto& a,const auto& b){
      return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](const auto& x,const auto& y){return x.first==y.first;});
@@ -877,10 +902,23 @@ public:
     if(std::any_of(key.presets.begin(),key.presets.end(),[&](const auto& preset){
         return (preset.conditional&&!key.singleGuard)||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
        }))return false;
+    return true;
+ }
+ bool appKey(const KeySection& key,KeyInput in,int index=-1,uint64_t seq=0){
+  const auto begin=queued.size();
+  appRequest(seq);
+  switch(in){
+   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;appShortcut(key,true);break;
+   case KeyInput::Select:{
+    if(key.type!="cycle"||index<0||size_t(index)>=key.presets.size())return false;
+    if(!directCycle(key))return false;
     keySelect(key.name,index);break;}
    case KeyInput::HoldDown:if(key.type!="hold")return false;keyDown(key.name);break;
    case KeyInput::HoldUp:if(key.type!="hold")return false;keyUp(key.name);break;
-   case KeyInput::Press:if(key.type=="hold")return false;keyDown(key.name);keyUp(key.name);break;
+   case KeyInput::Press:if(key.type=="hold")return false;appShortcut(key,false);break;
+  }
+  if(seq)for(size_t i=begin;i<queued.size();++i){
+   if(queued[i].kind!=Input::Up||in==KeyInput::HoldUp)queued[i].seq=seq;
   }
   return true;
  }
@@ -914,10 +952,12 @@ public:
  }
  // What each key shows now: a cycle's preset matching the variables (smart's resync, without changing anything; -1 none),
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
- struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;};
+ struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0;};
  bool matchesCurrent(const Preset& p){if(p.vars.empty()&&p.params.empty())return false;for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;}
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
+   st.available=k.available;
+   if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
     else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}}
    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
@@ -953,7 +993,7 @@ public:
   if(recursive)s.recursion--;
   s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
- void activate(const std::string& name,Preset& p,bool hold);
+ bool activate(const std::string& name,Preset& p,bool hold);
  void deactivate(Preset& p);
  void releasePublicOverrides();
  void resetFramePresets(){
@@ -995,6 +1035,32 @@ private:
   }
  }
  struct Scope {std::deque<std::map<std::string,Var*>> levels;};
+ // One App step represents the first advertised shortcut. Dispatch all sections sharing
+ // that exact chord in engine order, without changing held hardware keys or other MODs.
+ // Numeric selection and explicit Hold events stay local to their named section.
+ void appShortcut(const KeySection& key,bool reverse){
+  const auto& bindings=reverse?key.back.chords:key.forward.chords;
+  if(bindings.empty()){
+   if(reverse)keyBack(key.name);
+   else{keyDown(key.name);keyUp(key.name);}
+   return;
+  }
+  const auto& chord=bindings.front();
+  const auto bound=[&](const KeySection::Physical& state){
+   return std::any_of(state.chords.begin(),state.chords.end(),[&](const auto& candidate){
+    return candidate.down==chord.down&&candidate.up==chord.up;
+   });
+  };
+  const auto start=queued.size();
+  for(size_t i=0;i<keys.size();++i){
+   const auto& other=keys[i];
+   if(other.library!=key.library)continue;
+   if(!other.forward.pressed&&other.type!="hold"&&bound(other.forward))queued.push_back({i,Input::Down});
+   if(other.type=="cycle"&&!other.back.pressed&&bound(other.back))queued.push_back({i,Input::Back});
+  }
+  const auto end=queued.size();
+  for(size_t i=start;i<end;++i)if(queued[i].kind==Input::Down)queued.push_back({queued[i].key,Input::Up});
+ }
  // section: the namespaced name, or the name as the MOD writes it when only one file has a key of that name.
  void queue(const std::string& section,Input::Kind k,int index=-1){std::vector<size_t> hits;
   for(size_t i=0;i<keys.size();i++){std::string full;if(lower(keys[i].name)==lower(section)){hits={i};break;}
@@ -1677,15 +1743,18 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   }
   const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(plainCopy()||(resolve&&!description));
   bool bufferOperation=false;
-  if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy())&&s.draw){
+  // File assets are immutable seeds. A UAV reference materialises a private instance;
+  // an explicit slot copy is independent of the source resource's mutable identity.
+  const bool privateView=!dstResource&&startsWith(to,"cs-u")&&!copies()&&r.kind==Ref::Mod&&!r.buffer;
+  if(live&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy()||privateView)&&s.draw){
    ResourceAllocation found;
    if(r.buffer){found.ref=r;}
    else if(s.draw->resolveBuffer){found=s.draw->resolveBuffer(r);}
    if(found.error){resourceUnsupported(s,where,found.error);return;}
    if(found.ref.buffer){
-    const auto* definition=s.e.resourceDefinition(to);
+    const auto* definition=dstResource?s.e.resourceDefinition(to):nullptr;
     const auto* declared=definition&&definition->buffer?&*definition->buffer:nullptr;
-    if(!definition||(!definition->values.empty()&&!declared)||!s.draw->allocateBuffer){
+    if((dstResource&&(!definition||(!definition->values.empty()&&!declared)))||!s.draw->allocateBuffer){
      resourceUnsupported(s,where,"Buffer 操作需要可由后端创建的资源定义");return;
     }
     if(declared&&(declared->error||!s.draw->declaredBuffer||declared->size!=found.ref.buffer.size)){
@@ -1697,9 +1766,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      }
      if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
     }
-    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
-    auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),to,*declared):
-                             s.draw->allocateBuffer(scope.runtimeResourceScope(),to,found.ref);
+    const auto key=dstResource?to:privateView?r.resource:
+                   "@copy/"+where+"/"+to+"/"+std::to_string(s.result?s.result->copies.size():0);
+    auto& refs=dstResource||privateView?s.e.resourceBindings(key):s.e.customResources;
+    auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
+    auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),key,*declared):
+                             s.draw->allocateBuffer(scope.runtimeResourceScope(),key,found.ref);
     if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
@@ -1711,6 +1783,10 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     }
     scope.ownAllocation(allocation.ref);
     r=std::move(allocation.ref);
+    if(privateView){
+     if(s.undo)s.undo->remember(refs,key);
+     refs.insert_or_assign(key,r);
+    }
     bufferOperation=true;
    }
   }
@@ -2427,7 +2503,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     if(!(bind||fetch)||c->all)throw ResourceSyntaxError("Shader 槽范围与 Pool 范围必须成对且具有明确边界",0);
     hasRuntimeResources=true;
    }
-   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())||c->dstPool||c->srcPool){hasRuntimeResources=true;}
+   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||c->copies()||startsWith(c->dst,"cs-u")||c->dstPool||c->srcPool){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource&&!c->dstPool){
     const auto plainSource=c->plainCopy()&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
@@ -2597,6 +2673,15 @@ inline void Engine::parsePool(const Section& s){
 inline void Engine::parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run){
  const auto where="["+s.name+"]";
  if(!condition.empty()){
+  // Reporting must not evaluate random(), resource lookups or commands a second time.
+  // Only inspect plain variable comparisons and Boolean operators at the input boundary.
+  p.inspectable=true;
+  for(size_t i=0;i<condition.size();){
+   const auto ch=condition[i++];
+   if(ch=='$'){
+    while(i<condition.size()&&(std::isalnum(static_cast<unsigned char>(condition[i]))||condition[i]=='_'||condition[i]=='\\'))++i;
+   }else if(std::string_view(" \t0123456789.()!<>=&|+-").find(ch)==std::string_view::npos){p.inspectable=false;break;}
+  }
   try{p.condition=expression(condition,s.ns,nullptr,false);p.conditional=true;}
   catch(const SyntaxError& e){warning(where,"无效的 condition = \""+condition+"\"："+e.what());}
  }
@@ -2676,9 +2761,9 @@ inline void Engine::parseKey(const Section& s){
   auto tr=split(get("transition")),rtr=split(get("release_transition")),tt=split(get("transition_type")),rtt=split(get("release_transition_type")),cond=split(get("condition")),run=split(get("run"));
   k.singleGuard=cond.size()==1&&!cond.front().empty()&&run.empty();
   size_t n=0;for(auto& c:columns)n=std::max(n,c.second.size());for(auto* c:{&tr,&rtr,&tt,&rtt,&cond,&run})n=std::max(n,c->size());
-  // Direct App selection requires explicit targets on every row, even though stepping a key
-  // carries short columns forward. Check this before expanding the cycle.
-  k.partialCycle=std::any_of(columns.begin(),columns.end(),[n](const auto& col){return col.second.size()!=n;});
+  // A short column repeats its final value. A trailing comma explicitly leaves a target blank
+  // for direct selection, even though stepping the cycle carries the previous value forward.
+  k.partialCycle=std::any_of(vars.begin(),vars.end(),[](const auto& col){return !col.second.empty()&&col.second.back()==',';});
   // KeyOverrideCycleParam::next leaves cur intact on EOF (but not on an interior blank).
   auto at=[](const std::vector<std::string>& c,size_t i){return c.empty()?std::string():c[std::min(i,c.size()-1)];};
   // Override.cpp reuses both lists across rows, copying their current prefix into each preset.
@@ -2812,6 +2897,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   const auto first=diag.list.size(),keyCount=keys.size();
   parseKey(*section);
   if(!libraryPaths.count(section->path))continue;
+  if(keys.size()!=keyCount)keys.back().library=true;
   // Public libraries can include PC-only hotkeys. Keep their unrelated commands and resources available.
   const auto diagnostics=diag.list.begin()+first;
   if(std::any_of(diagnostics,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;})){
@@ -2821,6 +2907,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
+ appSeq=0;sampleKeyGuards=false;
+ for(auto& key:keys)key.available=-1;
  if(hasFrameLimits){
   for(auto& row:lists)row.second->limit.used=0;
   for(auto& row:resources)row.second.limit.used=0;
@@ -2843,13 +2931,15 @@ inline void Engine::start(const std::map<std::string,float>& persisted){
  persistDirty=false;   // upstream: [Constants] pre does not make the user config dirty
  RunState post(*this);post.post=true;post.bindings=&contextBindings;if(it!=lists.end())runList(it->second->post,post);}
 
-inline void Engine::activate(const std::string& name,Preset& p,bool hold){
- if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return;}}
+inline bool Engine::activate(const std::string& name,Preset& p,bool hold){
+ if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return false;}}
  note(Event::Key,name,hold?"activate (hold)":"activate");
  if(hold){p.active=true;for(auto& v:p.vars){float val=currentOrTarget(v.first);p.saved[v.first]=val;auto& g=variableScope(v.first).globalSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}
   for(auto& v:p.params){float val=currentOrTarget(v.first);p.savedParams[v.first]=val;auto& g=globalParamSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}}
  schedule(p.vars,p.params,p.transition,p.cosine);
- if(p.run){RunState s(*this);s.bindings=&contextBindings;runList(p.run->pre,s);if(!hold)pendingPost.push_back(&p.run->post);}}
+ if(p.run){RunState s(*this);s.bindings=&contextBindings;runList(p.run->pre,s);if(!hold)pendingPost.push_back(&p.run->post);}
+ return true;
+}
 
 inline void Engine::deactivate(Preset& p){
  if(!p.active)return;
@@ -2914,36 +3004,44 @@ inline DrawResult Engine::planPublicCpuPresent(const DrawInfo& context,DrawUndo&
  return result;
 }
 inline void Engine::advanceFrame(){
+ if(sampleKeyGuards){
+  sampleKeyGuards=false;
+  for(auto& key:keys){
+   key.available=-1;
+   if(key.presets.empty())continue;
+   auto& guard=key.presets.front();
+   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
+   if(!guard.conditional){key.available=1;continue;}
+   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
+  }
+ }
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
+  const auto result=[&](bool applied){
+   if(in.seq&&in.seq==appSeq&&appResult!=KeyResult::Applied)appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+  };
   if(k.type=="cycle"){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
-    // The first preset checks its own guard in activate(). A direct jump
-    // to any later entry must not bypass the single key-wide guard.
-    if(k.singleGuard&&in.index!=0){
-     auto& guard=k.presets.front();
-     RunState s(*this);s.bindings=&contextBindings;
-     if(!guard.conditional||guard.condition(s)==0){note(Event::Key,k.name,"condition not met");continue;}
-    }
+    // Each position carries its own guard, including a repeated single condition.
     k.current=in.index;
-    note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
+    note(Event::Key,k.name,"select -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
    int n=int(k.presets.size());
    if(in.kind==Input::Down){if(k.current==-1)k.current=0;else if(k.wrap)k.current=(k.current+1)%n;else if(k.current<n-1)k.current++;else continue;}
    else{if(k.current==-1)k.current=n-1;else if(k.wrap)k.current=(k.current?k.current:n)-1;else if(k.current>0)k.current--;else continue;}
-   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
+   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
   Preset& p=k.presets[0];
   if(in.kind==Input::Back)continue;
   if(in.kind==Input::Select)in.kind=Input::Down;   // one preset: selecting it is pressing it
   if(in.kind==Input::Down){
-   if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");continue;}}
-    if(p.active)deactivate(p);else activate(k.name,p,true);}
-   else if(k.type=="hold"){if(!p.active)activate(k.name,p,true);}
-   else activate(k.name,p,false);}
-  else if(k.type=="hold")deactivate(p);}
+   if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");result(false);continue;}}
+    if(p.active){deactivate(p);result(true);}else result(activate(k.name,p,true));}
+   else if(k.type=="hold"){result(p.active||activate(k.name,p,true));}
+   else result(activate(k.name,p,false));}
+  else if(k.type=="hold"){deactivate(p);result(true);}}
  // XXMI updates named presets in section order after input events and before stepping transitions.
  for(auto& [name,preset]:framePresets){
   const bool enabled=preset.triggers.triggered&&!preset.triggers.excluded;

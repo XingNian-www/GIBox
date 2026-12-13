@@ -339,9 +339,9 @@ SkinChoiceEdits skinChoiceEditsOf(const Json& doc){
  return edits;
 }
 struct LogicPersist {std::string main;std::map<std::string,float> values;std::map<std::string,uint64_t> appEdits{};std::string trace{};};
-struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;};
-struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;};
-struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;};
+struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;uint64_t seq=0,expires=0;};
+struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;int available=-1,choices=-1;};
+struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;uint64_t seq=0;std::string result{};};
 inline constexpr uint32_t paimonBodyHash=0x5b4cdc9cu;
 // A narrow test route. Do not allow a partial match (instances, index format, range or base vertex).
 inline int paimonTintPart(uint32_t hash,uint64_t uploadBytes,uint32_t first,uint32_t count,uint32_t width,uint32_t instances,int32_t baseVertex,uint32_t firstInstance){
@@ -614,7 +614,18 @@ private:
  std::mutex m;std::unordered_map<uint64_t,Buffer> buffers;std::unordered_map<uint64_t,Mapping> maps;std::vector<Blob> out;Stats st;uint64_t seq=0;
  struct MemoryBindings {std::multimap<uint64_t,uint64_t> offsets;uint64_t widest=0;};
  std::unordered_map<uint64_t,MemoryBindings> bindingsByMemory;
- std::unordered_set<uint64_t> mappedMemory;
+ // Keep a conservative envelope until free, including mappings that have
+ // since been removed. Unrelated suballocations outside it cannot alias a host write.
+ struct HostSpan {uint64_t first=UINT64_MAX,end=0;};
+ std::unordered_map<uint64_t,HostSpan> mappedMemory;
+ bool hostExposed(const Buffer& buffer,const ResourceBinding& range)const{
+  if(!buffer.bound||buffer.generation!=range.generation||!range.size||range.offset>=buffer.size||
+     range.size>buffer.size-range.offset||buffer.size>UINT64_MAX-buffer.memoryOffset)return true;
+  const auto at=mappedMemory.find(buffer.memory);
+  if(at==mappedMemory.end())return false;
+  const auto first=buffer.memoryOffset+range.offset;
+  return first<at->second.end&&at->second.first<first+range.size;
+ }
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
  std::unordered_map<uint64_t,View> views;
@@ -1555,14 +1566,14 @@ public:
  bool skinHostMapped(const ResourceBinding& range){
   std::lock_guard<std::mutex> lock(m);
   const auto at=buffers.find(range.handle);
-  return at==buffers.end()||mappedMemory.count(at->second.memory);
+  return at==buffers.end()||hostExposed(at->second,range);
  }
  uint64_t skinCommittedWrite(const ResourceBinding& range,uint64_t recordedWriter,bool allowMapped=false){
   std::lock_guard<std::mutex> lock(m);
   const auto at=buffers.find(range.handle);
   if(at==buffers.end()||!at->second.bound||at->second.generation!=range.generation||
      !range.size||range.offset>=at->second.size||range.size>at->second.size-range.offset||
-     (!allowMapped&&mappedMemory.count(at->second.memory))||
+     (!allowMapped&&hostExposed(at->second,range))||
      at->second.skinWriteEpoch!=skinWriteEpoch||!recordedWriter||at->second.writer!=recordedWriter)return 0;
   // remember() increments this even when the same recorded command is executed a second time.
   return at->second.readVersion;
@@ -1885,7 +1896,10 @@ public:
  }
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
   skinHostEpoch.fetch_add(1,std::memory_order_release);
-  mappedMemory.insert(memory);maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
+  auto& span=mappedMemory[memory];
+  span.first=std::min(span.first,offset);
+  span.end=std::max(span.end,size>UINT64_MAX-offset?UINT64_MAX:offset+size);
+  maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
  void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);skinHostEpoch.fetch_add(1,std::memory_order_release);}
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.

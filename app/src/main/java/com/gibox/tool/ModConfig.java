@@ -46,8 +46,11 @@ final class ModConfig {
      *  offered: that is how old versions and backups are kept. */
     static List<File> schemeInis(File dir) {
         List<File> out = geometryInis(dir); Set<String> seen = new HashSet<>(); for (File f : out) seen.add(source(f));
+        int active = out.size();
         List<File> off = new ArrayList<>(); disabled(dir, off, 0, false);
         for (File f : off) if (geometry(f) && seen.add(source(f))) out.add(f);
+        if (active > 1 && active == out.size() && ModLibrary.overrides(dir).getOrDefault("ini", "").isEmpty()
+                && ModelConverter.sharedGeometrySelector(out)) return Collections.emptyList();
         return out;
     }
     /** Where a scheme sits once switched on: a switched-off one (its file, or a folder on its path, named "disabled...")

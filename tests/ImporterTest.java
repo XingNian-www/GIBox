@@ -191,13 +191,13 @@ public class ImporterTest {
   ok(ModLibrary.recorded(ob,10000063,ff.prefab).bones.getName().equals(ff.prefab)&&ModLibrary.recorded(ob,10000063,"avatar_lady_pole_shenhe").bones.getName().equals("10000063")&&ModLibrary.recordedOutfits(ob,10000063,table).size()==2,"a library per outfit");
   File shm=renamed(base,"ShenheFF","Shenhe");File shIni=new File(shm,"Shenhe.ini");Files.write(shIni.toPath(),read(shIni).replace("hash = 44444444","hash = 83a9116d").getBytes(StandardCharsets.UTF_8));
   Outfits.use(table);File omodels=new File(base,"模型-外观");omodels.mkdirs();
-  ok(Importer.guessOutfit(shm,10000063,ob).outfit==ff,"the picker's suggestion");
   Importer.setOutfit(shm,"avatar_lady_pole_shenhe");boolean refused=false;
   try{Importer.convert(shm,10000063,omodels,ob,dec,new StringBuilder());}catch(IllegalArgumentException e){refused=e.getMessage().contains("此 MOD 适用于「冷花幽露」")&&e.getMessage().contains("83a9116d")&&e.getMessage().contains("所选外观为「原皮」");}
   ok(refused&&!new File(omodels,"ShenheFF").exists(),"a Frostflower Dew mod is refused as the original look");
   Importer.setOutfit(shm,null);StringBuilder olog=new StringBuilder();r=Importer.convert(shm,10000063,omodels,ob,dec,olog);
-  ok(r.library&&olog.toString().contains("外观：冷花幽露（avatar_lady_pole_shenhecostumedai）；依据 INI 哈希识别：83a9116d")&&olog.toString().contains("使用骨骼库："+new File(new File(ob,"10000063"),ff.prefab))&&r.summary.startsWith("申鹤·冷花幽露（10000063）"),"converted for the skin with its library: "+olog);
-  ok(ModelManifest.read(new File(omodels,"ShenheFF")).outfit.equals(ff.prefab)&&Importer.outfit(shm)==null,"model.json names the outfit");
+  ok(!r.library&&r.summary.contains("未识别衣装")&&ModelManifest.read(new File(omodels,"ShenheFF")).outfit.isEmpty(),"unselected skin must not infer an outfit or use an unrelated rig");
+  Importer.setOutfit(shm,ff.prefab);olog.setLength(0);r=Importer.convert(shm,10000063,omodels,ob,dec,olog);
+  ok(r.library&&olog.toString().contains("使用骨骼库："+new File(new File(ob,"10000063"),ff.prefab))&&ModelManifest.read(new File(omodels,"ShenheFF")).outfit.equals(ff.prefab),"manual outfit must retain its own library");
   Outfits.use(null);
   // Shared Mods (0.7.101): per-game Mods folders merged; same content once, a different mod of the same name renamed with its model.
   File shared=new File(base,"library"),legA=new File(base,"legacy/a"),legB=new File(base,"legacy/b"),modelsB=new File(base,"modelsB");

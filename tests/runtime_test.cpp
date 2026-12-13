@@ -161,7 +161,7 @@ int main(){
   auto state=[&](bool on,int seq){
    return "{\"enabled\":"+std::string(on?"true":"false")+
     ",\"selected\":[\"gpu\"],\"variables\":{\"gpu\":{\"$choice\":2}},\"keys\":{\"gpu\":[{\"seq\":"+
-    std::to_string(seq)+",\"section\":\"KeyCycle\",\"file\":0,\"select\":1}]}}";
+    std::to_string(seq)+",\"section\":\"KeyCycle\",\"file\":0,\"select\":1,\"expires\":1900000000000}]}}";
   };
   VulkanControl control(shared);
   write(file,state(true,1));control.poll(1000);
@@ -171,6 +171,12 @@ int main(){
   write(file,state(true,2));control.poll(1100);
   const auto routed=capture.takeSkinKeys();
   assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
+  assert(routed.front().seq==2&&routed.front().expires==1900000000000ULL);
+  capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3}},{},2,"applied"}}});
+  control.poll(1160);
+  const auto feedback=JsonParser(text(shared+"/vulkan-status.json")).parse();
+  assert(feedback.at("keyResults").at("gpu").at("result").string=="applied");
+  assert(feedback.at("keys").at("gpu").array.front().at("choices").number==3);
   write(file,"{");control.poll(1200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   const auto persist=logicPersistFile(shared,"gpu");

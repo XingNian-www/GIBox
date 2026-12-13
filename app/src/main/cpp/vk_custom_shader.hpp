@@ -689,7 +689,7 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
    require(supportedExtension(extension),"Compute 未验证的 SPIR-V 扩展 "+extension);
   }
   for(const auto cap:reflection.capabilities){
-   require(cap==SpvCapabilityShader||cap==SpvCapabilityImageQuery||cap==SpvCapabilitySampledBuffer||
+   require(cap==SpvCapabilityShader||cap==SpvCapabilityImageQuery||cap==SpvCapabilitySampledBuffer||cap==SpvCapabilityImageBuffer||
            cap==SpvCapabilitySampled1D||dynamicIndexing(cap,api.features),"Compute SPIR-V 能力未验证 "+std::to_string(cap));
   }
   VkPhysicalDeviceProperties props{};api.properties(physical,&props);

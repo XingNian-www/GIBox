@@ -6,6 +6,30 @@
 #include <iostream>
 using namespace ms::vkcap;
 int main(){
+ {Tracker capture;capture.enabled=true;capture.hotReload=true;capture.allSkins=true;capture.skinnedModel=true;
+  std::array<uint8_t,64> bytes{};
+  capture.created(1,128,33);capture.bound(1,11,128);
+  const auto output=capture.skinBufferView(1,32,64,32);
+  assert(output&&!capture.skinHostMapped(*output));
+  // An adjacent allocation and the prefix of the same buffer are CPU mapped.
+  capture.mapped(11,96,64,bytes.data());
+  assert(!capture.skinHostMapped(*output));
+  capture.unmapped(11);
+  capture.mapped(11,159,1,bytes.data());
+  assert(!capture.skinHostMapped(*output));
+  capture.unmapped(11);
+  capture.mapped(11,223,1,bytes.data());
+  assert(capture.skinHostMapped(*output));
+  capture.unmapped(11);
+  assert(capture.skinHostMapped(*output)); // an unmap does not prove the old pose is valid
+  capture.freedMemory(11);
+  assert(capture.skinHostMapped(*output));
+  capture.created(1,128,33);capture.bound(1,11,128);
+  const auto reused=capture.skinBufferView(1,32,64,32);
+  assert(reused&&capture.skinHostMapped(*output)&&!capture.skinHostMapped(*reused));
+  capture.mapped(11,160,~0ull,bytes.data());
+  assert(capture.skinHostMapped(*reused));
+ }
  {Tracker backend;backend.enabled=true;backend.allSkins=true;backend.skinMods={"Model"};
   assert(backend.hasSkin("Model")&&!backend.hasSkin("Other")&&!backend.skinBackendReady());
   backend.drawIndexed(1,0,1,0,0,0);backend.textureUpload=1;

@@ -41,7 +41,16 @@ public final class ModelManifest {
         public final List<String> binds = new ArrayList<>();
         /** What each preset assigns (a cycle: one per position; the other types: one); empty for models before 0.7.73. */
         public final List<Preset> presets = new ArrayList<>();
+        /** A stale preset or the engine's -1 must never select a step action or a default outfit. */
+        public static Integer selectedChoice(Integer current, int count) {
+            return current != null && current >= 0 && current < count ? current : null;
+        }
         /** Direct selection is safe when each position assigns the same complete set of variables. */
+        public int directChoices(int runtimeCount) {
+            if (!type.equals("cycle")) return 0;
+            if (runtimeCount >= 0) return runtimeCount <= 4096 ? runtimeCount : 0;
+            return selectable() ? presets.size() : 0;
+        }
         public boolean selectable() {
             if (!type.equals("cycle") || presets.size() < 2 || presets.get(0).values.isEmpty()) return false;
             for (Preset p : presets)

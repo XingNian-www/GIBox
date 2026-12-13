@@ -77,7 +77,13 @@ inline std::vector<KeyChord> keyChords(const std::vector<std::string>& bindings)
    if(!key){valid=false;break;}
    (excluded?chord.up:chord.down).push_back(key);
   }
-  if(valid&&!chord.down.empty())result.push_back(std::move(chord));
+  if(valid&&!chord.down.empty()){
+   for(auto* codes:{&chord.down,&chord.up}){
+    std::sort(codes->begin(),codes->end());
+    codes->erase(std::unique(codes->begin(),codes->end()),codes->end());
+   }
+   result.push_back(std::move(chord));
+  }
  }
  return result;
 }

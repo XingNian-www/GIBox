@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <map>
+#include <set>
 #include <regex>
 #include <stdexcept>
 #include <vector>
@@ -99,6 +101,127 @@ public:
  IncludeResult* includeSystem(const char* name,const char*,size_t depth)override{return include(name,root,depth);}
  void releaseInclude(IncludeResult* value)override{if(value){delete static_cast<Include*>(value->userData);}}
 };
+// glslang lays out storage blocks using std430. D3D structured records of
+// 32-bit scalars and vectors instead use word alignment. Lower padded records
+// to arrays of scalar lanes, keeping arithmetic in the original vector types.
+// This requires neither scalarBlockLayout nor an extra conversion dispatch.
+void packStructuredRecords(std::vector<uint32_t>& code){
+ using Words=std::vector<uint32_t>;
+ using namespace spv;
+ struct Vector {uint32_t scalar,count;};
+ std::map<uint32_t,Vector> vectors;
+ std::map<uint32_t,Words> members;
+ std::map<uint32_t,uint32_t> arrays,strides,pointers,variables;
+ std::set<uint32_t> scalars;
+ auto visit=[&](auto fn){
+  for(size_t i=5;i<code.size();){
+   const size_t n=code[i]>>16;
+   if(!n||n>code.size()-i)throw std::runtime_error("SPIR-V 指令长度错误");
+   fn(Op(code[i]&65535),code.data()+i,n);i+=n;
+  }
+ };
+ visit([&](Op op,const uint32_t* w,size_t n){
+  if((op==OpTypeFloat||op==OpTypeInt)&&w[2]==32)scalars.insert(w[1]);
+  if(op==OpTypeVector&&scalars.count(w[2]))vectors[w[1]]={w[2],w[3]};
+  if(op==OpTypeStruct)members[w[1]]=Words(w+2,w+n);
+  if(op==OpTypeRuntimeArray)arrays[w[1]]=w[2];
+  if(op==OpTypePointer&&w[2]==StorageClassStorageBuffer)pointers[w[1]]=w[3];
+  if(op==OpVariable&&pointers.count(w[1]))variables[w[2]]=pointers.at(w[1]);
+  if(op==OpDecorate&&n==4&&w[2]==DecorationArrayStride)strides[w[1]]=w[3];
+ });
+ std::map<uint32_t,Words> offsets;
+ std::map<uint32_t,uint32_t> sizes,targets;
+ for(auto [var,block]:variables){
+  if(members[block].size()!=1)continue;
+  const auto array=members[block][0];
+  if(!arrays.count(array)||!strides.count(array))continue;
+  const auto element=arrays.at(array);
+  if(!members.count(element))continue;
+  Words fields;uint32_t bytes=0;
+  for(auto type:members.at(element)){
+   if(!scalars.count(type)&&!vectors.count(type)){fields.clear();break;}
+   fields.push_back(bytes);
+   bytes+=4*(vectors.count(type)?vectors.at(type).count:1);
+  }
+  if(fields.empty()||bytes>=strides.at(array))continue;
+  offsets[element]=fields;sizes[array]=bytes;targets[var]=element;
+ }
+ if(targets.empty())return;
+ Words out(code.begin(),code.begin()+5),annotations;
+ auto emit=[](Words& v,Op op,std::initializer_list<uint32_t> args){
+  v.push_back(uint32_t((args.size()+1)<<16)|op);v.insert(v.end(),args);
+ };
+ auto id=[&](){return out[3]++;};
+ std::map<uint32_t,uint32_t> laneTypes,scalarPointers;
+ std::array<uint32_t,5> index{};
+ // Emit constants after an integer declaration, before the first affected
+ // struct. Reject records with no previously declared integer index type.
+ uint32_t intType=0;
+ for(const auto& pair:offsets)for(auto type:members.at(pair.first)){
+  if(!vectors.count(type)||laneTypes.count(type))continue;
+  auto lane=laneTypes[type]=id();
+  emit(annotations,OpDecorate,{lane,DecorationArrayStride,4});
+ }
+ bool decorated=false;
+ std::map<uint32_t,Words> access;
+ std::set<uint32_t> declared;
+ visit([&](Op op,const uint32_t* w,size_t n){
+  if(!decorated&&op==OpTypeVoid){out.insert(out.end(),annotations.begin(),annotations.end());decorated=true;}
+  if(op==OpTypeInt&&w[2]==32)intType=w[1];
+  if(op==OpTypeStruct&&offsets.count(w[1])){
+   if(!index[0]){
+    if(!intType)throw std::runtime_error("StructuredBuffer 缺少 32 位索引类型");
+    for(uint32_t i=0;i<index.size();i++){index[i]=id();emit(out,OpConstant,{intType,index[i],i});}
+   }
+   Words row(w,w+n);
+   for(size_t k=2;k<n;k++)if(laneTypes.count(row[k])){
+    const auto type=row[k];const auto v=vectors.at(type);
+    if(declared.insert(type).second){
+     emit(out,OpTypeArray,{laneTypes.at(type),v.scalar,index.at(v.count)});
+     if(!scalarPointers.count(v.scalar)){
+      const auto ptr=scalarPointers[v.scalar]=id();
+      emit(out,OpTypePointer,{ptr,StorageClassStorageBuffer,v.scalar});
+     }
+    }
+    row[k]=laneTypes.at(type);
+   }
+   out.insert(out.end(),row.begin(),row.end());return;
+  }
+  if(op==OpDecorate&&n==4&&w[2]==DecorationArrayStride&&sizes.count(w[1])){
+   emit(out,op,{w[1],w[2],sizes.at(w[1])});return;
+  }
+  if(op==OpMemberDecorate&&n==5&&w[3]==DecorationOffset&&offsets.count(w[1])){
+   emit(out,op,{w[1],w[2],w[3],offsets.at(w[1]).at(w[2])});return;
+  }
+  if((op==OpAccessChain||op==OpInBoundsAccessChain)&&n==7&&targets.count(w[3])&&
+     pointers.count(w[1])&&laneTypes.count(pointers.at(w[1]))){
+   access[w[2]]=Words(w,w+n);return;
+  }
+  if((op==OpLoad||op==OpStore)&&access.count(w[op==OpLoad?3:1])){
+   const bool load=op==OpLoad;
+   if(n!=(load?4u:3u))throw std::runtime_error("暂不支持带显式内存操作数的紧凑 Buffer 访问");
+   const auto& chain=access.at(w[load?3:1]);
+   const auto type=pointers.at(chain[1]);const auto v=vectors.at(type);
+   Words parts;
+   for(unsigned k=0;k<v.count;k++){
+    const auto ptr=id(),value=id();
+    emit(out,OpAccessChain,{scalarPointers.at(v.scalar),ptr,chain[3],chain[4],chain[5],chain[6],index[k]});
+    if(load){emit(out,OpLoad,{v.scalar,value,ptr});parts.push_back(value);}
+    else{emit(out,OpCompositeExtract,{v.scalar,value,w[2],k});emit(out,OpStore,{ptr,value});}
+   }
+   if(load){
+    out.insert(out.end(),{uint32_t((3+parts.size())<<16)|OpCompositeConstruct,type,w[2]});
+    out.insert(out.end(),parts.begin(),parts.end());
+   }
+   return;
+  }
+  out.insert(out.end(),w,w+n);
+ });
+ // The normal validation pass rejects unsupported whole-record access or
+ // aliased pointer shapes instead of emitting a shader with an unsafe stride.
+ code.swap(out);
+}
+
 std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,3>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
  if(stage<0||stage>2)throw std::runtime_error("只接受 VS、PS 和 CS");
@@ -147,6 +270,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   program.addShader(&shader);
   if(!program.link(messages)||!program.mapIO())throw std::runtime_error(program.getInfoLog());
   glslang::GlslangToSpv(*program.getIntermediate(language),code);
+  packStructuredRecords(code);
  }
  if(code.empty()||code.size()>maxCode/4)throw std::runtime_error("SPIR-V 超出大小上限");
  spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);

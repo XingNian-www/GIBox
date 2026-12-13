@@ -90,7 +90,7 @@ final class MigotoIni {
     }
     String add(String path,String text) {
         String ns=path;
-        boolean preamble=true,noEquals=false;
+        boolean preamble=true,noEquals=false,unknown=false;
         Section current=null;
         int number=0;
         for (int start=text.startsWith("\uFEFF")?1:0;start<text.length();) {
@@ -103,6 +103,7 @@ final class MigotoIni {
             if (raw.startsWith("[")) {
                 preamble=false;
                 int close=raw.indexOf(']');
+                if(close<0)warn(path+":"+number,"段头缺少 ]，按原文读到行末，请核对命令归属："+raw);
                 String local=trim(raw.substring(1,close<0?raw.length():close)," \t");
                 String low=lower(local), p=prefix(low,COMMAND);
                 boolean command=p!=null || GLOBAL_COMMAND.contains(low);
@@ -115,14 +116,20 @@ final class MigotoIni {
                     current=new Section(local,full,scoped?ns:"",path);
                     sections.put(id,current);
                 } else if (ns.isEmpty() || scoped) {
-                    ignored.add(local); warn(path,"段重复：["+full+"]"); current=null; continue;
+                    ignored.add(local); warn(path+":"+number,"重复段，仅使用首次定义：["+full+"]"); current=null; continue;
                 } else merged.add(low);
-                if (!command && p==null && !GLOBAL.contains(low)) warn(path,"未知的段类型：["+local+"]");
-                noEquals=command || low.equals("profile");
+                unknown=!command && p==null && !GLOBAL.contains(low);
+                if (unknown) warn(path+":"+number,"未知的段类型，请检查段名：["+local+"]");
+                noEquals=command || low.startsWith("shaderregex") || low.equals("profile");
                 continue;
             }
             if (!preamble && (current==null || current.name.isEmpty())) continue;
             Line line=new Line(raw,ns,path,number);
+            if (!preamble && unknown) {
+                if (!line.hasEquals && raw.endsWith("]")) warn(path+":"+number,"疑似缺少 [ 的段头："+raw);
+                else if (current.lines.isEmpty()) warn(path+":"+number,"此行归入未知段 ["+current.name+"]："+raw);
+                if (!line.hasEquals) continue;
+            }
             if (preamble) {
                 String key=lower(line.key);
                 if (key.equals("namespace")) ns=line.val;

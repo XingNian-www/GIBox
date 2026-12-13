@@ -772,6 +772,44 @@ static void packedResourceRowsTrial(){
  rows[1].resourceKeys.push_back(a);
  SkinLogicPass ambiguous;ambiguous.pass=&pass;indexLogicRows(ambiguous,logic,rows);
  assert(!findPackedRow(ambiguous,a,rows)&&!findPackedRow(ambiguous,slice,rows));
+
+ // A depth-only pipeline cannot trigger the attribute VB override. All other
+ // fields and the converted range must still uniquely identify the draw.
+ ms::LogicSpec::Pass input;
+ pass.name="Part";pass.bindings["vb1"]=42;
+ logic.parts[pass.name]={{"ib","Part","ib"},{"position","Input","vb0"},{"blend","Input","vb1"},
+                         {"texcoord","Part","vb1"},{"ps-t0","Part","ps-t0"}};
+ const auto signature=[](const std::string& uv){
+  return "kind=drawindexed;count=12;start=0;base=0;ib=file:a;position=file:p;blend=file:b;texcoord="+uv+";ps-t0=file:d;|";
+ };
+ std::vector<SharedSkinDraw> variants{{{50,12},{},{1,2,3},true,{signature("file:uv")}}};
+ SkinLogicPass depth;depth.pass=&pass;depth.inputPass=&input;
+ indexLogicRows(depth,logic,variants);
+ ms::LogicDriver::LiveDraw request;
+ request.original=false;request.packed=1;
+ auto matches=[&](const SkinLogicPass& passRoute,unsigned mask,const std::string& key){
+  request.signature=key;request.packedSignatureEnds={key.size()};
+  selected.clear();
+  return selectPackedRows(passRoute,request,variants,selected,mask);
+ };
+ assert(matches(depth,1,signature("-"))&&samePackedRange(selected.at(0),variants[0]));
+ assert(matches(depth,5,signature("-"))&&!matches(depth,3,signature("-"))&&!matches(depth,7,signature("-")));
+ assert(!matches(depth,1,signature("file:unknown")));
+ auto changed=signature("-");changed.replace(changed.find("file:p"),6,"file:q");
+ assert(!matches(depth,1,changed));
+ changed=signature("-");changed.replace(changed.find("file:d"),6,"file:e");
+ assert(!matches(depth,1,changed));
+ request.shaderCalls={"customshader"};
+ assert(!matches(depth,1,signature("-")));
+ request.shaderCalls.clear();
+ request.texFxRequests.emplace_back();
+ assert(!matches(depth,5,signature("-"))&&matches(depth,7,signature("file:uv")));
+ request.texFxRequests.clear();
+ variants.push_back({{62,12},{},{1,2,3},true,{signature("file:uv2")}});
+ SkinLogicPass collision;collision.pass=&pass;collision.inputPass=&input;
+ indexLogicRows(collision,logic,variants);
+ assert(!matches(collision,1,signature("-")));
+ assert(matches(collision,7,signature("file:uv2"))&&selected.at(0).range.start==62);
 }
 
 static void indirectRecordingTrial(){
@@ -4478,6 +4516,28 @@ static void partialTextureTrial(){
  assert(texturePrograms.size()==1&&T().ownsRenderMod(name)&&sharedImages.empty());
  const auto& asset=*texturePrograms[0].original->buffers.at("resourcegeometry");
  assert(asset.range(1,2)==std::make_optional(IniGeometry::Range{1,7})&&!asset.range(1,3));
+ // A malformed header must not reject unrelated active sections.
+ write(dir+"/source.ini","[Trunc = run\nureOverrideIgnored]\nhash = 01234567\n"
+                         "[TextureOverrideGeometry]\nhash = 98765432\nvb0 = ResourceA\n"
+                         "[ResourceA]\ntype=RWStructuredBuffer\nstride=40\nfilename=seed.buf\n"
+                         "[ResourceB]\ntype=RWBuffer\nstride=40\nfilename=alias.buf\n"
+                         "[ResourceWords]\ntype=RWByteAddressBuffer\nfilename=words.buf\n"
+                         "[ResourceBits]\ntype=RWBuffer\nformat=R32_UINT\ndata=R32_UINT 0x11223344 7\n");
+ write(dir+"/buffers/0.bin",std::string(70800,'s'));
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g7","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[],
+  "gpuBuffers":[{"resource":"resourcea","file":"buffers/0.bin","bytes":70800},
+    {"resource":"resourceb","file":"buffers/0.bin","storageIndex":0,"bytes":70800},
+    {"resource":"resourcewords","file":"buffers/0.bin","storageIndex":0,"bytes":70800}],
+  "diag":{"format":"gibox-texture-diag","version":1,"rules":[]}})json");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ vkhook::publishVulkanRegistry(true,{name},{}, "original");
+ assert(texturePrograms.size()==1&&texturePrograms[0].original);
+ const auto& loaded=texturePrograms[0].original->buffers;
+ assert(loaded.at("resourcea")==loaded.at("resourceb")&&loaded.at("resourcea")->stride==40);
+ assert(loaded.at("resourcewords")!=loaded.at("resourcea")&&loaded.at("resourcewords")->stride==4);
+ assert(loaded.at("resourcebits")->texels&&loaded.at("resourcebits")->bytes.size()==8&&
+        loaded.at("resourcebits")->typedFormat==VK_FORMAT_R32_UINT&&loaded.at("resourcebits")->bytes[0]==0x44);
  IniGeometry large;large.indexWidth=2;large.bytes.resize(512*2,0);
  large.bytes[128*2]=3;large.bytes[257*2]=9;large.bytes[384*2]=20;
  large.buildIndexRanges();
@@ -4638,15 +4698,22 @@ static void renderKeyTrial(){
  migoto::Engine engine;
  engine.load({{"",settings},{"nested.ini","namespace = Other\n"+settings}},true);
  engine.start();
- deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,1},{"Other","KeyLook",0,1}},nullptr);
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,1,0,false,5},{"Other","KeyLook",0,1}},nullptr);
  engine.frame(1);
  assert(engine.global("$x","")->value==0&&engine.global("$x","Other")->value==1);
  assert(engine.global("$y","Other")->value==5);
  ModelLogicStatus status;
  deliverRenderKeys(engine,asset,"Geometry",{},&status);
  assert(status.keys.size()==2&&std::count_if(status.keys.begin(),status.keys.end(),[](const auto& key){
-  return key.name=="KeyLook"&&key.file==1&&key.current==1;
+  return key.name=="KeyLook"&&key.file==1&&key.current==1&&key.choices==2;
  })==1);
+ assert(status.seq==5&&status.result=="applied");
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,0,0,false,6,1}},nullptr);
+ engine.frame(2);
+ assert(engine.global("$x","Other")->value==1&&engine.appResult==migoto::Engine::KeyResult::Expired);
+ assert(acceptAppKey(engine,{"Geometry","KeyHold",0,-1,2,false,7,1}));
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","Missing",1,0,0,false,8}},nullptr);
+ assert(engine.appSeq==8&&engine.appResult==migoto::Engine::KeyResult::Rejected);
 }
 static void skinWorkTrial(){
  auto mesh=std::make_shared<ms::VulkanSkinPayload>();
@@ -5007,6 +5074,10 @@ static void skinSubmissionTrial(){
  restoreSkinGate(consumer);
  assert(args[0].instanceCount==2&&args[1].instanceCount==0);
  std::array<uint8_t,120> hostOutput{};
+ tracker.mapped(9530,hostOutput.size(),hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9530);
+ check({{consumer}},true,queue);
  tracker.mapped(9530,0,hostOutput.size(),hostOutput.data());
  check({{consumer}},false,queue);
  dev.trackedSkinHostAccess=true;
@@ -5201,6 +5272,41 @@ endif
 }
 static void sharedBundleIniTrial(){
  using namespace ms;
+ // A texture package can run Present first. Its sibling's packed material ABI
+ // must be available when the shared INI is parsed, not after the first draw.
+ {
+  Catalog package;
+  const std::string source=R"ini([TextureOverridePart]
+hash = 1234abba
+Resource\Shared\Albedo = ref ResourcePaint
+run = CommandList\Shared\Apply
+drawindexed = 3,0,0
+[ResourcePaint]
+filename = paint.dds
+)ini";
+  auto mesh=std::make_shared<LogicSpec>();
+  mesh->files={{"parts.ini","logic/0.ini",source}};
+  mesh->materialCalls["commandlist\\shared\\apply"]["mat-diffuse"]="resource\\shared\\albedo";
+  auto& skin=package.skins.emplace_back();
+  skin.logic=mesh;skin.bundleSession="mixed";
+  auto& texture=package.textures.emplace_back();
+  texture.bundleSession="mixed";texture.original.emplace();
+  texture.original->files.push_back({"parts.ini",source});
+  prepareBundleMaterials(package,"mixed");
+  for(bool textureFirst:{false,true}){
+   TintDevice test;
+   TintDevice::TextureLogic layer;
+   if(textureFirst)syncTextureLogic(test,layer,texture,0,true);
+   auto& driver=skinLogicFor(test,skin).driver;
+   if(!textureFirst)syncTextureLogic(test,layer,texture,0,true);
+   assert(&driver.core()==&layer.engine());
+   migoto::DrawInfo draw;draw.live=true;draw.packedMaterials=true;
+   draw.bindings["ib"]=migoto::Ref::game(0x1234abba);draw.checks={"ib"};
+   const auto result=driver.core().draw(draw);
+   assert(!result.unsupported&&result.draws.size()==1);
+   assert(result.draws.front().bindings.at("mat-diffuse").kind==migoto::Ref::Mod);
+  }
+ }
  TintDevice device;
  SharedSkin a,b;
  a.bundleSession=b.bundleSession="same-archive";
@@ -5242,16 +5348,19 @@ $choice = $choice + 1
  const uintptr_t cb=0x8f230;
  auto frames=T().recordingSkinFrames(cb);
  assert(!frames->allows(0)&&!frames->allows(1));
+ assert(selectedSkinUploads({0,1}).empty());
  T().beginCommands(cb);
  selectSkinFrames(&device,true);
  frames=T().recordingSkinFrames(cb);
  assert(frames->allows(0)&&!frames->allows(1));
+ assert(selectedSkinUploads({0,1,2})==Profiles{0});
  early.driver.present(2);
  selectSkinFrames(&device,true);
  assert(T().recordingSkinFrames(cb)==frames);
  T().beginCommands(cb);
  frames=T().recordingSkinFrames(cb);
  assert(!frames->allows(0)&&frames->allows(1));
+ assert(selectedSkinUploads({0,1,2})==Profiles{1});
  early.driver.present(3);
  selectSkinFrames(&device,true);
  T().beginCommands(cb);

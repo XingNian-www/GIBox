@@ -37,7 +37,7 @@ std::string hex(uint64_t v){char b[24];std::snprintf(b,sizeof(b),"0x%llx",static
 // ---------------------------------------------------------------- files (worker side)
 // keys: the App's presses of a model's [Key] sections (model.json logic.keys), numbered; each is taken once, by number.
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
-struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;bool operator==(const KeyPress& o)const{return seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
+struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;uint64_t expires=0;bool operator==(const KeyPress& o)const{return expires==o.expires&&seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
 struct TexModControl {std::string paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;std::vector<std::string> vulkanCompatibility;};
 struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
@@ -63,6 +63,7 @@ ControlState parseControl(const std::string& raw){
    require(k.at("section").type==Json::String&&!k.at("section").string.empty()&&k.at("section").string.size()<=256,"按键段名无效");x.section=k.at("section").string;x.back=k.at("back").type==Json::Bool&&k.at("back").boolean;
    if(k.at("select").type==Json::Number){auto i=integerOf(k.at("select"));require(i>=0&&i<4096,"按键 select 无效");x.select=int(i);}
    if(k.at("hold").type==Json::String){require(k.at("hold").string=="down"||k.at("hold").string=="up","按键 hold 无效");x.hold=k.at("hold").string=="down"?1:2;}
+   if(k.at("expires").type==Json::Number){auto until=integerOf(k.at("expires"));if(until>0)x.expires=uint64_t(until);}
    s.keys[model.first].push_back(x);}}
  s.logLevel=logThreshold(c);
  const auto& t=c.at("textureMods");if(t.type==Json::Object){
@@ -168,28 +169,30 @@ void routeVulkanKeys(const ControlState& ctl,std::map<std::string,long long>& ke
    for(const auto& key:input){
     if(key.seq<=seen)continue;
     seen=key.seq;
-    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back});}
+    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back,uint64_t(key.seq),key.expires});}
    }
   }
   if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
  }
 std::string logicStatusJson(std::string json,const ControlState& ctl){
   auto logic=ctl.enabled?vkcap::tracker().logicStatus():std::map<std::string,vkcap::ModelLogicStatus>{};
-  std::string ks,vars;
+  std::string ks,vars,results;
   auto keysOf=[&](const auto& name,const auto& keys){
    std::string one;
-   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
+   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+
+     ",\"available\":"+std::to_string(k.available)+",\"choices\":"+std::to_string(k.choices)+"}";
    ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
   };
   for(const auto& [name,model]:logic){
    if(std::find(ctl.selected.begin(),ctl.selected.end(),name)==ctl.selected.end())continue;
    keysOf(name,model.keys);
+   if(model.seq)results+=std::string(results.empty()?"":",")+quote(name)+":{\"seq\":"+std::to_string(model.seq)+",\"result\":"+quote(model.result)+"}";
    std::string values;
    for(const auto& [var,value]:model.variables){values+=(values.empty()?"":",")+quote(var)+":"+std::to_string(value);}
    vars+=(vars.empty()?"":",")+quote(name)+":{"+values+"}";
   }
  json.pop_back();
- return json+",\"keys\":{"+ks+"},\"liveVariables\":{"+vars+"}}";
+ return json+",\"keys\":{"+ks+"},\"keyResults\":{"+results+"},\"liveVariables\":{"+vars+"}}";
 }
 struct VulkanControlState {
  ControlState ctl;

@@ -797,6 +797,25 @@ struct TemporaryImageGroup {
  const char* error=nullptr;
  bool queued=false;
 };
+// A shared payload can only address a digest under this bundle. Never accept
+// a relative path from a manifest or a link to a neighbouring MOD.
+std::string bundleAsset(const std::string& directory,const std::string& name){
+ namespace fs=std::filesystem;
+ const auto direct=directory+"/"+name;
+ std::error_code ec;
+ if(fs::is_regular_file(direct,ec)||!fs::is_regular_file(direct+".shared",ec))return direct;
+ const fs::path part(directory);
+ const auto index=part.filename().string();
+ ms::require(!index.empty()&&index.find_first_not_of("0123456789")==index.npos&&
+             fs::is_regular_file(part.parent_path()/"bundle.json"),"共享资源没有组合包");
+ const auto digest=ms::read(direct+".shared",64);
+ const std::string key(digest.begin(),digest.end());
+ ms::require(key.size()==64&&key.find_first_not_of("0123456789abcdef")==key.npos,"共享资源索引无效");
+ const auto root=fs::canonical(part.parent_path());
+ const auto payload=root/"assets"/key;
+ ms::require(fs::canonical(payload)==payload,"共享资源路径无效");
+ return payload.string();
+}
 struct SkinImageFile {std::string dir,generation;uint64_t size=0;std::string manifest{};};
 struct SkinImage {
  std::shared_ptr<const SkinImageFile> file;ms::TexRef ref;bool linear=false;
@@ -806,10 +825,35 @@ struct SkinImage {
  std::string label{};
  std::string copyTarget{};
  std::shared_ptr<ms::Texture> decodedPublic{};
+ std::string sharedKey{};
+
 };
 using ImageKey=std::tuple<std::string,std::string,std::string,std::string,uint64_t,uint64_t,unsigned,unsigned,
                           bool,bool,float,int,std::string>;
+// Resolve this once while staging a catalog. The raw payload alone cannot
+// identify an image with different compressed variants or mip chains.
+std::string pooledImageKey(const SkinImage& image){
+ if(image.raw.empty()||!image.file)return {};
+ const auto& dir=image.file->dir;
+ const auto raw=bundleAsset(dir,image.raw);
+ if(raw==dir+"/"+image.raw)return {};
+ const auto path=[&](const std::string& file){return file.empty()?std::string{}:bundleAsset(dir,file);};
+ std::string key=raw+"|"+path(image.mipFile)+"|"+std::to_string(image.ref.mips)+"|"+std::to_string(int(image.ref.color));
+ auto append=[&](const ms::GpuTextureVariant& variant){
+  key+="|"+path(variant.file)+"|"+std::to_string(variant.width)+","+std::to_string(variant.height)+","+
+       std::to_string(variant.mips)+","+std::to_string(int(variant.color))+","+std::to_string(int(variant.format))+","+
+       std::to_string(variant.fit);
+ };
+ if(image.blocks)append(*image.blocks);
+ key+="|gpu";
+ for(const auto& variant:image.ref.gpu)append(variant);
+ return key;
+}
 ImageKey imageKey(const SkinImage& image){
+ if(!image.sharedKey.empty()&&image.copyTarget.empty()){
+  return {image.sharedKey,"","","",image.ref.off,image.ref.len,image.ref.w,image.ref.h,
+          image.linear,image.circle,image.aspect,image.fit,""};
+ }
  return {image.file->dir,image.file->generation,image.file->manifest,image.raw,image.ref.off,image.ref.len,
          image.ref.w,image.ref.h,image.linear,image.circle,image.aspect,image.fit,image.copyTarget};
 }
@@ -1012,6 +1056,7 @@ struct TextureProgram {
  std::map<std::string,std::vector<std::array<unsigned,3>>> images;
  std::map<std::string,std::string> linearAlternative;
  std::string persistFile,bundleSession;
+ std::shared_ptr<const ms::MaterialCalls> bundleMaterials;
  bool loading=false;
  std::optional<Original> original;
 };
@@ -1231,7 +1276,8 @@ struct TemporaryBufferKey {
  uint32_t stride=0;
  bool initialize=false;
  uint32_t misc=0;
- auto key()const{return std::tie(scope,name,size,usage,stride,initialize,misc);}
+ VkFormat format=VK_FORMAT_UNDEFINED;
+ auto key()const{return std::tie(scope,name,size,usage,stride,initialize,misc,format);}
  bool operator<(const TemporaryBufferKey& other)const{return key()<other.key();}
 };
 struct TemporaryBuffer {
@@ -1260,6 +1306,7 @@ struct SkinLogicPass {
  std::map<std::string,SharedSkinDraw,std::less<>> convertedLayers{};
  struct Slice {ms::Submesh source;size_t row;};
  std::map<std::string,std::optional<size_t>,std::less<>> drawRows{};
+ std::map<std::string,std::optional<size_t>,std::less<>> withoutAttributes{};
  std::map<std::string,std::vector<Slice>,std::less<>> drawSlices{};
  bool resourceRowsOnly=false;
  const ms::LogicSpec::Pass* inputPass=nullptr;
@@ -1408,14 +1455,41 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
    }
   }
  }
+ // Depth and motion passes can omit the attribute stream. Index the exact
+ // remaining inputs once, without synthesizing a VB hash or running its INI.
+ const auto fields=logic.parts.find(route.pass->name);
+ if(!route.inputPass||fields==logic.parts.end()||!route.pass->bindings.count("vb1"))return;
+ if(std::none_of(fields->second.begin(),fields->second.end(),[&](const auto& f){
+  return f.name=="texcoord"&&f.pass==route.pass->name&&f.slot=="vb1";
+ }))return;
+ constexpr std::string_view marker=";texcoord=";
+ for(const auto& [key,row]:route.drawRows){
+  const auto at=key.find(marker);
+  if(at==key.npos||key.find('|')!=key.size()-1||!migoto::startsWith(key,"kind=drawindexed;")||
+     size_t(std::count(key.begin(),key.end(),';'))!=fields->second.size()+4)continue;
+  const auto start=at+marker.size(),end=key.find(';',start);
+  if(end==key.npos||key.compare(start,5,"file:")!=0)continue;
+  auto projected=key;projected.replace(start,end-start,"-");
+  auto [prior,added]=route.withoutAttributes.try_emplace(std::move(projected),row);
+  if(!added&&prior->second&&(!row||!samePackedRange(draws[*prior->second],draws[*row])))prior->second.reset();
+ }
 }
 bool selectPackedRows(const SkinLogicPass& route,const ms::LogicDriver::LiveDraw& draw,
-                      const std::vector<SharedSkinDraw>& rows,std::vector<SharedSkinDraw>& selected){
+                      const std::vector<SharedSkinDraw>& rows,std::vector<SharedSkinDraw>& selected,unsigned vertexBindings=~0u){
  if(draw.packedSignatureEnds.size()!=draw.packed)return false;
  size_t begin=draw.original?9:0;
  for(const auto end:draw.packedSignatureEnds){
   if(end<=begin||end>draw.signature.size())return false;
-  const auto row=findPackedRow(route,std::string_view(draw.signature).substr(begin,end-begin),rows);
+  const auto key=std::string_view(draw.signature).substr(begin,end-begin);
+  auto row=findPackedRow(route,key,rows);
+  if(!row&&(vertexBindings&3u)==1u&&draw.shaderCalls.empty()&&draw.texFxRequests.empty()&&
+     !route.withoutAttributes.empty()&&!route.drawRows.count(key)){
+   const auto at=route.withoutAttributes.find(key);
+   if(at!=route.withoutAttributes.end()&&at->second){
+    const auto& source=rows[*at->second];
+    row=SharedSkinDraw{source.range,{},source.images,source.flippedUv};
+   }
+  }
   if(!row)return false;
   selected.push_back(std::move(*row));
   begin=end;
@@ -1481,6 +1555,7 @@ struct SharedSkin {
   return {};
  }
  std::string persistFile,bundleSession;
+ std::shared_ptr<const ms::MaterialCalls> bundleMaterials;
  std::vector<SkinLogicPass> logicPasses;
  bool requireInputEvidence=false;
  std::optional<std::pair<uint32_t,uint32_t>> pcSkinInputs;
@@ -1855,6 +1930,19 @@ Profiles selectedProfiles(const Profiles& candidates,const Profiles& selected){
  std::set_intersection(candidates.begin(),candidates.end(),selected.begin(),selected.end(),std::inserter(out,out.end()));
  return out;
 }
+// The same IB upload can identify every mutually exclusive branch in a bundle.
+// Demand loading must respect the same selection as the draw and warm paths.
+Profiles selectedSkinUploads(const Profiles& candidates){
+ if(candidates.empty())return {};
+ const auto active=std::atomic_load(&T().activeSkins);
+ const auto frames=std::atomic_load(&T().skinFrames);
+ Profiles out;
+ for(auto profile:candidates){
+  if(!active->count(profile)||(frames&&!frames->allows(profile)))continue;
+  out.insert(frames?frames->resolve(profile):profile);
+ }
+ return out;
+}
 VkImageView skinImage(TextureUpload& upload,unsigned id);
 std::set<unsigned> selectedSkinImages(TintDevice& device,unsigned profile);
 std::optional<size_t> desiredSkinFrame(const ms::AnimationSpec& spec,const SharedSkin& skin,ms::LogicDriver& driver){
@@ -1946,6 +2034,23 @@ struct Catalog : ms::vkcap::Registration {
  std::vector<uint32_t> probes;
  std::vector<std::string> notes;
 };
+// A texture companion can start the shared engine before any mesh is drawn.
+// Resolve the complete package ABI before Engine::load compiles run commands.
+void prepareBundleMaterials(Catalog& package,const std::string& session){
+ if(session.empty())return;
+ auto calls=std::make_shared<ms::MaterialCalls>();
+ std::set<const ms::LogicSpec*> seen;
+ for(const auto& skin:package.skins){
+  if(skin.bundleSession!=session||!skin.logic||!seen.insert(skin.logic.get()).second)continue;
+  for(const auto& [name,fields]:skin.logic->materialCalls){
+   const auto [at,added]=calls->emplace(name,fields);
+   if(!added&&at->second!=fields)throw std::runtime_error("共享 INI 材质入口定义冲突："+name);
+  }
+ }
+ if(calls->empty())return;
+ for(auto& skin:package.skins)if(skin.bundleSession==session)skin.bundleMaterials=calls;
+ for(auto& program:package.textures)if(program.bundleSession==session)program.bundleMaterials=calls;
+}
 struct StagedCatalog : Catalog {
  std::shared_ptr<const PublicIni> observers;
  std::vector<std::string> selected,compatibility;
@@ -2313,9 +2418,20 @@ bool geometryRoom(TintDevice& device,uint64_t bytes,bool required=true){
  return false;
 }
 void queueIniBuffers(const ShaderResourceAssets& assets,TintDevice& device,std::vector<IniGeometryAsset>& pending){
+ size_t bytes=0;
+ std::set<IniGeometryAsset> seen;
  for(const auto& entry:assets.buffers){
-  if(!device.iniBuffers.count(entry.second)){pending.push_back(entry.second);}
+  if(device.iniBuffers.count(entry.second)||!seen.insert(entry.second).second)continue;
+  if(bytes+entry.second->bytes.size()>(8u<<20))continue;
+  bytes+=entry.second->bytes.size();pending.push_back(entry.second);
  }
+}
+auto requestedIniBuffer(TintDevice& device,const IniGeometryAsset& asset){
+ auto it=device.iniBuffers.find(asset);
+ if(it==device.iniBuffers.end()&&std::find(device.warmIniBuffers.begin(),device.warmIniBuffers.end(),asset)==device.warmIniBuffers.end()){
+  device.warmIniBuffers.push_back(asset);
+ }
+ return it;
 }
 void queueIniBuffers(const TextureProgram& program,TintDevice& device,std::vector<IniGeometryAsset>& pending){
  if(program.original){queueIniBuffers(*program.original,device,pending);}
@@ -2550,7 +2666,7 @@ UploadPixels readSkinImages(const std::vector<SkinImage>& images,const std::set<
    auto load=[&](const ms::GpuTextureVariant& variant){
     try{
      const auto size=ms::textureBytes(variant.width,variant.height,variant.mips,variant.format);
-     auto bytes=ms::read(owner.dir+"/"+variant.file,size);
+     auto bytes=ms::read(bundleAsset(owner.dir,variant.file),size);
      if(bytes.size()!=size)return false;
      out[i]={std::make_shared<ms::Texture>(ms::Texture{variant.width,variant.height,std::move(bytes),variant.mips,variant.color,variant.format}),image.linear};
      return true;
@@ -2573,12 +2689,12 @@ UploadPixels readSkinImages(const std::vector<SkinImage>& images,const std::set<
                               "贴图包已变化");};
    check();
    const unsigned w=image.ref.w,h=image.ref.h;const auto length=4ull*w*h;
-   auto bytes=ms::read(owner.dir+"/"+image.raw,length);
+   auto bytes=ms::read(bundleAsset(owner.dir,image.raw),length);
    ms::require(bytes.size()==length,"RGBA 贴图长度不符");
    check();
    if(!image.mipFile.empty()){
     const auto extra=image.ref.len-length;
-    auto mips=ms::read(owner.dir+"/"+image.mipFile,extra);
+    auto mips=ms::read(bundleAsset(owner.dir,image.mipFile),extra);
     ms::require(mips.size()==extra,"RGBA mipmap 数据长度不符");
     bytes.insert(bytes.end(),mips.begin(),mips.end());check();
     out[i]={std::make_shared<ms::Texture>(ms::Texture{w,h,std::move(bytes),image.ref.mips,image.ref.color}),image.linear};
@@ -2809,7 +2925,7 @@ void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintD
  }
  auto request=dev.temporaryBufferRequests.extract(next);
  auto& entry=dev.temporaryBuffers.at(request.value());
- const auto& [scope,name,size,usage,stride,initialize,misc]=request.value();
+ const auto& [scope,name,size,usage,stride,initialize,misc,format]=request.value();
  if(dev.upload.clock-entry.lastUse>120)return;
  entry.retryAt=dev.upload.clock+8;
  const auto available=[&]{
@@ -2825,6 +2941,22 @@ void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintD
  if(available()<bytes)return;
  auto lease=std::make_shared<const char>(0);
  if(!makeSkinBuffer(device,dev.upload,entry.gpu,size,usage,nullptr,available(),&entry.required))return;
+ if(format!=VK_FORMAT_UNDEFINED){
+  const auto create=upCreateBufferView.load();
+  const auto physical=dev.shaders.physical;
+  const auto properties=upGetPhysicalDeviceProperties.load();
+  const auto features=upGetPhysicalDeviceFormatProperties.load();
+  VkPhysicalDeviceProperties props{};
+  VkFormatProperties support{};
+  if(physical&&properties&&features){properties(physical,&props);features(physical,format,&support);}
+  constexpr auto required=VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT|VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+  VkBufferViewCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,nullptr,0,entry.gpu.buffer,format,0,size};
+  if(!create||!upDestroyBufferView.load()||!stride||size%stride||size/stride>props.limits.maxTexelBufferElements||
+     (support.bufferFeatures&required)!=required||create(device,&info,nullptr,&entry.gpu.texelView)!=VK_SUCCESS){
+   releaseSkinBuffer(device,entry.gpu);entry.retryAt=UINT64_MAX;
+   T().noteTextureEvent("vulkan-ini-buffer-error","设备不支持此 Buffer 的存储纹素格式或范围");return;
+  }
+ }
  if(initialize){
   if(!submitUploadCommands(device,queue,family,dev.upload,[&](VkCommandBuffer command){
    recordBufferFill(command,entry.gpu.buffer,0,entry.gpu.size,0);
@@ -2836,7 +2968,7 @@ void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintD
  entry.usage=usage;
  entry.reference.kind=migoto::Ref::Buffer;
  entry.reference.hashKnown=false;
- entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size,stride,misc};
+ entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size,stride,misc,uint32_t(format)};
  entry.reference.bufferLease=std::move(lease);
  dev.temporaryBuffersByHandle.emplace(entry.gpu.buffer,&entry);
  T().noteTextureEvent("vulkan-ini-temporary-buffer",name+" bytes="+std::to_string(size));
@@ -3972,7 +4104,7 @@ void serviceUploads(VkQueue queue){
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
    prepareTexelView(d,dev);
-   const auto interested=selectedProfiles(seen,*std::atomic_load(&T().activeSkins));
+   const auto interested=selectedSkinUploads(seen);
    if(!interested.empty()){
     for(unsigned profile:interested){
      if(sharedSkins[profile].animated){it->second.skinPreload.insert(profile);}
@@ -6766,7 +6898,8 @@ std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles&
  }
  return T().publicEnabled?publicObservers:nullptr;
 }
-std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,const std::string& session){
+std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,const std::string& session,
+                                                         const std::shared_ptr<const ms::MaterialCalls>& materials){
  if(session.empty())return {std::make_shared<migoto::Engine>(),false};
  for(auto it=device.bundleLogic.begin();it!=device.bundleLogic.end();){
   if(it->second.expired()){it=device.bundleLogic.erase(it);}else{++it;}
@@ -6774,17 +6907,36 @@ std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,
  auto& cached=device.bundleLogic[session];
  if(auto ready=cached.lock())return {std::move(ready),true};
  auto engine=std::make_shared<migoto::Engine>();
+ if(materials)engine->materialCalls=*materials;
  cached=engine;
  return {std::move(engine),false};
 }
 SkinLogic& skinLogicFor(TintDevice& device,const SharedSkin& skin){
  if(auto previous=device.logic.find(skin.logic.get());previous!=device.logic.end())return previous->second;
- auto [engine,ready]=bundleEngine(device,skin.bundleSession);
+ auto [engine,ready]=bundleEngine(device,skin.bundleSession,skin.bundleMaterials);
  const auto source=liveLogic(skin)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
  return device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,
   source,publicLogic(device,skin.publicIni),skin.bundleSession,std::move(engine),ready).first->second;
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
+bool acceptAppKey(migoto::Engine& engine,const ms::vkcap::SkinKey& key){
+ // A paused game may not present a frame for a long time. Never strand a held key.
+ const bool expired=key.hold!=2&&key.expires&&key.expires<=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count());
+ engine.appRequest(key.seq,expired);
+ return !expired;
+}
+void reportAppKey(const migoto::Engine& engine,ms::vkcap::ModelLogicStatus& status){
+ if(!engine.appSeq||engine.appSeq<status.seq)return;
+ status.seq=engine.appSeq;
+ using Result=migoto::Engine::KeyResult;
+ switch(engine.appResult){
+  case Result::Applied:status.result="applied";break;
+  case Result::Blocked:status.result="blocked";break;
+  case Result::Expired:status.result="expired";break;
+  case Result::Rejected:status.result="rejected";break;
+ }
+}
 auto keyInput(const ms::vkcap::SkinKey& key){
  using Input=migoto::Engine::KeyInput;
  return key.back?Input::Back:key.select>=0?Input::Select:key.hold==1?Input::HoldDown:key.hold==2?Input::HoldUp:Input::Press;
@@ -6795,20 +6947,21 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   return std::find(original.appKeyFiles.begin(),original.appKeyFiles.end(),path);
  };
  for(const auto& event:events){
-  if(event.mod!=mod||event.file>=original.appKeyFiles.size())continue;
+  if(event.mod!=mod||!acceptAppKey(engine,event)||event.file>=original.appKeyFiles.size())continue;
   const auto it=std::find_if(engine.keys.begin(),engine.keys.end(),[&](const auto& key){
    return key.path==original.appKeyFiles[event.file]&&migoto::lower(key.section())==migoto::lower(event.section);
   });
-  if(it!=engine.keys.end()){engine.appKey(*it,keyInput(event),event.select);}
+  if(it!=engine.keys.end()){engine.appKey(*it,keyInput(event),event.select,event.seq);}
  }
  if(!report)return;
+ reportAppKey(engine,*report);
  const auto states=engine.keyStates();
  for(size_t i=0;i<states.size();++i){
   const auto& key=engine.keys[i];
   const auto file=fileOf(key.path);
   if(file==original.appKeyFiles.end())continue;
   const auto& state=states[i];
-  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin())});
+  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin()),state.available,state.choices});
  }
 }
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
@@ -6886,7 +7039,10 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    if(advance){
     if(!prepared||!pre.ran(logic.engine())){physical.pointer.apply(logic.engine(),0,0);}
     physical.dispatch(logic.engine());
-    if(handlesKeys){deliverRenderKeys(logic.engine(),*program.original,name,keys,nullptr);}
+    if(handlesKeys){
+     logic.engine().sampleKeyGuards=report;
+     deliverRenderKeys(logic.engine(),*program.original,name,keys,nullptr);
+    }
     logic.engine().frame(seconds,prepared&&pre.ran(logic.engine()));
    }
    if(handlesKeys&&report){
@@ -6923,11 +7079,12 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    if(advance){
     if(!prepared||!pre.ran(logic.driver.core())){physical.pointer.apply(logic.driver.core(),0,0);}
     physical.dispatch(logic.driver.core());
+    logic.driver.core().sampleKeyGuards=report;
     for(const auto& key:keys){
-     if(key.mod!=name)continue;
+     if(key.mod!=name||!acceptAppKey(logic.driver.core(),key))continue;
      for(const auto& spec:skin.logic->keys){
       if(spec.file!=key.file||spec.section!=key.section)continue;
-      logic.driver.input(spec,keyInput(key),key.select);
+      logic.driver.input(spec,keyInput(key),key.select,key.seq);
       break;
      }
     }
@@ -6938,10 +7095,11 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    logic.skinPasses.clear();
    if(report){
     auto& model=status[name];
+    if(advance)reportAppKey(logic.driver.core(),model);
     const auto states=advance?logic.driver.keyStates():std::vector<migoto::Engine::KeyState>{};
     for(size_t i=0;i<states.size();++i){
      const auto& key=states[i];
-     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file});
+     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file,key.available,key.choices});
     }
     for(const auto& [var,allowed]:skin.variants.vars){
      const auto value=logic.driver.value(var);
@@ -7477,7 +7635,7 @@ bool tintPool(VkDevice device,TintDevice& dev){
  const VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,limit},
   {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,limit},
   {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,limit},{VK_DESCRIPTOR_TYPE_SAMPLER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,limit},
-  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,limit}};
+  {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,limit},{VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,limit}};
  const VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
                                        uint32_t(tintSetLimit),(T().renderTextures||T().allSkins)?uint32_t(std::size(sizes)):1u,sizes};
  if(tintCreateDescriptorPool.load()(device,&info,nullptr,&dev.pool)==VK_SUCCESS)return true;
@@ -7627,7 +7785,7 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
  const bool initial=!logic.initialized;
  std::map<std::string,float> saved;
  if(initial){
-  auto [engine,ready]=bundleEngine(device,original?program.bundleSession:std::string{});
+  auto [engine,ready]=bundleEngine(device,original?program.bundleSession:std::string{},program.bundleMaterials);
   logic.instance=std::move(engine);
   saved=T().savedLogic(program.persistFile,"").value_or(std::map<std::string,float>{});
   if(original){
@@ -8109,13 +8267,14 @@ std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const m
 }
 migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                    const std::string& name,uint64_t size,VkBufferUsageFlags usage,
-                                                   uint32_t stride,bool initialize,uint32_t misc){
+                                                   uint32_t stride,bool initialize,uint32_t misc,VkFormat format=VK_FORMAT_UNDEFINED){
  if(!device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)){
   return {{},"临时 Buffer 需要已跟踪的非受保护 Vulkan 图形队列"};
  }
  if(!size||size>gpuBudget)return {{},"Vulkan Buffer 字节数超过设备预算"};
  usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
- TemporaryBufferKey key{scope,name,size,usage,stride,initialize,misc};
+ if(format!=VK_FORMAT_UNDEFINED)usage|=VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+ TemporaryBufferKey key{scope,name,size,usage,stride,initialize,misc,format};
  auto found=device.temporaryBuffers.find(key);
  if(found==device.temporaryBuffers.end()){
   if(device.temporaryBufferRequests.size()>=32)return {{},"等待排队创建 Vulkan 临时 Buffer"};
@@ -8124,6 +8283,7 @@ migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintC
  auto& target=found->second;
  target.lastUse=device.upload.clock;
  if(target.gpu.buffer)return {target.reference};
+ if(target.retryAt==UINT64_MAX)return {{},"设备不支持此临时 Buffer 的纹素格式或范围"};
  if(target.retryAt<=device.upload.clock&&device.temporaryBufferRequests.size()<32){
   device.temporaryBufferRequests.insert(std::move(key));
  }
@@ -8135,13 +8295,17 @@ migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintC
  if(!sourceUsage)return {{},"copy_desc 的 Vulkan Buffer 源范围已失效"};
  constexpr auto bindUses=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
- return requestTemporaryBuffer(device,command,scope,name,source.buffer.size,*sourceUsage&bindUses,source.buffer.stride,false,source.buffer.misc);
+ return requestTemporaryBuffer(device,command,scope,name,source.buffer.size,(*sourceUsage&bindUses)|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               source.buffer.stride,false,source.buffer.misc,VkFormat(source.buffer.format));
 }
 migoto::ResourceAllocation requestDeclaredBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,const migoto::BufferDeclaration& declaration){
  if(!gpuCmdFillBuffer.load()||!upCmdPipelineBarrier.load())return {{},"设备缺少初始化声明式 Buffer 的 Vulkan 命令"};
+ const auto format=declaration.texel==migoto::BufferTexel::Float?VK_FORMAT_R32_SFLOAT:
+                   declaration.texel==migoto::BufferTexel::UInt?VK_FORMAT_R32_UINT:
+                   declaration.texel==migoto::BufferTexel::SInt?VK_FORMAT_R32_SINT:VK_FORMAT_UNDEFINED;
  return requestTemporaryBuffer(device,command,scope,name,declaration.size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                               declaration.stride,true,declaration.misc);
+                               declaration.stride,true,declaration.misc,format);
 }
 const char* checkBufferCopy(const TintDevice& device,uintptr_t id,const migoto::Ref& source){
  const auto usage=source.kind==migoto::Ref::Game?T().bufferUsage(capturedBuffer(source.buffer),true):iniBufferView(device,source);
@@ -9215,6 +9379,23 @@ VkFormat iniTypedFormat(std::string_view format){
 bool bindTexelBuffer(TintDevice& device,TintCmd& command,const ShaderResourceAssets& program,
                      const migoto::Ref& ref,const customShader::Resource& shader,
                      VkBuffer& buffer,VkBufferView& view,std::string& reason){
+ if(ref.kind==migoto::Ref::Buffer){
+  const bool write=shader.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+  const auto usage=iniBufferView(device,ref);
+  const auto format=VkFormat(ref.buffer.format);
+  const bool exact=(shader.format==SpvImageFormatR32f&&format==VK_FORMAT_R32_SFLOAT)||
+                   (shader.format==SpvImageFormatR32ui&&format==VK_FORMAT_R32_UINT)||
+                   (shader.format==SpvImageFormatR32i&&format==VK_FORMAT_R32_SINT);
+  if(!usage||!(*usage&(write?VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT:VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT))||
+     shader.dimension!=SpvDimBuffer||(write?!exact:format!=shader.sampledScalar)){
+   reason="临时纹素 Buffer 需要精确匹配的 R32 格式和访问权限";return false;
+  }
+  buffer=bufferHandle(ref.buffer);
+  view=device.temporaryBuffersByHandle.at(buffer)->gpu.texelView;
+  if(!view)return false;
+  command.pinBuffer(buffer);return true;
+ }
+ if(shader.type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER){reason="可写纹素 Buffer 需要独立实例";return false;}
  const auto found=program.buffers.find(ref.resource);
  if(ref.kind!=migoto::Ref::Mod||found==program.buffers.end()||!found->second->texels){
   reason="纹素槽需要指定 format 的只读 INI Buffer";return false;
@@ -9225,7 +9406,7 @@ bool bindTexelBuffer(TintDevice& device,TintCmd& command,const ShaderResourceAss
  if(shader.dimension!=SpvDimBuffer||expected==customShader::ColorOutput::Unknown||native!=expected){
   reason="Buffer 的格式与 SPIR-V 纹素数值类型不符";return false;
  }
- const auto ready=device.iniBuffers.find(asset);
+ const auto ready=requestedIniBuffer(device,asset);
  if(ready==device.iniBuffers.end()||!ready->second.buffer){reason="类型化 Buffer 尚未就绪";return false;}
  if(ready->second.texelError){reason=ready->second.texelError;return false;}
  if(!ready->second.texelView){
@@ -9370,7 +9551,7 @@ std::optional<ms::vkcap::RenderDraw> planAutomaticVertices(
   }
   lengths[slot]=stream->bytes;
   if(stream->asset){
-   const auto ready=device.iniBuffers.find(stream->asset);
+   const auto ready=requestedIniBuffer(device,stream->asset);
    if(ready==device.iniBuffers.end()||!ready->second.buffer){
     reason=name+"：draw = auto 的独立顶点缓冲区尚未就绪";return {};
    }
@@ -9595,7 +9776,7 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
  for(size_t i=0;i<pipeline.variant.extra.size();++i){
   const auto& row=pipeline.variant.extra[i];
   const auto type=row.resource.type;
-  const bool write=type==storage||(type==SSBO&&!row.resource.readOnly);
+  const bool write=type==storage||type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER||(type==SSBO&&!row.resource.readOnly);
   const auto resource=[&](const char* prefix,unsigned base){
    if(row.binding>=256&&(row.binding<base||row.binding>=base+256)){
     reason="Compute 描述符不在对应的 HLSL 寄存器范围";return migoto::Ref{};
@@ -9606,8 +9787,8 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    return at==issued.bindings.end()?migoto::Ref{}:at->second;
   };
   auto& [view,sampler,buffer,range,layout,texels]=values[i];
-  if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER){
-   const auto ref=resource("t",0);
+  if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER||type==VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER){
+   const auto ref=write?resource("u",256):resource("t",0);
    if(boundedTextLayout&&row.binding==113){
     const auto text=data.buffers.find(ref.resource);
     if(ref.kind!=migoto::Ref::Mod||text==data.buffers.end()||text->second->typedFormat!=VK_FORMAT_R8_UINT||
@@ -9616,6 +9797,7 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
     }
    }
    if(!bindTexelBuffer(device,command,data,ref,row.resource,buffer,texels,reason))return false;
+   if(write)writes.push_back(ref.buffer);
    continue;
   }
   if(type==UBO||type==SSBO){
@@ -9633,7 +9815,10 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    }else if(!write&&ref.kind==migoto::Ref::Mod){
     const auto asset=data.buffers.find(ref.resource);
     if(asset==data.buffers.end())return false;
-    const auto ready=device.iniBuffers.find(asset->second);
+    if(row.resource.structureStride&&asset->second->stride&&asset->second->stride!=row.resource.structureStride){
+     reason="Compute 文件 Buffer 的 stride 与 SPIR-V ArrayStride 不符";return false;
+    }
+    const auto ready=requestedIniBuffer(device,asset->second);
     if(ready==device.iniBuffers.end()||!ready->second.buffer){reason="Compute 输入 Buffer 尚未就绪";return false;}
     buffer=ready->second.buffer;range=ready->second.size;
    }else{return false;}
@@ -9804,10 +9989,11 @@ void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd
   if(ref.kind!=migoto::Ref::Mod)return {};
   const auto asset=packed->find(ref.resource);
   if(asset==packed->end())return {};
-  const auto gpu=device.iniBuffers.find(asset->second);
+  const auto gpu=requestedIniBuffer(device,asset->second);
   if(gpu==device.iniBuffers.end()||!gpu->second.buffer)return {{},"转换包中的 Vulkan Buffer 尚未就绪"};
   auto source=ref;
-  source.buffer={gpuHandle(gpu->second.buffer),gpu->second.generation,0,gpu->second.size};
+  source.buffer={gpuHandle(gpu->second.buffer),gpu->second.generation,0,gpu->second.size,asset->second->stride,0,
+                 asset->second->texels?uint32_t(asset->second->typedFormat):0};
   source.bufferLease=asset->second;
   return {source};
  };
@@ -10677,7 +10863,13 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
    return resource.slot.kind==ResourceKind::Vertex&&resource.slot.binding==binding;
   });
   add(key,hash==resources.end()?std::nullopt:std::optional<uint32_t>(hash->hash),source.identity);
-  observed.bindings.at(key).buffer=storeBufferRef(source.buffer);
+  auto& vertex=observed.bindings.at(key).buffer;
+  vertex=storeBufferRef(source.buffer);
+  const auto formats=device.vertexFormats.find(bind.pipeline);
+  if(formats!=device.vertexFormats.end()){
+   const auto format=formats->second.find(source.slot);
+   if(format!=formats->second.end())vertex.stride=format->second.stride;
+  }
  }
  for(const auto& resource:resources){
   const auto& slot=resource.slot;
@@ -10923,7 +11115,7 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
     if(imported==assets.buffers.end())return false;
     asset=imported->second;
    }
-   const auto gpu=device.iniBuffers.find(asset);
+   const auto gpu=requestedIniBuffer(device,asset);
    if(gpu==device.iniBuffers.end()||!gpu->second.buffer){reason="CustomShader Buffer 尚未就绪";return false;}
    // Vulkan's minimum required ranges. Larger blocks can stay on the inherited descriptor route.
    if(gpu->second.size<row.resource.bytes||gpu->second.size>(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?16384u:1u<<27))return false;
@@ -11204,7 +11396,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(ownGeometry&&ref.kind==migoto::Ref::Mod){
       const auto asset=program.original->buffers.find(ref.resource);
       if(asset!=program.original->buffers.end()){
-       const auto gpu=device.iniBuffers.find(asset->second);
+       const auto gpu=requestedIniBuffer(device,asset->second);
        if(gpu==device.iniBuffers.end()||!gpu->second.buffer){
         reason=slot+"：独立缓冲区尚未就绪";return {};
        }
@@ -11231,6 +11423,18 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
        }
        continue;
       }
+     }
+     if(const auto dst=vertices.find(slot);dst!=vertices.end()&&ref.kind==migoto::Ref::Buffer){
+      const auto& old=dst->second;
+      const auto usage=iniBufferView(device,ref);
+      if(!usage||!(*usage&VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)||!restorableVertex(bind,old)||
+         !ref.buffer.stride||ref.buffer.stride!=device.vertexFormats.at(bind.pipeline).at(old.slot).stride||
+         ref.buffer.offset||ref.buffer.size<old.buffer.size){
+       reason=slot+"：动态顶点 Buffer 的用途、范围或 stride 不兼容";return {};
+      }
+      lengths.at(old.slot)=ref.buffer.size;
+      vertexBindings.push_back({old.slot,bind.vertex[old.slot],bufferHandle(ref.buffer),old.buffer.offset,0});
+      continue;
      }
      if(const auto dst=vertices.find(slot);dst!=vertices.end()&&ref.kind==migoto::Ref::Game){
       const auto src=std::find_if(vertices.begin(),vertices.end(),[&identity=ref.resource](const auto& entry){return entry.second.identity==identity;});
@@ -12893,7 +13097,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selection.packed){
      const auto& route=profile.logicPasses[shared.slot];
      const auto& converted=profile.iniDraws[shared.slot];
-     if(!selectPackedRows(route,selection,converted,liveRows)){
+     if(!selectPackedRows(route,selection,converted,liveRows,plan.bindings)){
       liveRows.clear();
       const auto selected=route.rows.find(selection.signature);
       const std::vector<size_t>* legacy=nullptr;
@@ -13613,7 +13817,7 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
    const auto filename="shaders/"+std::to_string(i)+".spv";
    const auto bytes=juint(row,"bytes",20,customShader::maxModuleBytes);
    require(jstr(row,"file",64)==filename&&bytes%4==0&&total+bytes<=(16u<<20),"SPIR-V 文件或长度无效");
-   auto input=read(dir+"/"+filename,size_t(bytes));
+   auto input=read(bundleAsset(dir,filename),size_t(bytes));
    require(input.size()==bytes&&crc32(input.data(),input.size())==juint(row,"crc32",0,UINT32_MAX),"SPIR-V 数据不完整，请重新转换");
    auto module=std::make_shared<customShader::Stage>();
    module->code.resize(bytes/4);std::memcpy(module->code.data(),input.data(),bytes);
@@ -13841,7 +14045,7 @@ void readInlineBuffers(ShaderResourceAssets& assets,const std::map<std::string,m
   const auto data=fields.find("data");
   if(data==fields.end()||fields.count("filename")||assets.buffers.count(name)||data->second.size()>65536)continue;
   const auto type=fields.find("type");
-  const auto kind=type==fields.end()?std::string("buffer"):migoto::lower(type->second);
+  const auto kind=type==fields.end()?std::string("buffer"):migoto::bufferKind(type->second);
   const auto format=fields.find("format");
   const auto spelling=format==fields.end()?std::string{}:migoto::lower(format->second);
   auto asset=std::make_shared<IniGeometry>();
@@ -13849,11 +14053,36 @@ void readInlineBuffers(ShaderResourceAssets& assets,const std::map<std::string,m
   if(kind=="buffer"&&value.size()>=2&&value.front()=='"'&&value.back()=='"'&&(spelling.empty()||spelling=="r8_uint")){
    asset->bytes.assign(value.begin()+1,value.end()-1);
    asset->typedFormat=VK_FORMAT_R8_UINT;asset->stride=1;asset->texels=true;
-  }else if(kind=="structuredbuffer"){
+  }else if(kind=="structuredbuffer"||kind=="buffer"||kind=="rawbuffer"){
    std::istringstream words(value);
    std::string word;
-   if(!(words>>word)||migoto::lower(word)!="r32_float")continue;
+   if(!(words>>word))continue;
+   auto formatName=migoto::lower(word);
+   if(formatName!="r32_float"&&formatName!="r32_uint"&&formatName!="r32_sint"){
+    formatName=spelling;words.clear();words.seekg(0);
+   }
+   if(formatName!="r32_float"&&formatName!="r32_uint"&&formatName!="r32_sint")continue;
+   if(kind=="buffer"){
+    asset->stride=4;asset->typedFormat=iniTypedFormat(formatName);asset->texels=true;
+   }else if(kind=="rawbuffer")asset->stride=4;
+   if(const auto stride=fields.find("stride");stride!=fields.end()){
+    const auto& s=stride->second;
+    auto parsed=std::from_chars(s.data(),s.data()+s.size(),asset->stride);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=s.data()+s.size()||!asset->stride||asset->stride%4||
+       asset->stride>2048||(kind!="structuredbuffer"&&asset->stride!=4))continue;
+   }
    while(words>>word){
+    if(formatName!="r32_float"){
+     const bool hex=word.size()>2&&word[0]=='0'&&(word[1]=='x'||word[1]=='X');
+     int64_t n=0;
+     const auto end=word.data()+word.size();
+     const auto parsed=std::from_chars(word.data()+(hex?2:0),end,n,hex?16:10);
+     if(parsed.ec!=std::errc{}||parsed.ptr!=end||n<(formatName=="r32_uint"?0:INT32_MIN)||
+        n>(formatName=="r32_sint"&&!hex?int64_t(INT32_MAX):int64_t(UINT32_MAX))){asset->bytes.clear();break;}
+     uint32_t bits=uint32_t(n);
+     const auto* bytes=reinterpret_cast<const uint8_t*>(&bits);
+     asset->bytes.insert(asset->bytes.end(),bytes,bytes+4);continue;
+    }
     float number;
     size_t used=0;
     if(!migoto::parseFloatToken(word,number,used)||used!=word.size()||!std::isfinite(number)){asset->bytes.clear();break;}
@@ -13861,19 +14090,25 @@ void readInlineBuffers(ShaderResourceAssets& assets,const std::map<std::string,m
     asset->bytes.insert(asset->bytes.end(),bytes,bytes+sizeof(number));
    }
   }
-  if(!asset->bytes.empty()){assets.buffers.emplace(name,std::move(asset));}
+  if(asset->stride&&asset->bytes.size()%asset->stride)continue;
+  if(const auto count=fields.find("array");count!=fields.end()){
+   const auto& s=count->second;
+   unsigned n=0;
+   auto parsed=std::from_chars(s.data(),s.data()+s.size(),n);
+   if(parsed.ec!=std::errc{}||parsed.ptr!=s.data()+s.size()||!n)continue;
+   if(!asset->stride&&kind=="structuredbuffer"&&asset->bytes.size()%n==0)asset->stride=asset->bytes.size()/n;
+   if(!asset->stride||asset->stride>2048||uint64_t(n)*asset->stride!=asset->bytes.size())continue;
+  }
+  if(!asset->bytes.empty()){assets.buffers.emplace(name,internIniGeometry(std::move(asset)));}
  }
 }
-void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,migoto::ResourceDef>& resources,
-                      const Json& manifest,const std::string& dir,std::vector<std::string>& errors){
- const auto& packed=manifest.at("gpuBuffers");
- if(packed.type!=Json::Array||packed.array.size()>128)return;
- for(size_t i=0;i<packed.array.size();++i){
-  const auto& row=packed.array[i];
-  const auto name=migoto::lower(texdiag::str(row,"resource"));
-  const auto definition=resources.find(name);
-  if(definition==resources.end()||assets.buffers.count(name))continue;
-  const auto& fields=definition->second.values;
+std::string bufferFile(const Json& row,size_t index){
+ const auto alias=texdiag::num(row,"storageIndex",int64_t(index));
+ if(alias<0||uint64_t(alias)>index)return {};
+ return "buffers/"+std::to_string(alias)+".bin";
+}
+std::shared_ptr<IniGeometry> fileBufferLayout(const migoto::ResourceDef& definition,uint64_t size){
+  const auto& fields=definition.values;
   const auto value=[&](const char* key){
    const auto at=fields.find(key);
    return at==fields.end()?std::string{}:migoto::lower(migoto::trim(at->second));
@@ -13886,29 +14121,59 @@ void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,mi
    ms::require(parsed.ec==std::errc{}&&parsed.ptr==source.data()+source.size()&&result,key+std::string(" 无效"));
    return result;
   };
-  try{
-   const auto type=value("type");
-   ms::require((type.empty()||type=="buffer"||type=="structuredbuffer")&&!value("filename").empty()&&value("data").empty(),"不是只读文件 Buffer");
-   const auto size=texdiag::num(row,"bytes",0);
-   const auto file="buffers/"+std::to_string(i)+".bin";
-   ms::require(size>0&&size<=65536&&texdiag::str(row,"file")==file,"Buffer 文件或大小无效");
+  const auto type=migoto::bufferKind(value("type"));
+  ms::require((type.empty()||type=="buffer"||type=="structuredbuffer"||type=="rawbuffer")&&
+              !value("filename").empty()&&value("data").empty(),"需要文件 Buffer 资源");
+  ms::require(!fields.count("byte_width")||number("byte_width")==size,"Buffer byte_width 不匹配");
    auto geometry=std::make_shared<IniGeometry>();
    auto format=value("format");
    if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
-   geometry->typedFormat=iniTypedFormat(format);
+   if(format=="0")format.clear();
+   geometry->typedFormat=format=="42"?VK_FORMAT_R32_UINT:format=="57"?VK_FORMAT_R16_UINT:iniTypedFormat(format);
    ms::require(format.empty()||format=="unknown"||geometry->typedFormat!=VK_FORMAT_UNDEFINED,"Buffer 格式不支持");
    geometry->stride=number("stride");
    const auto count=number("array"),element=vertexFormatBytes(geometry->typedFormat);
    if(!geometry->stride){geometry->stride=element?element:count&&size%count==0?unsigned(size/count):0;}
-   ms::require(!geometry->stride||size%geometry->stride==0,"Buffer 长度和 stride 不相符");
-   ms::require(!count||!geometry->stride||uint64_t(count)*geometry->stride==uint64_t(size),"Buffer 的元素数不匹配");
-   geometry->texels=geometry->stride&&geometry->stride==element;
-   geometry->bytes=read(dir+"/"+file,size_t(size));
-   ms::require(geometry->bytes.size()==size_t(size),"Buffer 数据不完整");
-   if(type=="buffer"&&geometry->texels){
-    if(geometry->typedFormat==VK_FORMAT_R16_UINT)geometry->indexWidth=2;
-    if(geometry->typedFormat==VK_FORMAT_R32_UINT)geometry->indexWidth=4;
+   if(type=="rawbuffer"){
+    ms::require(!geometry->stride||geometry->stride==4,"Raw Buffer 需要四字节访问");geometry->stride=4;
    }
+   ms::require(geometry->stride<=2048&&(type!="structuredbuffer"||(geometry->stride&&geometry->stride%4==0)),"StructuredBuffer 的 stride 无效");
+   ms::require(!geometry->stride||size%geometry->stride==0,"Buffer 长度和 stride 不相符");
+   ms::require(!count||(geometry->stride&&uint64_t(count)*geometry->stride==size),"Buffer 的元素数不匹配");
+   geometry->texels=geometry->stride&&geometry->stride==element;
+   if(geometry->texels&&(type=="buffer"||type.empty())&&
+      (geometry->typedFormat==VK_FORMAT_R16_UINT||geometry->typedFormat==VK_FORMAT_R32_UINT))geometry->indexWidth=geometry->stride;
+   return geometry;
+}
+// Only a reference to a previously validated physical file can be free of a second budget charge.
+struct BufferFiles {
+ std::map<std::string,size_t> sizes;
+ uint64_t bytes=0;
+ bool accept(const std::string& file,int64_t size){
+  if(file.empty()||size<=0||size>(16<<20))return false;
+  auto it=sizes.find(file);
+  if(it!=sizes.end())return it->second==size_t(size);
+  if(bytes+uint64_t(size)>(32u<<20))return false;
+  sizes.emplace(file,size_t(size));bytes+=size;return true;
+ }
+};
+void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,migoto::ResourceDef>& resources,
+                      const Json& manifest,const std::string& dir,std::vector<std::string>& errors){
+ const auto& packed=manifest.at("gpuBuffers");
+ if(packed.type!=Json::Array)return;
+ BufferFiles files;
+ for(size_t i=0;i<packed.array.size();++i){
+  const auto& row=packed.array[i];
+  const auto name=migoto::lower(texdiag::str(row,"resource"));
+  const auto definition=resources.find(name);
+  if(definition==resources.end()||assets.buffers.count(name))continue;
+  try{
+   const auto size=texdiag::num(row,"bytes",0);
+   const auto file=bufferFile(row,i);
+   ms::require(texdiag::str(row,"file")==file&&files.accept(file,size),"Buffer 文件或大小无效");
+   auto geometry=fileBufferLayout(definition->second,size);
+   geometry->bytes=read(bundleAsset(dir,file),size_t(size));
+   ms::require(geometry->bytes.size()==size_t(size),"Buffer 数据不完整");
    assets.buffers.emplace(name,internIniGeometry(std::move(geometry)));
   }catch(const std::exception& error){errors.push_back(name+"："+error.what());}
  }
@@ -14043,39 +14308,20 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   if(!pack.storage)continue;
   if(pack.manifest.at("gpuComponent").number!=2){
    const auto& buffers=pack.manifest.at("gpuBuffers");
-   size_t total=0;
-   if(buffers.type==Json::Array&&buffers.array.size()<=128)for(size_t i=0;i<buffers.array.size();++i){
+   BufferFiles files;
+   if(buffers.type==Json::Array)for(size_t i=0;i<buffers.array.size();++i){
     const auto& row=buffers.array[i];
-    const auto name=migoto::lower(texdiag::str(row,"resource")),file="buffers/"+std::to_string(i)+".bin";
+    const auto name=migoto::lower(texdiag::str(row,"resource")),file=bufferFile(row,i);
     const auto* resource=program->prepared->resourceDefinition(name);
     const auto size=texdiag::num(row,"bytes",0);
-    if(!resource||program->buffers.count(name)||texdiag::str(row,"file")!=file||size<=0||size>16<<20||
-       total+uint64_t(size)>32u<<20||
+    if(!resource||file.empty()||program->buffers.count(name)||texdiag::str(row,"file")!=file||size<=0||size>16<<20||
+       !files.accept(file,size)||
        std::none_of(pack.files.begin(),pack.files.end(),[&](const auto& f){return f.ini.path==resource->path;}))continue;
     try{
-     auto asset=std::make_shared<IniGeometry>();
-     auto value=[&](const char* key){
-      const auto at=resource->values.find(key);
-      return at==resource->values.end()?std::string{}:migoto::lower(migoto::trim(at->second));
-     };
-     const auto type=value("type");
-     require(type.empty()||type=="buffer","公共资源需要只读 Buffer 声明");
-     auto format=value("format");
-     if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
-     asset->typedFormat=iniTypedFormat(format);
-     const auto stride=value("stride");
-     if(stride.empty()){asset->stride=vertexFormatBytes(asset->typedFormat);}
-     else{
-      const auto result=std::from_chars(stride.data(),stride.data()+stride.size(),asset->stride);
-      require(result.ec==std::errc{}&&result.ptr==stride.data()+stride.size()&&asset->stride&&asset->stride<=2048,"公共 Buffer stride 无效");
-     }
-     asset->texels=asset->stride&&asset->stride==vertexFormatBytes(asset->typedFormat);
-     require(!asset->stride||size%asset->stride==0,"公共 Buffer 数据未按 stride 对齐");
-     if(asset->texels&&(asset->typedFormat==VK_FORMAT_R16_UINT||asset->typedFormat==VK_FORMAT_R32_UINT)){asset->indexWidth=asset->stride;}
+     auto asset=fileBufferLayout(*resource,size);
      asset->bytes=readPublicAsset(*pack.storage,file,size_t(size));
      asset->buildIndexRanges();
-     total+=asset->bytes.size();
-     auto storage=pack.buffers.try_emplace(file,asset).first->second;
+     auto storage=pack.buffers.try_emplace(name,internIniGeometry(asset)).first->second;
      cpuBuffers->emplace(name,std::shared_ptr<const Bytes>(storage,&storage->bytes));
      program->graphicsAssets.buffers.emplace(name,storage);
      program->buffers.emplace(name,PublicIni::Buffer{resource->path,std::move(storage)});
@@ -14294,7 +14540,7 @@ struct TextureImport {
  }
  void validateImage(const SkinImageFile& source,const std::string& path,unsigned w,unsigned h){
   std::error_code ec;
-  const auto size=std::filesystem::file_size(source.dir+"/"+path,ec);
+  const auto size=std::filesystem::file_size(bundleAsset(source.dir,path),ec);
   require(!ec&&size==4ull*w*h,"RGBA 贴图尚未就绪："+path);
  }
  template<class Compile>
@@ -14340,6 +14586,7 @@ struct TextureImport {
     asset.ref.mips=prepared->mips;asset.ref.color=prepared->color;
     asset.ref.gpu=prepared->gpu;
     asset.label=prepared->resource;
+    asset.sharedKey=pooledImageKey(asset);
    }
   }
   if(!aspect){ids.fill(ids[0]);resources.emplace(key,name);}
@@ -14493,7 +14740,7 @@ struct TextureImport {
     throw std::runtime_error("当前 Vulkan 解释器不支持 "+diagnostic.where+" "+diagnostic.message);
    }
    for(const auto& diagnostic:verifier.diag.list){
-    if(!needed.empty()||diagnostic.message.find("找不到外部命令列表")==0||diagnostic.message.find("找不到 INI 资源")==0){
+    if(!needed.empty()||diagnostic.where.find(':')!=diagnostic.where.npos||diagnostic.message.find("找不到外部命令列表")==0||diagnostic.message.find("找不到 INI 资源")==0){
      if(skipped.size()>=32)break;
      skipped.push_back(diagnostic.where+"："+diagnostic.message);
     }
@@ -14631,8 +14878,8 @@ struct TextureImport {
    auto addResources=[&](const Json& manifest,const texdiag::TextureMod& pack,
                          const std::shared_ptr<const SkinImageFile>& storage,const IniLibraries* provider){
    const auto& buffers=manifest.at("gpuBuffers");
-   if(buffers.type==Json::Array&&buffers.array.size()<=128){
-    uint64_t bytes=0;
+   if(buffers.type==Json::Array){
+    BufferFiles files;
     for(size_t i=0;i<buffers.array.size();i++){
      const auto& row=buffers.array[i];
      const auto name=texdiag::str(row,"resource");
@@ -14641,49 +14888,21 @@ struct TextureImport {
       if(provider&&definition==verifier.resources.end())return;
       require(definition!=verifier.resources.end(),"没有对应的 INI Resource");
       if(!owns(definition->second,provider))return;
-      const auto& fields=definition->second.values;
-      auto value=[&](const char* key){
-       const auto at=fields.find(key);
-       return at==fields.end()?std::string{}:migoto::lower(migoto::trim(at->second));
-      };
-      const auto type=value("type");
-      require(type.empty()||type=="buffer","不是普通 Buffer 资源");
-      require(!value("filename").empty()&&value("data").empty()&&value("array").empty()&&value("byte_width").empty(),
-              "独立缓冲区需要完整文件数据");
-      auto format=value("format");
-      if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
-      auto geometry=std::make_shared<IniGeometry>();
-      if(format=="r16_uint"||format=="57"){geometry->indexWidth=2;}
-      if(format=="r32_uint"||format=="42"){geometry->indexWidth=4;}
-      if(!format.empty()&&format!="unknown"&&format!="0"){
-       geometry->typedFormat=iniTypedFormat(format);
-       require(geometry->typedFormat!=VK_FORMAT_UNDEFINED,"资源格式尚无已验证的 Vulkan 对应");
-      }
-      const auto stride=value("stride");
-      if(!stride.empty()){
-       const auto parsed=std::from_chars(stride.data(),stride.data()+stride.size(),geometry->stride);
-       require(parsed.ec==std::errc{}&&parsed.ptr==stride.data()+stride.size()&&geometry->stride>0&&geometry->stride<=2048,
-               "顶点 stride 无效");
-      }else{geometry->stride=vertexFormatBytes(geometry->typedFormat);}
-      geometry->texels=geometry->stride&&geometry->stride==vertexFormatBytes(geometry->typedFormat);
-      require(!geometry->indexWidth||geometry->indexWidth==geometry->stride,
-              "缺少已验证的 stride 或 R16_UINT / R32_UINT");
       const auto size=texdiag::num(row,"bytes",0);
-      const auto filename="buffers/"+std::to_string(i)+".bin";
-      require(texdiag::str(row,"file")==filename&&size>0&&size<=16<<20&&
-              (!geometry->stride||size%geometry->stride==0)&&bytes+uint64_t(size)<=32u<<20&&!original.buffers.count(definition->first),
+      const auto filename=bufferFile(row,i);
+      require(texdiag::str(row,"file")==filename&&files.accept(filename,size)&&!original.buffers.count(definition->first),
               "独立缓冲区文件或字节数无效");
+      auto geometry=fileBufferLayout(definition->second,size);
       if(provider){
-       const auto cached=provider->buffers.find(filename);
+       const auto cached=provider->buffers.find(definition->first);
        if(cached!=provider->buffers.end()){
-        bytes+=size;original.buffers.emplace(definition->first,cached->second);return;
+        original.buffers.emplace(definition->first,cached->second);return;
        }
       }
-      geometry->bytes=read(storage->dir+"/"+filename,size_t(size));
+      geometry->bytes=read(bundleAsset(storage->dir,filename),size_t(size));
       require(geometry->bytes.size()==uint64_t(size),"独立缓冲区数据不完整");
       auto shared=internIniGeometry(std::move(geometry));
-      if(provider){provider->buffers.emplace(filename,shared);}
-      bytes+=size;
+      if(provider){provider->buffers.emplace(definition->first,shared);}
       original.buffers.emplace(definition->first,std::move(shared));
      });
     }
@@ -15497,8 +15716,15 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    }
    require(partiallyRegistered,"没有可用的 Vulkan 贴图规则");
    for(const auto& image:in.pending){
+    // Library DDS bytes have already been checked and decoded by publicIniProgram.
+    if(image.decodedPublic){
+     const auto& decoded=*image.decodedPublic;
+     require(decoded.w==image.ref.w&&decoded.h==image.ref.h&&decoded.pixels.size()==image.ref.len,
+             "公共贴图解码结果不完整："+image.raw);
+     continue;
+    }
     std::error_code ec;
-    const auto size=std::filesystem::file_size(image.file->dir+"/"+image.raw,ec);
+    const auto size=std::filesystem::file_size(bundleAsset(image.file->dir,image.raw),ec);
     require(!ec&&size==4ull*image.ref.w*image.ref.h,"RGBA 贴图尚未就绪："+image.raw);
    }
    for(const auto& resource:in.program.images){in.program.ini+="["+resource.first+"]\n";}
@@ -15872,8 +16098,9 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
     else{
      const auto session=name+"@"+jstr(JsonParser(text(dir+"/bundle.json")).parse(),"generation",64);
      for(const auto& part:modelBundleParts(dir)){registerPart(part,session);}
+     prepareBundleMaterials(prepared.content,session);
     }
-   }catch(const std::exception& e){prepared.content.notes.push_back("vulkan-reload-error "+name+"："+e.what());}
+   }catch(const std::exception& e){prepared.content=Catalog{};prepared.content.notes.push_back("vulkan-reload-error "+name+"："+e.what());}
    cached=std::move(prepared);
   }
   auto buffers=sharedBuffers;

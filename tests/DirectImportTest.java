@@ -82,6 +82,17 @@ public final class DirectImportTest {
         try {
             File mod=new File(root,"Arbitrary label");
             write(mod,"a.ini","[TextureOverrideFirst]\nhash = 24a33401\n");
+            File costumes=new File(root,"Classification");
+            write(costumes,"a.ini","[TextureOverrideOutfit]\nhash = 83a9116d\n[TextureOverrideBase]\nhash = 33a92492\n");
+            ModTargets.refresh(costumes,assets);
+            ModTargets.Labels labels=ModTargets.read(costumes);
+            require(labels.automatic.size()==1&&labels.automatic.iterator().next().outfit.isEmpty(),"auto classification inferred an outfit");
+            String prefab=Outfits.current().byPc("ShenheFrostFlower").prefab;
+            ModTargets.setManual(costumes,10000063,prefab);
+            ModTargets.refresh(costumes,assets);
+            require(prefab.equals(ModTargets.read(costumes).manual.outfit),"refresh lost the manual outfit");
+            write(costumes,ModTargets.FILE,"{\"automatic\":[{\"id\":10000063,\"kind\":\"角色\",\"outfit\":\""+prefab+"\"}]}");
+            require(ModTargets.read(costumes).automatic.iterator().next().outfit.isEmpty(),"legacy label still suggested a skin");
             String original=ModLibrary.signature(mod);
             ModTargets.refresh(mod,assets);
             ModTargets.setManual(mod,10000003,"");
@@ -192,6 +203,7 @@ public final class DirectImportTest {
                 for(File asset:folder.listFiles())if(!asset.getName().endsWith(".ini"))
                     Files.copy(asset.toPath(),new File(folder,asset.getName().replace("Citlali","Accessory")).toPath());
             }
+            require(Importer.schemes(switched).isEmpty(),"linked geometry branches offered as exclusive conversion schemes");
             File selectedOutput=Importer.convertAuto(switched,models,emptyBones,decoder,new StringBuilder(),false).model;
             Set<Integer> enabled=new HashSet<>();
             for(File child:ModelManifest.bundleParts(selectedOutput)){

@@ -69,6 +69,7 @@ final class TextureMod {
             "Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
         Map<String, Object> doc = TextureDiag.analyze(src, ini.file, id, dest.getName(), log);
         if(!o.packedHashes.isEmpty())doc.put("packedHashes",new ArrayList<>(o.packedHashes));
+        if(!o.packedInputs.isEmpty())doc.put("packedInputs",new ArrayList<>(o.packedInputs));
         File base=ini.file.getAbsoluteFile().getParentFile();
         File root=o.sourcePath==null?src:new File(o.sourcePath);
         if(!Importer.inside(ini.file,root))root=src;
@@ -129,6 +130,7 @@ final class TextureMod {
             int existingCount = 0;
             for (Object raw : rawResources) if (Boolean.TRUE.equals(((Map<?, ?>) raw).get("exists"))) existingCount++;
             int maxSide = o.resolveTextureLimits(existingCount, log)[0];
+            Map<String,Map<String,Object>> encoded=new HashMap<>();
             List<Object> textures = new ArrayList<>(); Set<String> decoded = new HashSet<>(); long bytes = 0; int n = 0;
             Map<String,Boolean> linearRoles=new HashMap<>();
             Set<String> effectMasks=new HashSet<>();
@@ -149,14 +151,27 @@ final class TextureMod {
                 @SuppressWarnings("unchecked") Map<String, Object> r = (Map<String, Object>) raw; String name = (String) r.get("name");
                 if((ini!=null&&ini.bufferResource(name))||
                    (r.get("file") instanceof String&&TextureIni.geometryAsset((String)r.get("file"))))continue;
+                if(ini!=null&&ini.assignedAtRuntime(name)&&"the resource names no file".equals(r.get("error"))){
+                    log.append("INI 动态资源 ").append(name).append(" 由运行时赋值\n");continue;
+                }
                 if (!Boolean.TRUE.equals(r.get("exists"))) { log.append("贴图 ").append(name).append(" 没有文件").append(r.get("error") == null ? "" : "：" + r.get("error")).append("，跳过引用它的规则\n"); continue; }
                 try {
                     File f = ini!=null&&ini.files.containsKey(name)?ini.files.get(name):TextureDiag.resolve(base, (String) r.get("file"));
                     String ext = f.getName().toLowerCase(Locale.ROOT);
                     check(ext.endsWith(".dds") || ext.endsWith(".png"), "只支持 DDS / PNG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
-                    byte[] source=Files.readAllBytes(f.toPath());
                     boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
                     int explicitColor=effectMasks.contains(name)?1:0;
+                    int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
+                    String identity=TextureIni.digest(f)+":"+dds+":"+linear+":"+explicitColor+":"+use;
+                    Map<String,Object> previous=encoded.get(identity);
+                    if(previous!=null){
+                        Map<String,Object> alias=new LinkedHashMap<>(previous);
+                        alias.put("resource",name);
+                        Map<String,Object> metadata=new LinkedHashMap<>(Json.obj(previous.get("source"),"source"));
+                        metadata.put("file",r.get("file"));alias.put("source",metadata);
+                        textures.add(alias);decoded.add(name);continue;
+                    }
+                    byte[] source=Files.readAllBytes(f.toPath());
                     byte[] out=dds?decoder.decodeModel(source,linear,explicitColor,maxSide):ModelConverter.decodeWithLimit(decoder,source,maxSide);
                     check(out.length >= 8, "贴图解码返回值无效");
                     ByteBuffer h = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN); int w = h.getInt(0), y = h.getInt(4);
@@ -197,9 +212,9 @@ final class TextureMod {
                         row.put("blocks",Json.of("file",compressed,"width",bw,"height",bh,"mips",bm,"colorSpace",bc,"format",format));
                         bytes+=blocks.length-20;
                     }
-                    int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
+
                     GpuTextures.write(tmp,"t-"+(n-1),row,decoder,source,dds?null:out,linear,explicitColor,use,false,false,0,false);
-                    textures.add(row);decoded.add(name);
+                    encoded.put(identity,row);textures.add(row);decoded.add(name);
                     log.append("贴图 ").append(name).append("：").append(sw).append("x").append(sh).append(sw != w ? " 缩到 " + w + "x" + y : "").append("（RGBA，").append(pixels.length >> 10).append(" KiB）\n");
                 } catch (Exception e) { log.append("贴图 ").append(name).append(" 无法读取：").append(e.getMessage()).append("，跳过引用它的规则\n"); }
             }
@@ -230,7 +245,7 @@ final class TextureMod {
                     log.append("PC 虚拟键盘：已提取 ").append(ks.entries.size()).append(" 个按键绑定\n");
                 }
             } catch (Exception ignored) {}
-            log.append("纯贴图 MOD：").append(usable).append(" / ").append(rules).append(" 条规则有可写入的贴图，").append(textures.size()).append(" 张贴图共 ").append(bytes >> 20).append(" MiB");
+            log.append(ini!=null&&ini.hasShaders()?"原始 INI（仅统计静态贴图，着色器及动态复制另行执行）：":"纯贴图 MOD：").append(usable).append(" / ").append(rules).append(" 条规则有可写入的贴图，").append(textures.size()).append(" 张贴图共 ").append(bytes >> 20).append(" MiB");
             if(ini!=null)log.append("；Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源");
             log.append('\n');
             Files.write(new File(tmp, "conversion.log").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));

@@ -392,13 +392,22 @@ internal fun NumberedChips(
     label: (Int) -> String = Int::toString, select: (Int) -> Unit,
 ) {
     ActionRow(title, summary)
+    NumberedChipStrip(options, selected, Modifier.fillMaxWidth(), 16.dp, label, select)
+}
+
+/** Individual COUI tabs allow no selection while the game's snapshot is missing or out of date. */
+@Composable
+internal fun NumberedChipStrip(
+    options: List<Int>, selected: Int?, modifier: Modifier, horizontalPadding: Dp,
+    label: (Int) -> String, select: (Int) -> Unit,
+) {
     if (options.isEmpty()) return
 
     val choices = remember(options) { options.distinct() }
     val colors = CouiTheme.colorScheme
     val selectedIndex = choices.indexOfFirst { it == selected }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex.coerceAtLeast(0))
-    LaunchedEffect(selectedIndex) {
+    LaunchedEffect(choices, selectedIndex) {
         if (selectedIndex < 0) return@LaunchedEffect
         val viewport = list.layoutInfo
         val item = viewport.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
@@ -413,13 +422,13 @@ internal fun NumberedChips(
             if (delta != 0) list.animateScrollBy(delta.toFloat())
         }
     }
-    Box(Modifier.fillMaxWidth()) {
+    Box(modifier) {
         val backdrop = if (Build.VERSION.SDK_INT >= 34) rememberCouiBackdrop() else null
         if (backdrop != null) Box(Modifier.matchParentSize().couiBackdrop(backdrop).background(colors.card))
         LazyRow(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
             state = list,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(choices, key = { it }) { option ->

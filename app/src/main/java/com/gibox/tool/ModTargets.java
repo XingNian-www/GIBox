@@ -217,36 +217,28 @@ public final class ModTargets {
                 if(!matches.isEmpty())evidence.add(matches);
             }
         }
-        // A unique component confirms its owner. Other components can narrow a shared
-        // resource, but remain candidates when several confirmed owners share it.
+        // Classification is per character. Only the renderer needs prefab evidence (e.g. LOD pinning).
         for(Set<Target> choices:evidence){
-            Set<Integer> roles=new HashSet<>();
-            for(Target tag:choices)if(tag.id>0)roles.add(tag.id);
-            if(roles.size()==1&&choices.stream().allMatch(t->t.id>0)){
-                int id=roles.iterator().next();
-                Set<Target> outfits=new LinkedHashSet<>();
-                for(Target t:choices)if(!t.outfit.isEmpty())outfits.add(t);
-                if(outfits.size()==1){labels.automatic.add(outfits.iterator().next());}
-                else{
-                    labels.automatic.add(new Target(id,"","角色"));
-                    labels.candidates.addAll(outfits);
-                }
-            } else if(choices.size()==1){labels.automatic.add(choices.iterator().next());}
-            else{labels.candidates.addAll(choices);}
+            Set<Target> owners=new LinkedHashSet<>();
+            for(Target target:choices)owners.add(category(target));
+            if(owners.size()==1)labels.automatic.addAll(owners);
+            else labels.candidates.addAll(owners);
         }
-        Set<Integer> resolved=new HashSet<>();for(Target t:labels.automatic)if(!t.outfit.isEmpty())resolved.add(t.id);
-        labels.automatic.removeIf(t->t.id>0&&t.outfit.isEmpty()&&resolved.contains(t.id));
         labels.candidates.removeAll(labels.automatic);
         if(LoadingImages.ini(mod)!=null||LoadingImages.Profile.ini(mod)!=null)labels.automatic.add(new Target(0,"","其他"));
         if(GliderMod.ini(mod)!=null)labels.automatic.add(new Target(0,"","风之翼"));
         return labels;
     }
+    private static Target category(Target t) {
+        return t.id>0&&!t.outfit.isEmpty()?new Target(t.id,"",t.kind):t;
+    }
     static Labels read(File mod) {
         Labels out=new Labels();
         try {
             Map<?,?> data=object(Json.read(new File(mod,FILE),512L<<10));
-            for(Object tag:array(data.get("automatic")))out.automatic.add(readTarget(tag));
-            for(Object tag:array(data.get("candidates")))out.candidates.add(readTarget(tag));
+            for(Object tag:array(data.get("automatic")))out.automatic.add(category(readTarget(tag)));
+            for(Object tag:array(data.get("candidates")))out.candidates.add(category(readTarget(tag)));
+            out.candidates.removeAll(out.automatic);
             for(Object kind:array(data.get("types")))if(kind instanceof String)out.kinds.add((String)kind);
             if(data.get("manual") instanceof Map)out.manual=readTarget(data.get("manual"));
         } catch(Exception ignored) {}

@@ -14,8 +14,12 @@ def main():
     parser.add_argument("--spirv-tools", required=True, type=Path, help="SPIRV-Tools library")
     parser.add_argument("--library-pack", type=Path, help="Built GIMI library package to test")
     parser.add_argument("--gpu-loader", type=Path, help="Also run the offscreen branch test with this Vulkan loader")
+    parser.add_argument("--buffer-spv", nargs=3, type=Path, metavar=("CS","VS","PS"),
+                        help="Run tests/vk_buffer_test.cpp with the three compiled fixture stages and --gpu-loader")
     parser.add_argument("--out", type=Path, help="Output directory, defaults to build/host")
     args = parser.parse_args()
+    if args.buffer_spv and not args.gpu_loader:
+        parser.error("--buffer-spv requires --gpu-loader")
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve() if args.out else root / "build" / "host"
     out.mkdir(parents=True, exist_ok=True)
@@ -45,6 +49,11 @@ def main():
             print("Offscreen Vulkan test skipped. No usable device or Vulkan instance.")
         else:
             result.check_returncode()
+            if args.buffer_spv:
+                trial = out / "vk_buffer_test"
+                subprocess.run([*common, "tests/vk_buffer_test.cpp", str(args.gpu_loader.resolve()), "-o", str(trial)],
+                               cwd=root, check=True)
+                subprocess.run([str(trial), *(str(f.resolve()) for f in args.buffer_spv)], cwd=root, check=True)
 
 
 if __name__ == "__main__":
