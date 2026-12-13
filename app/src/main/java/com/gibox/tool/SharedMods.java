@@ -7,7 +7,7 @@ import java.util.*;
 
 /** One conversion and one set of mod choices; games receive payloads in their own readable media directories. */
 public final class SharedMods {
-    private static final String[] COMMON={"enabled","selected","variables","keys","keySeq"};
+    private static final String[] COMMON={"enabled","selected","variables","variableEdits","variableEditSeq","keys","keySeq"};
     private static final String MARK=".shared-generation";
     private final File state,cache,deleted;
     private static final Map<String,Object> LOCKS=new HashMap<>();
@@ -61,14 +61,14 @@ public final class SharedMods {
         }catch(Exception e){failed.add(pkg+"："+e.getMessage());}
         if(!failed.isEmpty())throw new IOException("同步 MOD 开关失败："+String.join("；",failed));
     }
-    private static boolean payload(File dir){return new File(dir,"model.json").isFile()||new File(dir,"texture.json").isFile()||new File(dir,"loading.json").isFile();}
+    private static boolean payload(File dir){return ModelManifest.exists(dir);}
     private static boolean runtime(String name){return name.equals("morph-input.json")||name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
-    private static void copy(File from,File to,boolean payloadOnly)throws Exception{
+    static void copy(File from,File to,boolean payloadOnly)throws Exception{
         Json.check(!Files.isSymbolicLink(from.toPath()),"转换目录不能包含符号链接："+from);
         if(from.isDirectory()){Files.createDirectories(to.toPath());File[] list=from.listFiles();if(list==null)throw new IOException("无法读取 "+from);for(File child:list)if(!payloadOnly||!runtime(child.getName()))copy(child,new File(to,child.getName()),payloadOnly);}
         else Files.copy(from.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING);
     }
-    private static boolean same(File a,File b)throws Exception{for(String name:new String[]{"model.json","texture.json","loading.json"}){File x=new File(a,name),y=new File(b,name);if(x.isFile()!=y.isFile())return false;if(x.isFile()&&!Arrays.equals(Files.readAllBytes(x.toPath()),Files.readAllBytes(y.toPath())))return false;}return true;}
+    private static boolean same(File a,File b)throws Exception{for(String name:new String[]{"model.json","texture.json","loading.json",LoadingImages.Profile.FILE,ModelManifest.BUNDLE}){File x=new File(a,name),y=new File(b,name);if(x.isFile()!=y.isFile())return false;if(x.isFile()&&!Arrays.equals(Files.readAllBytes(x.toPath()),Files.readAllBytes(y.toPath())))return false;}return true;}
     private static String marker(File dir)throws Exception{File f=new File(dir,MARK);return f.isFile()?new String(Files.readAllBytes(f.toPath()),StandardCharsets.UTF_8):"";}
     private static void name(String n){Json.check(n!=null&&!n.isEmpty()&&!n.startsWith(".")&&!n.contains("/")&&!n.contains("\\"),"MOD 名称无效");}
     private static void replace(File from,File to,boolean retainBackup)throws Exception{
@@ -86,6 +86,10 @@ public final class SharedMods {
         File source=new File(cache,n),dest=new File(new File(root(pkg),"models"),n);String generation=marker(source);if(payload(dest)&&generation.equals(marker(dest)))return;
         Files.createDirectories(root(pkg).toPath());File stage=Files.createTempDirectory(root(pkg).toPath(),".shared-deploy-").toFile();try{copy(source,stage,false);
             if(payload(dest)&&same(source,dest)){File[] files=dest.listFiles();if(files!=null)for(File f:files)if(runtime(f.getName())&&!f.getName().equals(MARK)&&!f.getName().endsWith(".tmp"))copy(f,new File(stage,f.getName()),false);}
+            else if(TextureMod.is(source)&&TextureMod.is(dest)){
+                File mapping=new File(dest,"texture-mapping.json");
+                if(mapping.isFile()&&ModelConverter.sameCharacter(source,dest))copy(mapping,new File(stage,mapping.getName()),false);
+            }
             replace(stage,dest,migration&&payload(dest)&&!same(source,dest));
         }finally{if(stage.exists())ModelConverter.remove(stage);}
     }
@@ -97,7 +101,30 @@ public final class SharedMods {
         synchronized(this){replicate(null,null,read(state));}
     }}
     public List<String> publish(File source)throws Exception{synchronized(modelLock){
-        remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());List<String> failed=new ArrayList<>();for(String pkg:games.keySet())try{deploy(pkg,source.getName(),false);}catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}return failed;
+        remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());
+        List<String> failed=new ArrayList<>();
+        File libraries=new File(source.getAbsoluteFile().getParentFile().getParentFile(),".vulkan-libraries");
+        for(String pkg:games.keySet())try{
+            deploy(pkg,source.getName(),false);
+            if(new File(libraries,TextureMod.FILE).isFile())deployLibraries(libraries,root(pkg));
+        }catch(Exception e){failed.add(pkg+"：分发失败（"+e.getMessage()+"）");}
+        return failed;
+    }}
+    static void deployLibraries(File source,File root)throws Exception{
+        File target=new File(root,source.getName());
+        if(source.equals(target)||(new File(target,TextureMod.FILE).isFile()&&same(source,target)))return;
+        Files.createDirectories(root.toPath());
+        File stage=Files.createTempDirectory(root.toPath(),".shared-libraries-").toFile();
+        try{copy(source,stage,true);replace(stage,target,false);}
+        finally{if(stage.exists())ModelConverter.remove(stage);}
+    }
+    public boolean upgradeModelTextures(String n)throws Exception{synchronized(modelLock){
+        name(n);
+        boolean changed=GpuTextures.upgradeModel(new File(cache,n));
+        for(String pkg:games.keySet()){
+            changed|=GpuTextures.upgradeModel(new File(new File(root(pkg),"models"),n));
+        }
+        return changed;
     }}
     public void delete(String n)throws Exception{synchronized(modelLock){name(n);write(new File(deleted,n),"deleted");ModelConverter.remove(new File(cache,n));for(String pkg:games.keySet())Importer.deleteModel(n,new File(root(pkg),"models"));}}
 }

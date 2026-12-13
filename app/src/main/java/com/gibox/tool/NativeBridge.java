@@ -1,8 +1,10 @@
 package com.gibox.tool;
 
+import java.io.File;
+
 /** All native entry points are implemented in app/src/main/cpp. */
 public final class NativeBridge {
-    private static boolean loaded;
+    private static volatile boolean loaded;
     private NativeBridge() {}
     public static synchronized void loadModule(String absoluteLibrary) {
         if (!loaded) { System.load(absoluteLibrary); loaded=true; }
@@ -10,6 +12,37 @@ public final class NativeBridge {
     public static synchronized byte[] decodeTexture(byte[] image) {
         return decodeTexture(image, 2048);
     }
+    static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace) {
+        return decodeModelTexture(image, linear, colorSpace, 2048);
+    }
+    static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace, int maxSide) {
+        if (image.length < 4 || image[0] != 'D' || image[1] != 'D' || image[2] != 'S' || image[3] != ' ')
+            return decodeTexture(image, maxSide);
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return decodeModelDds(image, linear, colorSpace);
+    }
+    static synchronized byte[] compressedTexture(byte[] image) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return packDdsBlocks(image);
+    }
+    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
+    }
+    static synchronized byte[] graphicsShader(String root,String source,String bundled,String managed,String libraries,int stage) {
+        System.loadLibrary("gibox_shader");
+        if(managed!=null)return compileManagedGraphicsSpirv(root,source,bundled,managed,libraries,stage);
+        return bundled==null&&libraries==null?compileGraphicsSpirv(root,source,stage):
+            compileSharedGraphicsSpirv(root,source,bundled,libraries,stage);
+    }
+    private static native byte[] compileGraphicsSpirv(String root,String source,int stage);
+    private static native byte[] compileSharedGraphicsSpirv(String root,String source,String bundled,String libraries,int stage);
+    private static native byte[] compileManagedGraphicsSpirv(String root,String source,String bundled,String managed,String libraries,int stage);
+    static synchronized String missingLibraries(File shared,File converted) {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        return missingLibrarySymbols(shared.getAbsolutePath(),converted.getAbsolutePath());
+    }
+    private static native String missingLibrarySymbols(String shared,String converted);
     public static synchronized byte[] decodeTexture(byte[] image, int maxSide) {
         int limit = Math.max(64, Math.min(4096, maxSide));
         if (image.length >= 8 && image[0] == (byte)137 && image[1] == 80 && image[2] == 78 && image[3] == 71
@@ -65,6 +98,15 @@ public final class NativeBridge {
     }
     private static native byte[] menu2dUtf8(byte[] request);
     public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
+    static boolean inputReady() { return loaded; }
+    static native void inputKey(int code, boolean down);
+    static native void inputWindow(int width, int height, int dpi, int left, int top, int right, int bottom);
+    static native boolean inputMotion(float screenX, float screenY, float windowX, float windowY,
+                                      boolean mouse, boolean visible, boolean requireHit);
+    static native void inputReset();
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeDdsSized(byte[] dds, int maxSide);
+    private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
+    private static native byte[] packDdsBlocks(byte[] dds);
+    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit);
 }

@@ -3,7 +3,8 @@
 // paths at XXMI a7847eae named in each case; they are simulated runs, not runs of 3DMigoto itself.
 #include "migoto/adapters.hpp"
 #include "migoto/rehearsal.hpp"
-#include "model.hpp"
+#include "logic_game.hpp"
+#include "ui_input.hpp"
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -14,6 +15,7 @@ static int failures=0;
 #define CHECK_EQ(a,b) do{auto va=(a);auto vb=(b);if(!(va==vb)){std::ostringstream o;o<<va<<" != "<<vb;std::cerr<<__FILE__<<":"<<__LINE__<<": "<<#a<<" == "<<#b<<" failed: "<<o.str()<<"\n";failures++;}}while(0)
 
 struct Plain:Context {int randoms=0;float keywordValue(const Keyword&)override{return 0;}float slotFilter(const std::string&)override{return 0;}
+ float resourceProperty(const std::string&,ResourceProperty)override{return 0;}
  float param(int,char)override{return 0;}float randomValue(float m)override{randoms++;return m/2;}};
 static float eval(const std::string& t,Plain* ctx=nullptr){Var a{"$a",3,0};Resolver r=[&](const std::string& n)->Var*{return n=="$a"?&a:nullptr;};Plain p;return parseExpression(t,r,true)(ctx?*ctx:p);}
 static bool syntaxError(const std::string& t){try{eval(t);}catch(const SyntaxError&){return true;}return false;}
@@ -95,8 +97,1234 @@ static void prePost(){
  e.draw(drawOf({{"ib",Ref::game(0x44444444)}},{"ib"}));CHECK_EQ(var(e,"$z"),10.0f);   // pre aborted before $z = 1; the post run is a new state
  e.draw(drawOf({{"ib",Ref::game(0x55555555)}},{"ib"}));CHECK(count(e,Diagnostic::Warning,"递归超过上限")>=1);}
 
+static void customShaders(){
+ Engine e;
+ e.load({{"","[TextureOverrideT]\nhash = 33333333\nhandling = skip\nrun = CustomShader\\Lib\\Outer\n"
+             "draw = from_caller\n"},
+         {"Library.ini","namespace = Lib\n[ResourceA]\n[ResourceB]\n[ResourceUnset]\n"
+                        "[CustomShaderOuter]\nps = effect.hlsl\nps-t0 = ref ResourceA\n"
+                        "ps-t0 = ref ps-t1 unless_null\nps-t0 = ref ResourceUnset unless_null\ndraw = 3,0\n"
+                        "pre run = CommandListInner\ndraw = 7,0\npost draw = 9,0\n"
+                        "[CommandListInner]\nrun = BuiltInCustomShaderInner\n"
+                        "[BuiltInCustomShaderInner]\ncull = none\nps-t0 = ref ResourceB unless_null\ndraw = 5,0\n"}},true);
+ e.start();
+ auto info=drawOf({{"ib",Ref::game(0x33333333)}},{"ib"});
+ info.hasModAsset=[](const Ref& ref){return ref.resource=="resource\\lib\\a"||ref.resource=="resource\\lib\\b";};
+ const auto result=e.draw(info);
+ CHECK(!result.unsupported&&result.skip&&result.customShaders.empty());
+ CHECK_EQ(result.draws.size(),size_t(5));
+ CHECK_EQ(result.preDraws,size_t(5));
+ const std::string outer="customshader\\lib\\outer",inner="builtincustomshader\\lib\\inner";
+ CHECK(result.shaderCalls==std::vector<std::string>({outer,inner}));
+ if(result.draws.size()!=5)return;
+ const auto& draws=result.draws;
+ CHECK(draws[0].shaderStack==std::vector<std::string>({outer})&&draws[0].args.at(0)==3);
+ CHECK(draws[1].shaderStack==std::vector<std::string>({outer,inner})&&draws[1].args.at(0)==5);
+ CHECK(draws[2].shaderStack==std::vector<std::string>({outer})&&draws[2].args.at(0)==7);
+ CHECK(draws[3].shaderStack==std::vector<std::string>({outer})&&draws[3].args.at(0)==9);
+ CHECK(draws[4].shaderStack.empty()&&draws[4].fromCaller);
+ CHECK_EQ(draws[0].bindings.at("ps-t0").resource,"resource\\lib\\a");
+ CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
+ CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
+}
+static void frameLimits(){
+ Engine e;
+ e.load({{"lib.ini",R"ini(
+namespace = Test
+[ResourceTarget]
+max_copies_per_frame = 1
+[CustomShaderOnce]
+max_executions_per_frame = 1
+draw = 3,0
+[TextureOverrideCalls]
+hash = 11112222
+ResourceTarget = ref ps-t0
+ResourceTarget = ref ps-t1
+run = CustomShaderOnce
+run = CustomShaderOnce
+[TextureOverrideReset]
+hash = 11113333
+reset_per_frame_limits = ResourceTarget
+ResourceTarget = ref ps-t1
+reset_per_frame_limits = CustomShaderOnce
+run = CustomShaderOnce
+post reset_per_frame_limits = CustomShaderOnce
+[TextureOverrideBad]
+hash = 11114444
+run = CustomShaderOnce
+pre clear = o0 0
+)ini"}},true);
+ e.start();
+ auto info=drawOf({{"ib",Ref::game(0x11112222)},{"ps-t0",Ref::game(42)},{"ps-t1",Ref::game(99)}},{"ib"});
+ info.live=true;
+ {
+  DrawUndo undo;
+  CHECK(e.draw(info,&undo).draws.size()==1);
+ }
+ auto first=e.draw(info);
+ CHECK(!first.unsupported&&first.draws.size()==1&&first.shaderCalls.size()==1);
+ CHECK(e.draw(info).draws.empty());
+ const auto key=e.resourceKey("resourcetarget","Test");
+ CHECK(!key.empty()&&e.customResources.count(key)&&e.customResources.at(key).hash==42);
+ info.bindings["ib"]=Ref::game(0x11113333);
+ auto reset=e.draw(info);
+ CHECK(!reset.unsupported&&reset.draws.size()==1);
+ CHECK(e.customResources.count(key)&&e.customResources.at(key).hash==99);
+ info.bindings["ib"]=Ref::game(0x11114444);
+ CHECK(e.draw(info).unsupported);
+ info.bindings["ib"]=Ref::game(0x11112222);
+ CHECK(e.draw(info).draws.size()==1);
+ CHECK(e.draw(info).draws.empty());
+ ++e.frameNumber;
+ CHECK(e.draw(info).draws.size()==1);
+ CHECK(e.customResources.count(key)&&e.customResources.at(key).hash==42);
+
+ auto shared=std::make_shared<Engine>();
+ shared->load({{"common.ini",R"ini(
+namespace = Shared
+[CustomShaderLimited]
+max_executions_per_frame = 1
+draw = 3, 0
+)ini",true}},true);
+ shared->start();
+ Engine left,right;
+ for(auto* mod:{&left,&right}){
+  mod->linkPublic(shared);
+  mod->load({{"",R"ini(
+[TextureOverrideLibrary]
+hash = 11112222
+run = CustomShader\Shared\Limited
+[TextureOverrideLibraryReset]
+hash = 11113333
+reset_per_frame_limits = CustomShader\Shared\Limited
+)ini"}},true);
+  mod->start();
+ }
+ CHECK(left.draw(info).draws.size()==1);
+ CHECK(right.draw(info).draws.empty());
+ info.bindings["ib"]=Ref::game(0x11113333);
+ CHECK(!right.draw(info).unsupported);
+ info.bindings["ib"]=Ref::game(0x11112222);
+ CHECK(left.draw(info).draws.size()==1);
+ ++shared->frameNumber;
+ CHECK(right.draw(info).draws.size()==1);
+ CHECK(left.draw(info).draws.empty());
+}
+static void customShaderOutputs(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceOuter]
+[ResourceInner]
+[TextureOverrideDraw]
+hash = 33333333
+handling = skip
+run = CustomShaderOuter
+draw = 9, 0
+[CustomShaderOuter]
+o0 = ref ResourceOuter
+draw = 3, 0
+pre run = CustomShaderInner
+post ps-t12 = ref ResourceInner
+post draw = 4, 0
+post ps-t12 = null
+[CustomShaderInner]
+o0 = ref ResourceInner
+draw = 5, 0
+post clear = o0 0.5
+post draw = 6, 0
+)ini"}},true);
+ e.start();
+ const auto game=Ref::attached({7,1});
+ auto outer=Ref::attached({8,2}),inner=Ref::attached({9,3});
+ outer.attachmentLease=std::make_shared<int>(0);
+ inner.attachmentLease=std::make_shared<int>(0);
+ e.customResources={{"resourceouter",outer},{"resourceinner",inner}};
+ auto draw=drawOf({{"ib",Ref::game(0x33333333)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?game:Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](auto view)->std::optional<ImageDimensions>{
+  if(view==game.attachment||view==outer.attachment||view==inner.attachment)return ImageDimensions{32,16,1,1};
+  return {};
+ };
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.clears.size()==1&&result.outputs.size()==4&&result.draws.size()==5);
+ if(result.draws.size()!=5||result.outputs.size()!=4||result.clears.size()!=1)return;
+ const auto& ops=result.outputs;
+ CHECK(ops[0].source==outer&&ops[0].beforeDraw==0&&ops[1].source==inner&&ops[1].beforeDraw==1);
+ CHECK(ops[2].source==outer&&ops[2].beforeDraw==3&&ops[3].source==game&&ops[3].beforeDraw==4);
+ CHECK(result.clears.front().view==inner.attachment&&result.clears.front().order<ops[2].order);
+ const auto& sampled=result.draws.at(3);
+ CHECK(sampled.bindings.at("ps-t12")==inner);
+ CHECK(sampled.outputs.at(0)==outer);
+ CHECK(result.draws.at(4).shaderStack.empty()&&result.draws.at(4).bindings.at("ps-t12").kind==Ref::Null);
+ draw.attachmentAt=[](const std::string&){return Ref{};};
+ const auto missing=e.draw(draw);
+ CHECK(missing.unsupported&&std::any_of(missing.unsupportedCommands.begin(),missing.unsupportedCommands.end(),[](const auto& reason){
+  return reason.find("无法恢复 CustomShader")!=std::string::npos;
+ }));
+}
+static void shaderRegexSnapshots(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceMask]
+filename = mask.dds
+[ResourceOutline]
+filename = outline.dds
+[TextureOverrideEffect]
+hash = 11
+handling = skip
+ps-t69 = ResourceMask
+y69 = 0.25
+z69 = 0
+draw = 3, 0
+ps-t69 = null
+ps-t70 = ResourceOutline
+y69 = 0
+z69 = 0.75
+draw = 3, 0
+post x69 = 1
+)ini"}},true);
+ e.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});draw.live=true;draw.shaderRegex=true;
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.draws.size()==2);
+ if(result.draws.size()!=2)return;
+ CHECK(result.draws[0].shaderRegex.textures[0]==Ref::mod("resourcemask"));
+ CHECK_EQ(result.draws[0].shaderRegex.params[1],0.25f);
+ CHECK_EQ(result.draws[0].shaderRegex.params[2],0.0f);
+ CHECK(result.draws[1].shaderRegex.textures[0].kind==Ref::None);
+ CHECK(result.draws[1].shaderRegex.textures[1]==Ref::mod("resourceoutline"));
+ CHECK_EQ(result.draws[1].shaderRegex.params[1],0.0f);
+ CHECK_EQ(result.draws[1].shaderRegex.params[2],0.75f);
+ CHECK(!e.draw(draw).draws[0].shaderRegex);
+}
+static void shaderRegexHsvSnapshots(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $enabled = 1
+[ResourceMask]
+filename = mask.dds
+[ResourceOutlineA]
+filename = outline-a.dds
+[ResourceOutlineB]
+filename = outline-b.dds
+[TextureOverrideEffect]
+hash = 11
+handling = skip
+ps-t69 = ResourceMask
+if $enabled == 1
+ x69 = 34
+else
+ x69 = 32
+endif
+ps-t70 = ResourceOutlineA
+y70 = 0.25
+z70 = -0.1
+w70 = 0.4
+draw = 3, 0
+ps-t70 = ResourceOutlineB
+y70 = -0.5
+z70 = 0.2
+w70 = -0.3
+draw = 3, 3
+ps-t70 = null
+y70 = 0
+z70 = 0
+w70 = 0
+draw = 3, 6
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});draw.live=true;draw.shaderRegex=true;
+ const auto result=engine.draw(draw);
+ CHECK(!result.unsupported&&result.skip&&result.draws.size()==3);
+ if(result.draws.size()!=3)return;
+ const auto& first=result.draws[0].shaderRegex;
+ const auto& second=result.draws[1].shaderRegex;
+ const auto& reset=result.draws[2].shaderRegex;
+ CHECK(first.hsvEnabled()&&second.hsvEnabled()&&!reset.hsvEnabled());
+ CHECK_EQ(first.params[5],0.25f);CHECK_EQ(first.params[6],-0.1f);CHECK_EQ(first.params[7],0.4f);
+ CHECK_EQ(second.params[5],-0.5f);CHECK_EQ(second.params[6],0.2f);CHECK_EQ(second.params[7],-0.3f);
+ CHECK(first.textures[1]==Ref::mod("resourceoutlinea"));
+ CHECK(second.textures[1]==Ref::mod("resourceoutlineb"));
+ CHECK(reset.textures[1].kind==Ref::None);
+ engine.globals.at("$enabled").value=0;
+ const auto disabled=engine.draw(draw);
+ CHECK(disabled.draws.size()==3&&!disabled.draws[0].shaderRegex.hsvEnabled());
+}
+static void publicComponents(){
+ const std::vector<IniFile> files{
+  {"","[TextureOverrideGood]\nhash = 11\nrun = CommandList\\Public\\First\n"
+      "[TextureOverrideMissingFilter]\nhash = 12\nrun = CommandList\\Public\\Filter\n"
+      "[TextureOverrideUnsupported]\nhash = 13\nrun = CommandList\\Public\\Copy\n"},
+  {"Libraries\\One.ini","namespace = Public\n[CommandListFirst]\nrun = CustomShaderPass\n"
+    "[CustomShaderPass]\nx70 = 1\ndraw = 3,0\nx70 = 2\ndraw = 3,0\n"
+    "[CommandListFilter]\nx70 = ps\ndraw = 3,0\n",true},
+  {"Libraries\\Two.ini","namespace = Public\n[Constants]\nglobal $enabled = 0\n"
+     "[KeyReady]\nkey = x\ntype = toggle\n$enabled = 1\n"
+     "[KeyMissingHost]\nkey = y\ntype = cycle\n$enabled = 0,1\n$pc_master = 0,1\n"
+     "[CommandListCopy]\nhandling = skip\nrun = BuiltInCommandListMissing\n",true}
+ };
+ Engine e;e.load(files,true);e.start();
+ CHECK_EQ(e.diag.count(Diagnostic::Limitation),size_t(0));
+ CHECK_EQ(e.diag.count(Diagnostic::Warning),size_t(0));
+ CHECK_EQ(e.keys.size(),size_t(1));
+ auto draw=drawOf({{"ib",Ref::game(0x11)}},{"ib"});
+ draw.shaderParams=true;draw.live=true;
+ const auto result=e.draw(draw);
+ CHECK(!result.unsupported&&result.draws.size()==2);
+ if(result.draws.size()==2){
+  CHECK_EQ(result.draws[0].shaderParams.at({70,'x'}),1.0f);
+  CHECK_EQ(result.draws[1].shaderParams.at({70,'x'}),2.0f);
+ }
+ draw.bindings["ib"]=Ref::game(0x12);
+ CHECK(e.draw(draw).unsupported);
+ draw.call["ps"]=730037.1f;
+ CHECK(!e.draw(draw).unsupported);
+ draw.bindings["ib"]=Ref::game(0x13);
+ const auto bad=e.draw(draw);
+ CHECK(bad.unsupported&&!bad.skip);
+}
+
 // HackerDXGI.cpp RunFrameActions: [Present] pre, input, transitions, frame_number++, the game's Present, [Present]
 // post. A key's run list runs when the key is dispatched, before its values are applied; its post part after them.
+static void publicScope(){
+ auto common=std::make_shared<Engine>();
+ common->load({{"Libraries\\Common.ini",R"ini(
+namespace = Common
+[Constants]
+global $starts = 0
+global persist $frames = 0
+global $completed = 0
+$starts = $starts + 1
+[Present]
+$frames = $frames + 1
+post $completed = $frames
+[ResourceAlias]
+[ResourceAtlas]
+filename = atlas.dds
+[CommandListPublish]
+ResourceAlias = ref ResourceAtlas
+[CommandListPaint]
+ps-t0 = ref ResourceAlias
+)ini",true},{"Libraries\\Nested.ini",R"ini(
+namespace = Nested
+[CommandListNested]
+run = CommandList\Common\Publish
+)ini",true}},true);
+ common->start();
+ const std::string vars=R"ini(
+[Constants]
+global $private = 0
+[Present]
+$private = $\Common\frames
+)ini";
+ Engine first,second;
+ first.linkPublic(common);second.linkPublic(common);
+ first.load({{"",vars+R"ini(
+[ResourcePrivate]
+filename = local.dds
+[TextureOverridePublish]
+hash = aa
+run = CommandList\Nested\Nested
+[TextureOverridePrivate]
+hash = bb
+$\Common\frames = 123
+Resource\Common\Alias = ref ResourcePrivate
+[TextureOverrideRejected]
+hash = dd
+$\Common\frames = 999
+Resource\Common\Alias = null
+run = CommandList\Missing\Nope
+)ini"}},true);
+ second.load({{"",vars+R"ini(
+[TextureOverridePaint]
+hash = cc
+run = CommandList\Common\Paint
+)ini"}},true);
+ first.start();second.start();
+ CHECK_EQ(var(*common,"$\\common\\starts"),1.f);
+ CHECK(first.global("$\\common\\frames","")==second.global("$\\common\\frames",""));
+ CHECK(first.global("$private","")!=second.global("$private",""));
+ common->beginFrame(0.1);first.frame(0.1);second.frame(0.1);
+ CHECK_EQ(var(first,"$private"),1.f);CHECK_EQ(var(second,"$private"),1.f);
+ CHECK_EQ(var(*common,"$\\common\\completed"),0.f);
+ common->advanceFrame();common->finishFrame();
+ CHECK_EQ(var(*common,"$\\common\\completed"),1.f);
+ auto draw=[](Engine& engine,uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)}},{"ib"});
+  info.live=true;
+  return engine.draw(info);
+ };
+ CHECK(!draw(first,0xaa).unsupported);
+ const auto painted=draw(second,0xcc);
+ CHECK(!painted.unsupported&&painted.bindings.count("ps-t0"));
+ if(painted.bindings.count("ps-t0")){CHECK_EQ(painted.bindings.at("ps-t0").resource,"resource\\common\\atlas");}
+ common->persistDirty=false;
+ CHECK(draw(first,0xdd).unsupported);
+ CHECK(!common->persistDirty&&var(*common,"$\\common\\frames")==1.f);
+ CHECK(!draw(second,0xcc).unsupported);
+ CHECK(!draw(first,0xbb).unsupported);
+ CHECK(draw(second,0xcc).unsupported); // The GPU plan cannot resolve an asset from the other MOD.
+ CHECK(common->persistDirty&&var(*common,"$\\common\\frames")==123.f);
+ first.releasePublicReferences();
+ const auto released=draw(second,0xcc);
+ CHECK(!released.unsupported&&released.bindings.at("ps-t0").kind==Ref::Null);
+}
+
+static void publicTextOwnership(){
+ auto library=std::make_shared<Engine>();
+ library->load({{"common",R"ini(namespace = common
+[ResourceHelp]
+[ResourceText]
+[ResourceNotification]
+[Constants]
+global $shown = 0
+[Present]
+if ResourceHelp !== null
+ $shown = $shown + 1
+ ResourceText = ref ResourceHelp
+endif
+if time > 1
+ ResourceNotification = null
+endif
+)ini",true}},true);
+ library->start();
+ Engine author;
+ author.linkPublic(library);
+ author.load({{"",R"ini(
+[ResourceGuide]
+type = Buffer
+format = R8_UINT
+filename = Guide.txt
+[Constants]
+Resource\common\Help = ref ResourceGuide
+Resource\common\Notification = ref ResourceGuide
+[TextureOverrideReuseHelp]
+hash = af
+Resource\common\Help = ref ResourceGuide
+[TextureOverrideReopenHelp]
+hash = fa
+Resource\common\Help = null
+Resource\common\Help = ref ResourceGuide
+)ini"}},true);
+ author.start();
+ DrawInfo present;present.live=present.presentGraphics=true;
+ // The reference remains meaningful when the receiving component has no renderer in this frame.
+ library->setFrameTime(2);
+ {
+  DrawUndo undo;
+  CHECK(!library->planPresentPre(present,undo).unsupported);
+  undo.commit();
+ }
+ CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
+ CHECK(library->customResources.at("resource\\common\\text").owner==author.resourceOwner);
+ CHECK(library->customResources.at("resource\\common\\notification").kind==Ref::Null);
+ const auto& help=library->customResources.at("resource\\common\\help");
+ const auto initialVersion=help.bindingVersion;
+ CHECK(initialVersion!=0);
+ CHECK(!author.draw(drawOf({{"ib",Ref::game(0xaf)}},{"ib"})).unsupported);
+ CHECK_EQ(help.bindingVersion,initialVersion);
+ CHECK(!author.draw(drawOf({{"ib",Ref::game(0xfa)}},{"ib"})).unsupported);
+ CHECK(help.bindingVersion>initialVersion&&help.owner==author.resourceOwner);
+ author.releasePublicReferences();
+ CHECK(!library->customResources.count("resource\\common\\text"));
+ library->frame(3);
+ CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
+}
+
+static void sharedGpuRefs(){
+ auto lib=std::make_shared<Engine>();
+ lib->load({{"lib.ini",R"ini(
+namespace = Common
+[ResourceData]
+[ResourceSurface]
+)ini"}},true);
+ lib->start();
+ Engine producer,consumer;
+ producer.linkPublic(lib);consumer.linkPublic(lib);
+ producer.load({{"",R"ini(
+[ResourceData]
+type = StructuredBuffer
+stride = 16
+array = 4
+[ResourceSurface]
+[TextureOverrideSend]
+hash = ab
+Resource\Common\Data = ref ResourceData
+ResourceSurface = copy_desc o0
+Resource\Common\Surface = ref ResourceSurface
+)ini"}},true);
+ consumer.load({{"",R"ini(
+[ResourceAlias]
+[TextureOverrideReceive]
+hash = cd
+ResourceAlias = ref Resource\Common\Data
+cs-u0 = ref ResourceAlias
+ps-t0 = ref Resource\Common\Surface
+[TextureOverrideRecall]
+hash = ef
+cs-u0 = ref ResourceAlias
+)ini"}},true);
+ producer.start();consumer.start();
+ auto draw=drawOf({{"ib",Ref::game(0xab)}},{"ib"});draw.live=true;
+ auto lease=std::make_shared<int>(1);
+ draw.declaredBuffer=[&](uint64_t,const auto&,const auto&){
+  Ref r;r.kind=Ref::Buffer;r.buffer={1,7,0,64,16};r.bufferLease=lease;return ResourceAllocation{r};
+ };
+ draw.attachmentAt=[](const auto&){return Ref::attached({8,2});};
+ draw.describeAttachment=[](auto)->std::optional<ImageDimensions>{return ImageDimensions{64,64,1,1};};
+ draw.allocateAttachment=[&](uint64_t,const auto&,AttachmentRef,const auto&,bool){
+  auto r=Ref::attached({9,3});r.attachmentLease=lease;return AttachmentAllocation{r};
+ };
+ draw.validBuffer=[&](const Ref& r){return r.bufferLease==lease&&r.buffer.generation==7;};
+ draw.validAttachment=[&](const Ref& r){return r.attachmentLease==lease;};
+ CHECK(!producer.draw(draw).unsupported);
+ draw.bindings["ib"]=Ref::game(0xcd);
+ const auto result=consumer.draw(draw);
+ CHECK(!result.unsupported&&result.bindings.count("cs-u0")&&result.bindings.count("ps-t0"));
+ if(!result.bindings.count("cs-u0"))return;
+ const auto& held=result.bindings.at("cs-u0");
+ CHECK(held.owner==producer.resourceOwner&&held.liveOwner());
+ producer.releasePublicReferences();
+ CHECK(!held.liveOwner()&&held.bufferLease==lease&&lib->customResources.empty());
+ draw.bindings["ib"]=Ref::game(0xef);
+ CHECK(consumer.draw(draw).unsupported);
+}
+
+static void storeBuffers(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $index = 1
+global persist $value = 5
+[ResourceInput]
+type = StructuredBuffer
+data = R32_FLOAT 11 22 33 44
+[ResourceAlias]
+[TextureOverrideRead]
+hash = aa
+ResourceAlias = ref ResourceInput
+store = $value, ResourceAlias, $index + 1.75
+draw = $value, 0
+post store = $value, ResourceInput, 10
+[TextureOverrideNull]
+hash = bb
+ResourceAlias = null
+store = $value, ResourceAlias, 0
+draw = $value, 0
+[TextureOverrideUnknown]
+hash = cc
+$value = 55
+ResourceAlias = ref ps-cb0
+store = $value, ResourceAlias, 1
+handling = skip
+[TextureOverrideCallback]
+hash = dd
+store = $value, ps-cb0, 2
+draw = $value, 0
+)ini"}},true);
+ const std::array<float,4> values{11,22,33,44};
+ auto bytes=std::make_shared<std::vector<uint8_t>>(sizeof(values));
+ std::memcpy(bytes->data(),values.data(),bytes->size());
+ e.cpuBuffers=std::make_shared<const CpuBuffers>(CpuBuffers{{"resourceinput",bytes}});
+ e.start();
+ auto draw=drawOf({{"ib",Ref::game(0xaa)},{"ps-cb0",Ref::game(0x91)}},{"ib"});
+ draw.live=true;
+ const auto first=e.draw(draw);
+ CHECK(!first.unsupported&&first.draws.size()==1);
+ if(!first.draws.empty()){CHECK_EQ(first.draws.front().args.front(),33.f);}
+ CHECK_EQ(var(e,"$value"),0.f);
+ CHECK(!e.persistDirty);  // StoreCommand assigns directly, like XXMI.
+ e.globals.at("$value").value=7.f;
+ draw.bindings["ib"]=Ref::game(0xbb);
+ const auto empty=e.draw(draw);
+ CHECK(!empty.unsupported&&empty.draws.size()==1);
+ if(!empty.draws.empty()){CHECK_EQ(empty.draws.front().args.front(),7.f);}
+ draw.bindings["ib"]=Ref::game(0xcc);
+ const auto unknown=e.draw(draw);
+ CHECK(unknown.unsupported&&!e.persistDirty);
+ CHECK_EQ(var(e,"$value"),7.f);
+ CHECK(e.customResources.at("resourcealias").kind==Ref::Null);
+ draw.bindings["ib"]=Ref::game(0xdd);
+ unsigned reads=0;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  ++reads;
+  if(ref.kind==Ref::Game&&ref.hash==0x91&&offset==8){return 13.f;}
+  return {};
+ };
+ const auto sampled=e.draw(draw);
+ CHECK(!sampled.unsupported&&sampled.draws.size()==1&&reads==1);
+ if(!sampled.draws.empty()){CHECK_EQ(sampled.draws.front().args.front(),13.f);}
+}
+
+static void sharedOverridesAndRandom(){
+ auto publicEngine=std::make_shared<Engine>();
+ publicEngine->load({{"","namespace = Common\n[Constants]\nglobal persist $held = 3\n"}},true);
+ publicEngine->start();
+ Engine first,second;
+ first.linkPublic(publicEngine);second.linkPublic(publicEngine);
+ first.load({{"","[Constants]\nglobal $local = 1\n[KeyHold]\nkey=H\ntype=hold\n$\\Common\\held = 5\n$local=8\ntransition=1000\n"}},true);
+ second.load({{"","[Constants]\nglobal $local = 9\n[KeyHold]\nkey=H\ntype=hold\n$\\Common\\held = 7\nrelease_transition=1000\n"}},true);
+ first.start();second.start();
+ auto frame=[&](double at){publicEngine->beginFrame(at);first.frame(at);second.frame(at);publicEngine->advanceFrame();publicEngine->finishFrame();};
+ first.keyDown("KeyHold");frame(1);frame(1.5);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),4.f);
+ CHECK_EQ(var(second,"$local"),9.f);
+ second.keyDown("KeyHold");frame(1.5);frame(1.75);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),7.f);
+ first.keyUp("KeyHold");frame(2);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+ second.keyUp("KeyHold");frame(2.25);frame(3.25);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+ first.keyDown("KeyHold");frame(4);frame(5);
+ first.releasePublicReferences();frame(6);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+
+ Engine random=loaded({{"","[Constants]\nglobal $value = 0\n[Present]\n$value = random(1)\n"}});
+ std::set<float> values;
+ for(int i=0;i<32;i++){random.frame(i);values.insert(var(random,"$value"));}
+ CHECK(values.size()>1&&*values.begin()>=0&&*values.rbegin()<1);
+ random.seedRandom(41);
+ random.frame(33);const auto seeded=var(random,"$value");
+ random.frame(34);CHECK(seeded!=var(random,"$value"));
+ random.seedRandom(41);
+ random.frame(35);CHECK_EQ(var(random,"$value"),seeded);
+}
+
+static void attachmentClearCommands(){
+ const std::string ini=R"ini(
+[ResourceMesh]
+[ResourceCaller]
+[CommandListNested]
+post clear = o1 0.25 0.75
+[TextureOverridePlan]
+hash = 11223344
+ResourceCaller = ref ib
+ib = ResourceMesh
+clear = o0 0.5
+drawindexed = 0, 0, 0
+pre run = CommandListNested
+drawindexed = 3, 0, 0
+pre clear = od depth stencil 0.5 7
+ib = ref ResourceCaller
+post clear = od stencil 0xab
+)ini";
+ Engine raw;raw.load({{"",ini}},true);raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ const auto selected=raw.draw(draw);
+ CHECK(!selected.unsupported&&selected.preDraws==2&&selected.clears.size()==4);
+ if(selected.clears.size()==4){
+  CHECK(selected.clears[0].colorSlot==0&&selected.clears[0].beforeDraw==0&&!selected.clears[0].afterCaller);
+  CHECK((selected.clears[0].value==std::array<float,4>{.5f,.5f,.5f,.5f}));
+  CHECK(selected.clears[1].colorSlot==1&&selected.clears[1].beforeDraw==1&&!selected.clears[1].afterCaller);
+  CHECK((selected.clears[1].value==std::array<float,4>{.25f,.75f,.75f,.75f}));
+  CHECK(!selected.clears[2].colorSlot&&!selected.clears[2].depthOnly&&!selected.clears[2].stencilOnly&&
+        selected.clears[2].stencil==7&&selected.clears[2].beforeDraw==2&&!selected.clears[2].afterCaller);
+  CHECK(!selected.clears[3].colorSlot&&selected.clears[3].stencilOnly&&selected.clears[3].stencil==0xab&&selected.clears[3].afterCaller);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourcemesh","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ const auto live=packed.drawLive("Body",draw);
+ CHECK(live.unsupported.empty()&&live.total==1&&live.pre==1&&live.clears.size()==4);
+ if(live.clears.size()==4){
+  CHECK(live.clears[1].beforeDraw==0&&live.clears[2].beforeDraw==1&&live.clears[3].beforeDraw==1);
+ }
+ draw.attachmentClears=false;
+ CHECK(raw.draw(draw).unsupported);
+}
+
+static void bufferOperations(){
+ const std::string ini=R"ini(
+[Constants]
+global persist $seen = 0
+global $value = -1
+[ResourceSource]
+[ResourceDescription]
+[ResourceSaved]
+[ResourceEmpty]
+[ResourceOriginalIB]
+[ResourceMesh]
+[TextureOverrideBuffers]
+hash = 11223344
+$seen = 1
+ResourceSource = no_view_cache ref ps-cb0 unless_null
+ResourceDescription = copy_description no_view_cache ResourceSource
+ResourceDescription = copy_desc ps-cb1 unless_null no_view_cache
+ResourceSaved = ref copy ResourceSource no_view_cache
+ResourceSaved = copy ResourceEmpty unless_null
+store = $value, ResourceSaved, 1
+ResourceOriginalIB = ref ib
+ib = ResourceMesh
+drawindexed = ResourceSaved->size, 0, 0
+ib = ref ResourceOriginalIB
+post store = $value, ResourceSaved, 1
+post ResourceSaved = copy ResourceDescription
+[TextureOverrideCopyChain]
+hash = 22334455
+ResourceDescription = copy ps-cb0
+ResourceSaved = copy ResourceDescription
+ResourceDescription = copy ps-cb2
+store = $seen, ResourceSaved, 1
+post store = $value, ResourceDescription, 1
+[TextureOverrideBufferDispatch]
+hash = 33445566
+$seen = 1
+ResourceSaved = copy ps-cb0
+run = CustomShaderWrite
+post store = $value, ResourceSaved, 1
+[CustomShaderWrite]
+cs = write.hlsl
+cs-u0 = ResourceSaved
+dispatch = 1, 1, 1
+post cs-u0 = null
+)ini";
+ Engine raw;
+ raw.load({{"",ini}},true);
+ raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)},{"ps-cb0",Ref::game(0x9876)},{"ps-cb1",Ref{Ref::Null,0,{}}}},{"ib"});
+ draw.live=true;
+ draw.bindings.at("ps-cb0").buffer={1,20,4,12};
+ draw.bindings["ps-cb2"]=Ref::game(0x5432);
+ draw.bindings.at("ps-cb2").buffer={4,22,0,12};
+ bool knownSecond=true;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  if(offset!=4)return {};
+  if(ref.buffer.handle==1)return 15.f;
+  if(ref.buffer.handle==4&&knownSecond)return 20.f;
+  return {};
+ };
+ std::vector<std::string> requests;
+ const auto lease=std::make_shared<int>(1);
+ draw.allocateBuffer=[&](uint64_t scope,const std::string& name,const Ref& source){
+  CHECK(scope&&source.buffer.size==12);
+  requests.push_back(name);
+  Ref result;
+  result.kind=Ref::Buffer;result.hashKnown=false;
+  result.buffer={name=="resourcedescription"?2u:3u,21,0,source.buffer.size};
+  result.bufferLease=lease;
+  return ResourceAllocation{result};
+ };
+ bool rejectPost=false;
+ draw.checkBufferCopy=[&](const Ref& ref)->const char*{return rejectPost&&ref.kind==Ref::Buffer?"无传输源":nullptr;};
+ const auto selected=raw.draw(draw);
+ CHECK(!selected.unsupported&&selected.draws.size()==1&&selected.copies.size()==2);
+ CHECK(var(raw,"$value")==15);
+ CHECK(requests==std::vector<std::string>({"resourcedescription","resourcesaved","resourcesaved"}));
+ if(selected.copies.size()==2&&selected.draws.size()==1){
+  const auto& first=selected.copies.front();const auto& second=selected.copies.back();
+  CHECK(first.source.buffer.handle==1&&first.source.buffer.offset==4&&first.destination.buffer.handle==3);
+  CHECK(!first.afterCaller&&first.beforeDraw==0&&first.order==0);
+  CHECK(second.afterCaller&&second.beforeDraw==1&&second.order==1&&second.source.buffer.handle==2);
+  CHECK(selected.draws[0].args.front()==12);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});spec.parts["Body"]={{"ib","Body","ib"}};spec.resources={{"resourcemesh","mesh"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::Live);
+ const auto plan=packed.drawLive("Body",draw);
+ CHECK(plan.unsupported.empty()&&plan.total==1&&plan.copies.size()==2);
+ CHECK(packed.value("$value")==15);
+ rejectPost=true;
+ raw.globals.at("$seen").value=0;
+ raw.persistDirty=false;
+ raw.customResources.clear();
+ const auto failed=raw.draw(draw);
+ CHECK(failed.unsupported&&raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0);
+ rejectPost=false;
+ draw.bindings.at("ib")=Ref::game(0x33445566);
+ const auto gpuWrite=raw.draw(draw);
+ CHECK(gpuWrite.unsupported&&gpuWrite.draws.size()==1&&gpuWrite.draws.front().kind=="dispatch");
+ CHECK(raw.customResources.empty()&&!raw.persistDirty&&var(raw,"$seen")==0&&var(raw,"$value")==15);
+ rejectPost=false;
+ draw.bindings["ib"]=Ref::game(0x22334455);
+ const auto chained=raw.draw(draw);
+ CHECK(!chained.unsupported&&chained.copies.size()==3&&var(raw,"$seen")==15&&var(raw,"$value")==20);
+ raw.globals.at("$seen").value=3;
+ knownSecond=false;
+ const auto unknown=raw.draw(draw);
+ CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
+}
+
+static void declaredBuffers(){
+ const std::string ini=R"ini(
+[Constants]
+global $first = 0
+global $copied = 0
+global $post = 0
+[ResourceTextPosition]
+type = StructuredBuffer
+stride = 16
+array = 4096
+[ResourceSaved]
+type = RawBuffer
+byte_width = 65536
+[TextureOverrideFormat]
+hash = 12345678
+clear = ResourceTextPosition 0x3f800000 0x42c80000
+store = $first, ResourceTextPosition, 16383
+ResourceSaved = copy ResourceTextPosition
+clear = ResourceTextPosition 0x40000000
+store = $copied, ResourceSaved, 0
+post store = $post, ResourceTextPosition, 1
+[TextureOverrideBad]
+hash = 12345679
+clear = ResourceTextPosition depth
+)ini";
+ Engine engine;
+ engine.load({{"",ini}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0x12345678)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ unsigned allocations=0;
+ bool ready=false;
+ const auto lease=std::make_shared<char>(0);
+ draw.declaredBuffer=[&](uint64_t scope,const std::string& name,const BufferDeclaration& spec)->ResourceAllocation{
+  CHECK(scope&&spec.size==65536&&!spec.error);
+  const bool output=name=="resourcetextposition";
+  CHECK(spec.stride==(output?16u:4u));
+  ++allocations;
+  if(!ready)return {{},"等待初始化"};
+  Ref ref;ref.kind=Ref::Buffer;ref.hashKnown=false;ref.buffer={output?1u:2u,1,0,spec.size,spec.stride};ref.bufferLease=lease;
+  return {ref};
+ };
+ draw.allocateBuffer=[](uint64_t,const std::string&,const Ref&)->ResourceAllocation{
+  return {{},"声明式目标应保留自己的存储布局"};
+ };
+ draw.checkBufferCopy=[](const Ref&)->const char*{return nullptr;};
+ CHECK(engine.draw(draw).unsupported&&engine.customResources.empty());
+ ready=true;allocations=0;
+ const auto result=engine.draw(draw);
+ CHECK(!result.unsupported&&result.clears.size()==2&&result.copies.size()==1&&allocations==2);
+ if(result.clears.size()==2&&result.copies.size()==1){
+  CHECK(result.clears[0].bufferPattern==0x3f800000&&result.clears[0].buffer.buffer.handle==1);
+  CHECK(result.clears[0].order<result.copies[0].order&&result.copies[0].order<result.clears[1].order);
+  CHECK(result.copies[0].destination.buffer.stride==4);
+ }
+ CHECK(var(engine,"$first")==1&&var(engine,"$copied")==1&&var(engine,"$post")==2);
+ CHECK(engine.customResources.at("resourcetextposition").bufferLease==lease);
+ draw.bindings.at("ib")=Ref::game(0x12345679);
+ const auto bad=engine.draw(draw);
+ CHECK(bad.unsupported&&bad.clears.empty());
+}
+
+static void attachmentDescriptions(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global persist $changed = 0
+[ResourceTemporary]
+[ResourceAlias]
+[TextureOverrideAllocate]
+hash = 11223344
+handling = skip
+$changed = 1
+pre ResourceTemporary = copy_desc o0
+pre ResourceTemporary = copy_desc o1 unless_null
+pre ResourceAlias = ref ResourceTemporary
+draw = ResourceAlias->width, ResourceAlias->height
+[TextureOverrideSnapshot]
+hash = 22334455
+pre clear = o0 0.25
+pre ResourceTemporary = copy o0
+pre clear = ResourceTemporary 0.5
+draw = ResourceTemporary->width, 0
+post ResourceTemporary = copy o0
+[TextureOverrideResolve]
+hash = 22334456
+ResourceTemporary = resolve_msaa o0
+)ini"}},true);
+ engine.start();
+ DrawInfo draw=drawOf({{"ib",Ref::game(0x11223344u)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ const AttachmentRef source{7,3},temporary{8,4};
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?Ref::attached(source):Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](auto actual)->std::optional<ImageDimensions>{
+  if(actual==source||actual==temporary)return ImageDimensions{64,32,2,3};
+  return {};
+ };
+ bool ready=false;
+ unsigned requests=0;
+ const auto lease=std::make_shared<int>(0);
+ draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view,std::string_view format,bool){
+  CHECK(scope!=0&&key=="resourcetemporary"&&view==source&&format.empty());
+  ++requests;
+  if(!ready)return AttachmentAllocation{{},"等待分配"};
+  auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
+  return AttachmentAllocation{ref};
+ };
+ const auto pending=engine.draw(draw);
+ CHECK(pending.unsupported&&pending.unsupportedCommands.front().find("等待分配")!=std::string::npos);
+ CHECK(!engine.persistDirty&&var(engine,"$changed")==0&&engine.customResources.empty());
+ ready=true;
+ const auto selected=engine.draw(draw);
+ CHECK(!selected.unsupported&&requests==2&&selected.draws.size()==1);
+ if(!selected.draws.empty()){CHECK(selected.draws.front().args==std::vector<float>({64,32}));}
+ CHECK(engine.customResources.at("resourcealias")==Ref::attached(temporary));
+ draw.bindings["ib"]=Ref::game(0x22334455u);
+ draw.checkAttachmentCopy=[&](const Ref& view)->const char*{return view.attachment==source?nullptr:"不活动的附件";};
+ const auto snapshot=engine.draw(draw);
+ CHECK(!snapshot.unsupported&&snapshot.copies.size()==2&&snapshot.clears.size()==2);
+ if(snapshot.copies.size()==2&&snapshot.clears.size()==2){
+  CHECK(snapshot.clears[0].order==0&&!snapshot.copies[0].afterCaller&&snapshot.copies[0].order==1&&snapshot.copies[0].beforeDraw==0);
+  CHECK(snapshot.clears[1].order==2&&snapshot.clears[1].view==temporary&&snapshot.clears[1].imageLease==lease);
+  CHECK(snapshot.copies[1].afterCaller&&snapshot.copies[1].order==3&&snapshot.copies[1].beforeDraw==1);
+  CHECK(snapshot.copies[0].source.attachment==source&&snapshot.copies[0].destination.attachment==temporary);
+ }
+ draw.bindings["ib"]=Ref::game(0x22334456u);
+ const auto resolved=engine.draw(draw);
+ CHECK(!resolved.unsupported&&resolved.copies.size()==1&&resolved.copies.front().resolve);
+ draw.checkAttachmentCopy=[](auto)->const char*{return "缺少 TRANSFER_SRC";};
+ const auto unsafe=engine.draw(draw);
+ CHECK(unsafe.unsupported&&unsafe.copies.empty());
+}
+
+static void scopedViewport(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[ResourceWork]
+[TextureOverrideParent]
+hash = ca
+ResourceWork = copy_desc o0
+run = CustomShaderOuter
+draw = from_caller
+[CustomShaderOuter]
+o0 = ref set_viewport ResourceWork
+ps-t7 = ref ResourceWork
+checktextureoverride = ps-t7
+run = CustomShaderInner
+draw = 3, 0
+[CustomShaderInner]
+o0 = ref set_viewport bb
+draw = 4, 0
+[TextureOverrideWork]
+match_type = Texture2D
+match_width = 64
+match_height = 32
+filter_index = 7
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0xca)}},{"ib"});
+ draw.live=draw.attachmentClears=true;
+ draw.attachmentAt=[](const auto&){return Ref::attached({1,1});};
+ draw.backBufferAt=[](){return Ref::attached({1,1});};
+ draw.describeAttachment=[](AttachmentRef view)->std::optional<ImageDimensions>{
+  return view.view==1?ImageDimensions{128,64,1,1}:ImageDimensions{64,32,1,1};
+ };
+ draw.allocateAttachment=[](uint64_t,const auto&,AttachmentRef,const auto&,bool){
+  auto ref=Ref::attached({2,2});ref.attachmentLease=std::make_shared<int>(1);return AttachmentAllocation{ref};
+ };
+ const auto plan=engine.draw(draw);
+ for(const auto& reason:plan.unsupportedCommands)std::cerr<<reason<<'\n';
+ CHECK(!plan.unsupported&&plan.draws.size()==3);
+ if(plan.draws.size()==3){
+  CHECK(plan.draws[0].viewport&&plan.draws[0].viewport->at(0)==128);
+  CHECK(plan.draws[1].viewport&&plan.draws[1].viewport->at(1)==32);
+  CHECK(!plan.draws[2].viewport&&plan.draws[2].fromCaller);
+  const auto& ref=plan.draws[1].bindings.at("ps-t7");
+  const auto rules=engine.boundMatches(ref,&draw,"ps-t7");
+  CHECK(rules.size()==1&&rules.front()->filterIndex==7);
+ }
+}
+
+static void attachmentBindings(){
+ const std::string ini=R"ini(
+[ResourceMesh]
+[ResourceCaller]
+[ResourceSaved]
+[ResourceTemporary]
+type = Texture2D
+format = DXGI_FORMAT_R8G8B8A8_UNORM
+[TextureOverrideOutputs]
+hash = 11223344
+pre ResourceSaved = ref o0
+if ResourceTemporary === null
+ pre ResourceTemporary = copy_desc o0
+endif
+pre run = BuiltInCommandListUnbindAllRenderTargets
+pre o0 = ref ResourceTemporary
+pre o0 = ref o1 unless_null
+ResourceCaller = ref ib
+ib = ResourceMesh
+drawindexed = 0, 0, 0
+clear = o0 0.5
+drawindexed = rt_width, 0, 0
+ib = ref ResourceCaller
+post clear = o0 0.75
+post o0 = ref ResourceSaved
+post clear = o0 0.25
+)ini";
+ Engine raw;raw.load({{"",ini}},true);raw.start();
+ auto draw=drawOf({{"ib",Ref::game(0x11223344)}},{"ib"});
+ draw.live=true;draw.attachmentClears=true;
+ const AttachmentRef source{7,3},temporary{8,4};
+ const auto lease=std::make_shared<int>(0);
+ draw.attachmentAt=[&](const std::string& slot){return slot=="o0"?Ref::attached(source):Ref{Ref::Null,0,{}};};
+ draw.describeAttachment=[&](AttachmentRef view)->std::optional<ImageDimensions>{
+  if(view==source)return ImageDimensions{128,64,1,1};
+  if(view==temporary)return ImageDimensions{64,32,1,1};
+  return {};
+ };
+ draw.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{128,64});};
+ unsigned allocations=0;
+ draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view,std::string_view format,bool){
+  CHECK(view==source&&format=="dxgi_format_r8g8b8a8_unorm");
+  ++allocations;
+  auto ref=Ref::attached(temporary);ref.attachmentLease=lease;
+  return AttachmentAllocation{ref};
+ };
+ const auto plan=raw.draw(draw);
+ for(const auto& reason:plan.unsupportedCommands){std::cerr<<reason<<'\n';}
+ CHECK(!plan.unsupported&&plan.draws.size()==2&&plan.clears.size()==3&&plan.outputs.size()==11);
+ if(plan.outputs.size()==11&&plan.clears.size()==3&&plan.draws.size()==2){
+  for(unsigned i=0;i<=8;++i){
+   CHECK(plan.outputs[i].slot==i&&plan.outputs[i].source.kind==Ref::Null&&!plan.outputs[i].afterCaller);
+  }
+  CHECK(plan.outputs[9].source.attachment==temporary&&plan.outputs[9].source.attachmentLease==lease&&
+        plan.outputs[9].order<plan.clears[0].order);
+  CHECK(plan.draws[1].args==std::vector<float>({64,0,0}));
+  CHECK(plan.clears[0].view==temporary&&plan.clears[0].beforeDraw==1&&plan.clears[0].imageLease==lease);
+  CHECK(plan.clears[1].view==temporary&&plan.clears[1].afterCaller);
+  CHECK(plan.outputs[10].afterCaller&&plan.outputs[10].source.attachment==source&&
+        plan.clears[1].order<plan.outputs[10].order&&plan.outputs[10].order<plan.clears[2].order);
+  CHECK(plan.clears[2].view==source&&plan.clears[2].afterCaller);
+ }
+ ms::LogicSpec spec;
+ spec.files.push_back({"","",ini});
+ spec.resources={{"resourcemesh","mesh"}};
+ spec.parts["Body"]={{"ib","Body","ib"}};
+ ms::LogicDriver packed(spec,{},ms::LogicDriver::Source::VulkanModel);
+ const auto live=packed.drawLive("Body",draw);
+ for(const auto& reason:live.unsupported){std::cerr<<reason<<'\n';}
+ CHECK(live.unsupported.empty()&&live.total==1&&live.pre==1&&live.clears.size()==3&&live.outputs.size()==11);
+ CHECK(allocations==2);
+ if(live.outputs.size()==11&&live.clears.size()==3){
+  CHECK(live.outputs[9].source.attachment==temporary&&live.outputs[9].beforeDraw==0&&live.clears[0].beforeDraw==0);
+  CHECK(live.outputs[10].source.attachment==source&&live.outputs[10].afterCaller&&live.outputs[10].beforeDraw==1);
+ }
+}
+
+static void officialResourceCommands(){
+ const std::string root="third_party/gimi-libraries/";
+ Engine window;
+ window.load({{"main.ini",ms::text(root+"main.ini"),true},
+              {"","[ShaderOverrideWindowProbe]\npre run = CommandList\\GIMIv8\\PassWindowInfo\ndraw = x0, y0\n"}},true);
+ window.start();
+ window.host["window_width"]=0.f;  // Run the official fallback to the size of o0.
+ DrawInfo target;
+ target.live=true;target.shaderLists={"ShaderOverrideWindowProbe"};
+ target.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{1280,720});};
+ const auto dimensions=window.draw(target);
+ CHECK(!dimensions.unsupported&&dimensions.draws.size()==1);
+ if(!dimensions.draws.empty()){CHECK(dimensions.draws.front().args==std::vector<float>({1280,720}));}
+
+ const auto texfx=root+"Libraries/TexFx/";
+ Engine resize;
+ resize.load({{"TexFx/Main.ini",ms::text(texfx+"Main.ini"),true},
+              {"TexFx/Config.ini",ms::text(texfx+"Config.ini"),true},
+              {"TexFx/TransparencyDriver.ini",ms::text(texfx+"hic_sunt_dracones/TransparencyDriver.ini"),true},
+              {"","[ShaderOverrideResizeProbe]\npre run = CommandList\\TexFx\\NullFakesIfResMismatch\n"}},true);
+ resize.start();
+ const std::string fake="resource\\texfx\\fakeo0.f";
+ resize.customResources[fake]=Ref::game(2);
+ target.shaderLists={"ShaderOverrideResizeProbe"};
+ CHECK(!resize.draw(target).unsupported);
+ CHECK_EQ(resize.global("$pixels","TexFx")->value,1280.f*720.f);
+ CHECK(resize.customResources.at(fake).kind==Ref::Null);
+ resize.customResources[fake]=Ref::game(3);
+ CHECK(!resize.draw(target).unsupported);
+ CHECK(resize.customResources.at(fake)==Ref::game(3));
+ target.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{1920,1080});};
+ CHECK(!resize.draw(target).unsupported);
+ CHECK_EQ(resize.global("$pixels","TexFx")->value,1920.f*1080.f);
+ CHECK(resize.customResources.at(fake).kind==Ref::Null);
+
+ const std::string clearTest="[ShaderOverrideClearProbe]\npre run = CommandList\\TexFx\\ClearFakes\n";
+ Engine clear;
+ clear.load({{"TexFx/Main.ini",ms::text(texfx+"Main.ini"),true},
+             {"TexFx/Config.ini",ms::text(texfx+"Config.ini"),true},
+             {"TexFx/TransparencyDriver.ini",ms::text(texfx+"hic_sunt_dracones/TransparencyDriver.ini"),true},
+             {"",clearTest}},true);
+ clear.start();
+ target.shaderLists={"ShaderOverrideClearProbe"};
+ target.attachmentClears=true;
+ const auto empty=clear.draw(target);
+ CHECK(!empty.unsupported&&empty.clears.empty());
+ const AttachmentRef view{7,5};
+ clear.customResources[fake]=Ref::attached(view);
+ target.describeAttachment=[&](auto actual)->std::optional<ImageDimensions>{
+  if(actual==view)return ImageDimensions{1920,1080,1,1};
+  return {};
+ };
+ const auto attached=clear.draw(target);
+ CHECK(!attached.unsupported&&attached.clears.size()==1);
+ if(!attached.clears.empty()){CHECK(attached.clears.front().view==view);}
+ target.describeAttachment={};
+ CHECK(clear.draw(target).unsupported);
+
+ Engine unknownProperty;
+ unknownProperty.load({{"",R"ini(
+[Constants]
+global persist $changed = 0
+[TextureOverrideBefore]
+hash = 11223344
+$changed = 1
+handling = skip
+[TextureOverrideUnsupported]
+hash = 11223344
+match_priority = 1
+draw = o0->format, 0
+)ini"}},true);
+ unknownProperty.start();
+ target.shaderLists.clear();target.bindings["ib"]=Ref::game(0x11223344u);target.checks={"ib"};
+ const auto rejected=unknownProperty.draw(target);
+ CHECK(rejected.unsupported&&var(unknownProperty,"$changed")==0&&!unknownProperty.persistDirty);
+ CHECK(!rejected.unsupportedCommands.empty()&&rejected.unsupportedCommands.front().find("o0->format")!=std::string::npos);
+
+ Engine health;
+ health.load({{"Libraries\\HealthBar.ini",ms::text(root+"Libraries/HealthBar.ini"),true}},true);
+ health.start();
+ health.global("$total","global\\HealthBar")->value=1;
+ health.global("$hpactive","global\\HealthBar")->value=1;
+ DrawInfo bar;
+ bar.live=true;
+ bar.shaderLists={"ShaderOverride\\global\\HealthBar\\GroundHealthPS"};
+ bar.bindings["ps-cb0"]=Ref::game(1);
+ const auto missing=health.draw(bar);
+ CHECK(missing.unsupported);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\health"),-1.f);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\barcount"),0.f);
+ std::vector<uint8_t> buffer(34*sizeof(float));
+ const float value=0.625f;
+ std::memcpy(buffer.data()+33*sizeof(float),&value,sizeof(value));
+ bar.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  if(ref==Ref::game(1)&&offset==33*sizeof(float)){return storedFloat(buffer,offset);}
+  return {};
+ };
+ CHECK(!health.draw(bar).unsupported);
+ CHECK_EQ(var(health,"$\\global\\healthbar\\health"),value);
+}
+
+static void presentResources(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global persist $count = 0
+global $post = 0
+[ResourceSaved]
+[Present]
+pre $count = $count + 1
+pre ResourceSaved = ref bb
+pre o0 = ref bb
+pre clear = o0 1 0 1 1
+pre o0 = null
+post $post = $count
+)ini"}},true);
+ e.start();
+ CHECK(e.hasPresentPre());
+ const auto back=migoto::Ref::attached({31,42});
+ DrawInfo info;
+ info.live=true;
+ info.attachmentClears=true;
+ info.attachmentAt=[](const std::string&){return Ref{Ref::Null,0,{}};};
+ info.describeAttachment=[&](const AttachmentRef& ref)->std::optional<ImageDimensions>{
+  if(ref==back.attachment)return ImageDimensions{8,4,1,1};
+  return {};
+ };
+ e.setFrameTime(1);
+ {
+  DrawUndo undo;
+  const auto failed=e.planPresentPre(info,undo);
+  CHECK(failed.unsupported);
+ }
+ CHECK_EQ(var(e,"$count"),0.f);
+ CHECK(!e.persistDirty&&e.customResources.empty());
+ info.backBufferAt=[&]{return back;};
+ {
+  DrawUndo undo;
+  const auto plan=e.planPresentPre(info,undo);
+  CHECK(!plan.unsupported&&plan.outputs.size()==2&&plan.clears.size()==1);
+  CHECK(plan.outputs.at(0).source==back&&plan.outputs.at(1).source.kind==Ref::Null);
+  CHECK(plan.clears.at(0).view==back.attachment&&plan.clears.at(0).order==1);
+  undo.commit();
+ }
+ e.frame(1,true);
+ CHECK_EQ(var(e,"$count"),1.f);
+ CHECK_EQ(var(e,"$post"),1.f);
+ CHECK(e.persistDirty&&e.customResources.at("resourcesaved")==back);
+ CHECK_EQ(e.frameNumber,uint64_t(1));
+
+ Engine overlay;
+ overlay.load({{"",R"ini(
+[ResourcePanel]
+filename = panel.png
+[ResourceSlider]
+filename = slider.png
+[Present]
+o0 = set_viewport no_view_cache bb
+ps-t100 = ResourcePanel
+x70 = rt_width
+run = CustomShaderComposite
+clear = ps-t100
+clear = bb 0 0 1 1
+ps-t100 = ResourceSlider
+x70 = cursor_x
+run = CustomShaderComposite
+ps-t100 = null
+[CustomShaderComposite]
+draw = 3, 0
+)ini"}},true);
+ overlay.start();
+ {
+  DrawUndo undo;
+  CHECK(overlay.planPresentPre(info,undo).unsupported);
+ }
+ info.presentGraphics=true;info.shaderParams=true;
+ for(const unsigned width:{800u,1200u}){
+  const ms::UiPointer pointer{width,600,300,200,300,200,true,true,true};
+  pointer.apply(overlay,width,600);
+  info.renderTargetSize=[width]{return std::optional(std::array<uint32_t,2>{width,600});};
+  info.describeAttachment=[width,&back](const auto& ref)->std::optional<ImageDimensions>{
+   if(ref==back.attachment)return ImageDimensions{width,600,1,1};
+   return {};
+  };
+  DrawUndo undo;
+  const auto composite=overlay.planPresentPre(info,undo);
+  CHECK(!composite.unsupported&&composite.pointerRead&&composite.preDraws==2&&composite.clears.size()==1);
+  if(composite.draws.size()!=2||composite.clears.size()!=1)continue;
+  CHECK(composite.draws[0].outputs.at(0)==back&&composite.draws[1].outputs.at(0)==back);
+  CHECK(composite.draws[0].bindings.at("ps-t100")==Ref::mod("resourcepanel"));
+  CHECK(composite.draws[1].bindings.at("ps-t100")==Ref::mod("resourceslider"));
+  CHECK(composite.draws[0].shaderParams.at({70,'x'})==float(width));
+  CHECK(composite.draws[1].shaderParams.at({70,'x'})==300.f/float(width));
+  CHECK_EQ(composite.clears[0].beforeDraw,size_t(1));
+ }
+
+ Engine shared;
+ shared.load({{"Writer.ini","namespace = SharedWriter\n[Constants]\nglobal $written = 0\n"
+   "[Present]\n$written = 1\nrun = CustomShaderWriter\n[CustomShaderWriter]\ndraw = 3,0\n",true},
+   {"Pointer.ini","namespace = SharedPointer\n[Constants]\nglobal $position = 0\nglobal $frames = 0\n"
+   "[Present]\n$position = cursor_x\npost $frames = $frames + 1\n",true}},true);
+ shared.start();
+ shared.host["cursor_x"]=0.25f;
+ {
+  DrawUndo undo;
+  CHECK_EQ(shared.planPresentPre(info,undo).draws.size(),size_t(1));
+  // The backend rejected the unrelated shader after planning, so the full transaction rolls back.
+ }
+ DrawUndo observed;
+ const auto recovered=shared.planPublicCpuPresent(info,observed);
+ CHECK(!recovered.unsupported&&recovered.pointerRead&&recovered.draws.empty());
+ observed.commit();
+ shared.frame(2,true);
+ CHECK_EQ(shared.global("$written","SharedWriter")->value,0.f);
+ CHECK_EQ(shared.global("$position","SharedPointer")->value,0.25f);
+ CHECK_EQ(shared.global("$frames","SharedPointer")->value,1.f);
+}
+
 static void timing(){
  Engine e=loaded({{"","[Constants]\nglobal $f = -1\nglobal $g = -1\nglobal $k = 0\nglobal $seen = -1\nglobal $seenpost = -1\nglobal $atdraw = -1\n"
   "[Present]\n$f = frame_number\npost $g = frame_number\n[KeyK]\nkey = VK_A\ntype = activate\n$k = 1\nrun = CommandListKeyRun\n"
@@ -133,6 +1361,68 @@ static void keys(){
  release("KeyHold2");CHECK_EQ(var(e,"$h"),3.0f);   // Hold2 saved 5, but the last release takes the shared save   // the last release restores the shared save
  press("KeyCond");CHECK_EQ(var(e,"$cond"),0.0f);CHECK(!state("KeyCond").matches);e.globals["$enabled"].value=1;press("KeyCond");CHECK_EQ(var(e,"$cond"),1.0f);CHECK(state("KeyCond").matches);
  e.keyDown("KeyTrans");e.frame(t=10.0);CHECK_EQ(var(e,"$tr"),0.0f);e.frame(10.25);CHECK_EQ(var(e,"$tr"),2.5f);e.frame(10.5);CHECK_EQ(var(e,"$tr"),5.0f);e.frame(11.0);CHECK_EQ(var(e,"$tr"),10.0f);}
+
+static void physicalInput(){
+ const std::string ini="[Constants]\nglobal $menu = 0\nglobal $style = 0\nglobal $drag = 0\nglobal $saved = 0\nglobal $slider = 0\n"
+  "[Present]\nif $drag\n $slider = cursor_x\nendif\n"
+  "[KeyMenu]\nkey = alt h\ntype = toggle\n$menu = 1\n"
+  "[KeyStyle]\nkey = no_modifiers h\nback = VK_XBUTTON1\ntype = cycle\n$style = 0,1,2\n"
+  "[KeyDrag]\nkey = VK_LBUTTON\ntype = hold\ncondition = $menu == 1\n$drag = 1\n"
+  "[KeyDelayed]\nkey = VK_F10\ndelay = 100\n$saved = 1\n";
+ auto engine=loaded({{"",ini}}), unity=loaded({{"",ini}});
+ ms::UiInput input;
+ uint64_t seen=0,unitySeen=0;
+ ms::UiInput::Layout layout;
+ const auto frame=[&](Engine& e,uint64_t& revision,double seconds){
+  const auto current=input.frame(revision);
+  current.pointer.apply(e,1920,1080);current.dispatch(e);e.frame(seconds);
+ };
+ input.window(960,540,240);
+ input.motion(384,294,360,270,true,true);
+ input.key(164,true);input.key('H',true);input.key('H',true);input.key('H',false);input.key(164,false);
+ frame(engine,seen,0);frame(unity,unitySeen,0);
+ CHECK_EQ(var(engine,"$menu"),1.f);CHECK_EQ(var(unity,"$menu"),1.f);CHECK_EQ(var(engine,"$style"),0.f);
+ CHECK_EQ(engine.host["cursor_x"],0.375f);CHECK_EQ(engine.host["cursor_y"],0.5f);
+ CHECK_EQ(engine.host["cursor_screen_x"],384.f);CHECK_EQ(engine.host["cursor_window_x"],360.f);
+ CHECK_EQ(engine.host["res_width"],1920.f);CHECK_EQ(engine.host["cursor_showing"],1.f);
+ CHECK_EQ(engine.host["effective_dpi"],240.f);
+ input.key('H',true);frame(engine,seen,0.01);frame(engine,seen,0.02);CHECK_EQ(var(engine,"$style"),1.f);
+ input.key('H',false);input.key(5,true);input.key(5,false);frame(engine,seen,0.03);CHECK_EQ(var(engine,"$style"),0.f);
+ input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});
+ CHECK(!input.motion(384,294,360,270,false,false));
+ CHECK(input.motion(604,444,580,420,false,false));
+ CHECK(!input.motion(24,24,0,0,false,false,true));
+ CHECK_EQ(input.position(layout).x,580.f);
+ input.key(1,true);frame(engine,seen,0.04);CHECK_EQ(var(engine,"$drag"),1.f);CHECK_EQ(engine.host["cursor_showing"],0.f);
+ CHECK(!input.motion(744,444,720,420,false,false));
+ frame(engine,seen,0.045);CHECK_EQ(var(engine,"$slider"),0.75f);
+ input.key(1,false);
+ frame(engine,seen,0.046);
+ input.motion(504,444,480,420,true,true);
+ frame(engine,seen,0.047);CHECK_EQ(var(engine,"$slider"),0.75f);
+ input.key(1,true);
+ frame(engine,seen,0.048);CHECK_EQ(var(engine,"$drag"),1.f);
+ input.reset();input.captureIfCurrent(layout,{{0.f,0.f,1.f,1.f}});frame(engine,seen,0.05);
+ CHECK_EQ(var(engine,"$drag"),0.f);CHECK(!engine.host.count("cursor_x"));
+ CHECK(!input.motion(604,444,580,420,false,false));
+ input.motion(384,294,360,270,true,true);
+ input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});
+ input.window(1920,1080);frame(engine,seen,0.06);CHECK(!engine.host.count("cursor_x"));
+ input.captureIfCurrent(layout,{{0.f,0.f,1.f,1.f}});
+ CHECK(!input.motion(604,444,580,420,false,false));
+ input.position(layout);input.captureIfCurrent(layout,{},{{{0.5f,0.5f,0.7f,0.8f},77,2}});
+ CHECK(!input.motion(384,294,360,270,false,false,true));
+ CHECK(input.motion(1200,650,1200,650,false,false,true));
+ input.key(1,true);input.key(1,false);
+ const auto action=input.takeAction();CHECK(action&&action->target==77&&action->action==2);
+ frame(engine,seen,0.07);CHECK_EQ(var(engine,"$drag"),0.f);
+ input.window(1920,1080,420,{80,24,24,0});
+ input.captureIfCurrent(layout,{},{{{0.5f,0.5f,0.7f,0.8f},77,2}});
+ CHECK(!input.motion(1200,650,1200,650,false,false,true));
+ Buttons buttons;buttons.set(121);
+ engine.physicalInput(buttons,10);engine.frame(10);CHECK_EQ(var(engine,"$saved"),0.f);
+ engine.physicalInput(buttons,10.2);engine.frame(10.2);CHECK_EQ(var(engine,"$saved"),1.f);
+}
 
 // TextureOverride: hash plus draw context (match_first_index), sorted by match_priority then section name;
 // filter_index and the texture filter values (CommandList.cpp process_texture_filter); checktextureoverride inside
@@ -295,6 +1585,12 @@ static void rehearsal(){
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\n$f = time % 3\n"+draws);CHECK(!r.ok&&says(r,"依赖 MOD 自身变量以外的数据")&&says(r,"time"));}
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif time > 5\n $f = 1\nendif\n"+draws);CHECK(!r.ok&&says(r,"所在条件依赖 MOD 自身变量以外的数据"));}
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\n$f = 1\n[TextureOverrideZ]\nhash = 3\n$f = 2\n"+draws);CHECK(!r.ok&&says(r,"绘制过程中修改了 $\\mods\\r\\r.ini\\f"));}
+ // A Present shader cannot be rehearsed, but game-dependent geometry can still be converted as outfits.
+ {const std::string ini="[Constants]\nglobal $f = 0\n[Present]\nrun = CustomShaderHelp\n$f = 1\n";
+  auto shaderOnly=rehearse(ini+draws);
+  CHECK(!shaderOnly.ok&&!shaderOnly.external&&says(shaderOnly,"运行了自定义着色器"));
+  auto driven=rehearse(ini+"[TextureOverrideZ]\nhash = 3\n$f = 2\n"+draws);
+  CHECK(!driven.ok&&driven.external&&says(driven,"绘制过程中修改了 $\\mods\\r\\r.ini\\f"));}
  {auto r=rehearse("[Constants]\nglobal $g = 0\n[Present]\n$g = 1 - $g\n[CommandListPick]\nlocal $f\n$f = $g\nif $f == 1\n ib = ResourceA\nendif\n[TextureOverrideP]\nhash = 1\nrun = CommandListPick\n[ResourceA]\nfilename = a.ib\n");
   CHECK(!r.ok&&says(r,"绘制过程中修改了 CommandList\\Mods\\R\\r.ini\\Pick local $f"));}   // a local of a list the draws run
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
@@ -324,8 +1620,421 @@ static void menu2dCapture(){
   CHECK_EQ(int(var(e,"$\\mods\\m\\menu.ini\\slot")),7);
   CHECK_EQ(e.quads.size(),size_t(1));CHECK(e.quads[0].slot=="ps-t100");}}
 
+static void namedPresets(){
+ Engine e;
+ e.load({{"mod.ini",R"ini(namespace = Mod
+[Constants]
+global $value = 1
+global $trace = 0
+global $allow = 0
+[KeyAllow]
+key = h
+$allow = 1
+[PresetA]
+condition = $allow == 1
+unique_triggers_required = 2
+$value = 3 + 4
+x105 = 2
+run = CommandListLife
+[PresetB]
+$value = 9
+release_transition = 200 * 5
+[CommandListLife]
+$trace = $trace * 10 + 1
+post $trace = $trace * 10 + 2
+[TextureOverrideA]
+hash = a1111111
+preset = A
+[TextureOverrideB]
+hash = a2222222
+post preset = PresetA
+[TextureOverrideC]
+hash = a3333333
+preset = B
+[TextureOverrideD]
+hash = a4444444
+exclude_preset = A
+[ShaderOverrideMissing]
+post preset = PresetB
+dump = ps-t0
+)ini"}},true);
+ e.start();
+ const auto lookup=[&](const char* name){return e.global(name,"Mod")->value;};
+ const auto draw=[&](uint32_t hash){return e.draw(drawOf({{"ib",Ref::game(hash)}},{"ib"}));};
+ draw(0xa1111111);draw(0xa2222222);e.frame(0);
+ CHECK_EQ(lookup("$value"),1.f);
+ e.keyDown("KeyAllow");draw(0xa1111111);draw(0xa1111111);e.frame(0.1);
+ CHECK_EQ(lookup("$value"),1.f);
+ draw(0xa1111111);draw(0xa2222222);draw(0xa4444444);e.frame(0.2);
+ CHECK_EQ(lookup("$value"),1.f);
+ draw(0xa1111111);draw(0xa2222222);draw(0xa3333333);e.frame(0.3);
+ CHECK_EQ(lookup("$value"),9.f);CHECK_EQ(e.params.at({105,'x'}),2.f);CHECK_EQ(lookup("$trace"),1.f);
+ e.frame(0.4);CHECK_EQ(lookup("$trace"),12.f);CHECK_EQ(e.params.at({105,'x'}),0.f);
+ e.frame(0.9);CHECK_EQ(lookup("$value"),5.f);
+ e.frame(1.5);CHECK_EQ(lookup("$value"),1.f);
+ DrawInfo live;live.live=true;live.shaderLists={"ShaderOverride\\Mod\\Missing"};
+ CHECK(e.draw(live).unsupported);
+ e.frame(2);CHECK_EQ(lookup("$value"),1.f);
+}
+
+static void resourcePools(){
+ Engine e;
+ e.load({{"",R"ini(
+[PoolRing]
+pool_size = 2
+pool_variable_default_value = 3
+pool_persist_variables = 1
+[PoolCache]
+pool_size = 2
+pool_index_type = fifo
+pool_expiration_timeout_frames = 1
+[ResourceFirst]
+[ResourceSecond]
+[Constants]
+global $id = 11
+global $seen = 0
+global $index = 0
+global $ring = 0
+global $identity = 0
+[TextureOverrideWrite]
+hash = a1111111
+PoolCache[$id] = ref ResourceFirst
+$PoolRing[-1] = $id
+[TextureOverrideWriteSecond]
+hash = a2222222
+PoolCache[$id] = ref ResourceSecond
+[TextureOverrideRead]
+hash = a3333333
+ps-t0 = ref PoolCache[$id] unless_null
+$seen = $PoolRing[1]
+$index = #PoolCache[$id]
+$ring = #PoolRing
+$identity = @PoolRing
+[TextureOverrideRollback]
+hash = a4444444
+PoolCache[$id] = ref ResourceFirst
+dump = ps-t0
+[TextureOverrideResetVariable]
+hash = a5555555
+PoolRing[1] = ref ResourceFirst
+)ini"}},true);
+ e.start();
+ const auto draw=[&](uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)},{"ps-t0",Ref::game(9)}},{"ib"});info.live=true;
+  return e.draw(info);
+ };
+ const auto set=[&](float id){e.global("$id","")->value=id;};
+ CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(var(e,"$seen"),3.f);CHECK_EQ(var(e,"$index"),-1.f);CHECK_EQ(var(e,"$ring"),2.f);
+ CHECK(var(e,"$identity")>0);
+ CHECK(!draw(0xa1111111).unsupported);
+ CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::mod("resourcefirst"));
+ CHECK_EQ(var(e,"$seen"),11.f);CHECK_EQ(var(e,"$index"),0.f);
+ set(22);draw(0xa2222222);CHECK_EQ(draw(0xa3333333).bindings.at("ps-t0").resource,"resourcesecond");
+ CHECK_EQ(var(e,"$index"),1.f);
+ set(33);CHECK(draw(0xa4444444).unsupported);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ set(11);CHECK_EQ(draw(0xa3333333).bindings.at("ps-t0").resource,"resourcefirst");
+ set(33);draw(0xa2222222);set(11);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ set(33);e.frame(0.1);e.frame(0.2);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(e.persistent().at("$poolring[1]"),11.f);
+ draw(0xa5555555);
+ CHECK_EQ(e.persistent().at("$poolring[1]"),3.f);
+}
+
+static void poolAliasesAndRanges(){
+ Engine e;
+ e.load({{"",R"ini(
+[PoolItems]
+pool_size = 2
+pool_persist_variables = 1
+[PoolAlias]
+pool_size = 1
+[PoolCopy]
+pool_size = 1
+[ResourceFirst]
+[ResourceSecond]
+[Constants]
+global $same = 0
+global $size = 0
+global $value = 0
+[TextureOverrideSetup]
+hash = a1111111
+PoolCopy[0] = ref ResourceSecond
+PoolAlias = ref PoolItems
+$PoolAlias[*] = 7
+PoolAlias[1] = ref ResourceFirst
+[TextureOverrideRead]
+hash = a2222222
+ps-t[3:4] = ref PoolAlias[-1:0] unless_null
+$same = @PoolAlias === @PoolItems
+$size = PoolAlias->size
+$value = $PoolAlias[0]
+[TextureOverrideCopy]
+hash = a3333333
+PoolCopy = copy_desc PoolItems
+ps-t0 = ref PoolCopy[0]
+ps-t1 = ref PoolItems[1]
+$size = #PoolCopy
+[TextureOverrideClear]
+hash = a4444444
+PoolAlias[*] = null
+ps-t0 = ref PoolItems[1] unless_null
+$value = $PoolAlias[0]
+$PoolAlias[*] = null
+PoolAlias = null
+$same = @PoolAlias === @PoolItems
+[TextureOverrideFailed]
+hash = a5555555
+PoolCopy = copy_desc PoolAlias
+PoolItems[1] = ref ResourceFirst
+dump = ps-t1
+[TextureOverrideFetch]
+hash = a6666666
+PoolAlias = ref PoolItems
+PoolAlias[0:1] = ref ps-t[3:4] unless_null
+ps-t[5:6] = ref PoolItems[0:1]
+)ini"}},true);
+ e.start();
+ const auto draw=[&](uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)},{"ps-t0",Ref::game(9)},
+                    {"ps-t3",Ref::game(10)},{"ps-t4",Ref::game(11)}},{"ib"});
+  info.live=true;return e.draw(info);
+ };
+ CHECK(!draw(0xa1111111).unsupported);
+ auto read=draw(0xa2222222);
+ CHECK_EQ(read.bindings.at("ps-t3").resource,"resourcefirst");
+ CHECK(read.bindings.at("ps-t4")==Ref::game(11));
+ CHECK_EQ(var(e,"$same"),1.f);CHECK_EQ(var(e,"$size"),2.f);CHECK_EQ(var(e,"$value"),7.f);
+ CHECK_EQ(e.persistent().at("$poolitems[0]"),7.f);
+ auto copy=draw(0xa3333333);
+ CHECK_EQ(copy.bindings.at("ps-t0").resource,"resourcesecond");
+ CHECK_EQ(copy.bindings.at("ps-t1").resource,"resourcefirst");
+ CHECK_EQ(var(e,"$size"),2.f);
+ CHECK(draw(0xa4444444).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(var(e,"$value"),7.f);CHECK_EQ(var(e,"$same"),0.f);
+ CHECK_EQ(e.persistent().at("$poolitems[0]"),0.f);
+ CHECK(draw(0xa5555555).unsupported);
+ CHECK_EQ(e.pool("poolcopy","")->state.size,2u);
+ CHECK(e.resourceBindings("poolitems").count(e.pool("poolitems","")->key(1))==0);
+ const auto fetched=draw(0xa6666666);
+ CHECK(fetched.bindings.at("ps-t5")==Ref::game(10));
+ CHECK(fetched.bindings.at("ps-t6")==Ref::game(11));
+}
+
+static void nativeComputeReplay(){
+ Engine e;
+ e.load({{"",R"ini(
+[ShaderOverrideCompute]
+hash = 12345678
+if draw_type == 9 && indirect_offset == 16
+    handling = skip
+    draw = from_caller
+    draw = from_caller
+endif
+post draw = from_caller
+[ShaderOverrideUnsafe]
+hash = 87654321
+cs-u0 = null
+draw = from_caller
+)ini"}},true);
+ e.start();
+ const auto& compute=*e.listSection("ShaderOverrideCompute","");
+ CHECK(!observationCommands(compute)&&observationCommands(compute,true));
+ DrawInfo call;call.live=true;call.call={{"draw_type",9},{"indirect_offset",16}};
+ Engine::CallerReplay replay;
+ CHECK(e.observe("ShaderOverrideCompute",call,false,&replay).empty());
+ CHECK(replay.skip&&replay.count==2);
+ CHECK(e.observe("ShaderOverrideCompute",call,true,&replay).empty());
+ CHECK(!replay.skip&&replay.count==1);
+ CHECK(!e.observe("ShaderOverrideUnsafe",call,false,&replay).empty());
+}
+
+static void indirectCommands(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceArguments]
+[TextureOverrideBatch]
+hash = a1111111
+drawindexedinstancedindirect = ResourceArguments, 4
+dispatchindirect = ResourceArguments, 4
+cs-u0 = ref ResourceArguments
+dispatch = 1, 1, 1
+drawinstancedindirect = ResourceArguments, 4
+[TextureOverrideInvalid]
+hash = a2222222
+drawinstancedindirect = ResourceArguments, 6
+)ini"}},true);
+ e.start();
+ migoto::Ref buffer;buffer.kind=Ref::Buffer;buffer.buffer={11,12,0,24,4};
+ e.customResources["resourcearguments"]=buffer;
+ auto draw=drawOf({{"ib",Ref::game(0xa1111111)}},{"ib"});draw.live=true;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  const std::array<uint32_t,6> data{99,21,1,29,UINT32_MAX-1,3};
+  if(ref!=buffer||offset%4||offset/4>=data.size())return {};
+  float result;std::memcpy(&result,&data[offset/4],sizeof(result));return result;
+ };
+ const auto plan=e.draw(draw);
+ CHECK(!plan.unsupported&&plan.draws.size()==4);
+ if(plan.draws.size()==4){
+  const auto args=plan.draws[0].explicitArguments();
+  CHECK(args&&args->indexed&&args->count==21&&args->first==29&&args->baseVertex==-2&&args->firstInstance==3);
+  CHECK(plan.draws[1].kind=="dispatch"&&plan.draws[1].indirect&&plan.draws[1].indirect->words);
+  CHECK(plan.draws[3].indirect&&!plan.draws[3].indirect->words);
+ }
+ draw.bindings["ib"]=Ref::game(0xa2222222);
+ CHECK(e.draw(draw).unsupported);
+}
+
+static void sampledDescriptionRules(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $order = 0
+[TextureOverrideHash]
+hash = 11111111
+$order = $order * 10 + 1
+[TextureOverrideDescription]
+match_type = Texture2D
+match_width = 128
+match_height = >= 64
+match_array = 1
+match_mips = != 1
+match_priority = -5
+$order = $order * 10 + 2
+[TextureOverrideUnverified]
+match_type = Texture2D
+match_width = 128
+match_format = R8_TYPELESS
+$order = 99
+[TextureOverrideFormat]
+match_type = D3D11_RESOURCE_DIMENSION_TEXTURE2D
+match_format = DXGI_FORMAT_R8G8B8A8_UNORM
+match_width = >= 128
+match_height = width / 2
+match_msaa = 4
+match_bind_flags = +shader_resource -render_target
+match_priority = -6
+$order = $order * 10 + 3
+[TextureOverrideBuffer]
+match_type = buffer
+match_byte_width = 64
+match_bind_flags = 0x2 / 0x3
+match_first_index = >= 3
+$order = $order * 10 + 4
+)ini"}},true);
+ e.start();
+ auto draw=drawOf({{"ps-t0",Ref::game(0x11111111)}},{"ps-t0"});draw.live=true;
+ draw.sampledShapes["ps-t0"]={128,64,1,3};
+ e.draw(draw);CHECK_EQ(var(e,"$order"),12.f);
+ draw.sampledShapes["ps-t0"].mips=1;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),121.f);
+ draw.sampledShapes["ps-t0"].mips=3;draw.bindings.at("ps-t0").hashKnown=false;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),1212.f);
+ draw.sampledShapes["ps-t0"]={128,64,1,3,2,1,4,28,0x08,0x68};
+ e.global("$order","")->value=0;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),32.f);
+ draw.sampledShapes["ps-t0"].bindFlags=0x28;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),322.f);
+ auto indexed=drawOf({{"ib",Ref::game(0)}},{"ib"});indexed.live=true;indexed.bindings["ib"].hashKnown=false;
+ indexed.bufferShapes["ib"]={64,0,2,7};indexed.call["first_index"]=3;
+ e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
+ indexed.call.erase("first_index");
+ e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
+ Engine shape;
+ shape.load({{"",R"ini(
+[Constants]
+global $hit = 0
+[TextureOverrideStride]
+match_type = buffer
+match_usage = default
+match_cpu_access_flags = 0
+match_misc_flags = +buffer_structured -buffer_allow_raw_views
+match_stride = 16
+match_byte_width = >= 64
+filter_index = 7
+$hit = $hit + 1
+[TextureOverrideHeight]
+match_type = texture2d
+match_height = 64
+match_msaa_quality = 0
+$hit = $hit + 10
+)ini"}},true);
+ shape.start();
+ shape.draw(draw);CHECK_EQ(var(shape,"$hit"),0.f);
+ draw.sampledShapes["ps-t0"].samples=1;
+ shape.draw(draw);CHECK_EQ(var(shape,"$hit"),10.f);
+ indexed.bufferShapes["ib"].stride=16;
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),10.f);
+ auto& temp=indexed.bindings["ib"];
+ temp.kind=Ref::Buffer;temp.buffer={8,9,0,64,16,0x40};temp.bufferLease=std::make_shared<int>(4);
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),11.f);
+ temp.buffer.misc=0x20;
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),11.f);
+ temp.buffer.misc=0x40;
+ indexed.validBuffer=[](const Ref&){return false;};
+ CHECK(shape.draw(indexed).unsupported);
+ CHECK_EQ(var(shape,"$hit"),11.f);
+ Engine flags;
+ flags.load({{"",R"ini(
+[Constants]
+global $seen = 0
+[TextureOverrideIndex]
+match_bind_flags = index_buffer
+match_index_count = > 6
+$seen = $seen + 1
+[TextureOverrideView]
+match_type = texture2d
+match_height = 64
+match_bind_flags = shader_resource render_target
+$seen = $seen + 10
+)ini"}},true);
+ flags.start();
+ auto ib=drawOf({{"ib",Ref::game(0)}},{"ib"});ib.live=true;
+ ib.bufferShapes["ib"]={64,0,2,7};ib.call["index_count"]=7;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),0.f);
+ ib.bufferShapes["ib"].knownBindFlags=0x8f;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),1.f);
+ ib.bufferShapes["ib"].bindFlags=3;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),1.f);
+ flags.draw(draw);CHECK_EQ(var(flags,"$seen"),1.f);
+ draw.sampledShapes.at("ps-t0").knownBindFlags=0xe8;
+ flags.draw(draw);CHECK_EQ(var(flags,"$seen"),11.f);
+}
+
+static void explicitPointerRegions(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $open = 1
+[Present]
+if $open == 1
+    ui_input_rect = 0.1, 0.2, 0.4, 0.3
+    ui_input_rect = 0, 0, -1, 1
+endif
+)ini"}},true);
+ e.start();
+ DrawInfo present;present.presentGraphics=true;
+ {
+  DrawUndo undo;
+  const auto planned=e.planPresentPre(present,undo);
+  CHECK(!planned.unsupported&&planned.pointerRegions.size()==1);
+  if(!planned.pointerRegions.empty()){CHECK_EQ(planned.pointerRegions.front()[2],0.4f);}
+ }
+ e.global("$open","")->value=0;
+ DrawUndo undo;CHECK(e.planPresentPre(present,undo).pointerRegions.empty());
+}
+
 int main(){
- expressions();namespaces();conditions();prePost();timing();keys();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();menu2dCapture();
+ sharedOverridesAndRandom();
+ namedPresets();
+ resourcePools();
+ poolAliasesAndRanges();
+ nativeComputeReplay();
+ indirectCommands();
+ sampledDescriptionRules();
+ explicitPointerRegions();
+ publicTextOwnership();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();menu2dCapture();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

@@ -13,6 +13,7 @@ class MorphRun {
  struct Context final : migoto::Context {
   float keywordValue(const migoto::Keyword&) override {throw std::runtime_error("形变不支持上下文关键词");}
   float slotFilter(const std::string&) override {throw std::runtime_error("形变不支持槽位过滤");}
+  float resourceProperty(const std::string&,migoto::ResourceProperty) override {throw std::runtime_error("形变不支持资源属性");}
   float param(int,char) override {throw std::runtime_error("形变缺少参数绑定");}
   float randomValue(float) override {throw std::runtime_error("形变不支持随机操作数");}
  } ctx;

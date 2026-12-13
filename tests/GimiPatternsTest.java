@@ -52,6 +52,16 @@ public class GimiPatternsTest {
   File src=mod(base,"modToggle",toggle);File out=new File(base,"out/toggle");ModelConverter.convert(src,bones,out,10000107,new ModelConverter.Options().mapping(MAP).variants(true),dec,new StringBuilder());
   ModelManifest m=ModelManifest.read(out);if(!m.vars.toString().equals("{$swapvar=[0, 1]}")||!m.defaults.toString().equals("{$swapvar=0}")||!m.combos.isEmpty())throw new AssertionError("toggle variants="+m.vars+" "+m.defaults);
   if(Fixtures.draws(out,0,Fixtures.set("$swapvar",0)).size()!=2||Fixtures.draws(out,0,Fixtures.set("$swapvar",1)).size()!=1)throw new AssertionError("toggle hides the head with $swapvar=1");
+  String effects=ini("","",
+      "ResourceActiveMask = ref ResourceEffectMask\nps-t69 = ref ResourceActiveMask\nps-t70 = ResourceOutline\n","namespace = TestEffects\n")+
+      "\n[ResourceActiveMask]\n[ResourceEffectMask]\nfilename = Effects.dds\n[ResourceOutline]\nfilename = Outline.dds\n";
+  File fx=mod(base,"modShaderEffects",effects);put(fx,"Effects.dds",new byte[128]);put(fx,"Outline.dds",new byte[128]);
+  File converted=new File(base,"out/shaderEffects");
+  ModelConverter.convert(fx,bones,converted,10000107,new ModelConverter.Options().mapping(MAP),dec,new StringBuilder());
+  Map<String,Object> fxManifest=Fixtures.manifest(converted);
+  Map<String,Object> effectAssets=Json.obj(fxManifest.get("shaderTextures"),"shaderTextures");
+  if(!effectAssets.keySet().equals(new HashSet<>(Arrays.asList("69:resource\\testeffects\\effectmask:flip","70:resource\\testeffects\\outline:flip")))||
+     !fxManifest.containsKey("logic"))throw new AssertionError("shader effect assets "+effectAssets.keySet());
   System.out.println("GIMI patterns: PASS (external CommandList, $active, uninitialised globals, namespace line, null texture slot, hash-based renderer, 17 globals, toggle variants)");
  }
  static String varDecls(int n){StringBuilder s=new StringBuilder();for(int i=0;i<n;i++)s.append("global $v").append(i).append(" = 0\n");return s.toString();}

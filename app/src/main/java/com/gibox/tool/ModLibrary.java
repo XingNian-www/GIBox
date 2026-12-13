@@ -1,8 +1,15 @@
 package com.gibox.tool;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.*;
 
@@ -91,12 +98,16 @@ public final class ModLibrary {
     /** Find the geometry INI even when a PC package includes help/menu and face-texture sidecars. */
     static File modRoot(File dir) { return mainIni(dir).getParentFile(); }
     /** The INI that is converted: the scheme stored in modelswap.txt ("ini"), else the only model INI. */
-    static File mainIni(File mod) { File loading=LoadingImages.ini(mod);return loading!=null?loading:ModConfig.find(mod, overrides(mod).get("ini")); }
+    static File otherImageIni(File mod) { File loading=LoadingImages.ini(mod);return loading!=null?loading:LoadingImages.Profile.ini(mod); }
+    static File mainIni(File mod) { File image=otherImageIni(mod);return image!=null?image:ModConfig.find(mod, overrides(mod).get("ini")); }
     static File ini(File mod) { return ModConfig.mainIni(mod); }
     /** Alternative model INIs of a package, as paths relative to the mod folder; one entry or none: nothing to choose. */
     static List<String> schemes(File mod) { List<String> out = new ArrayList<>(); for (File f : ModConfig.schemeInis(mod)) out.add(ModConfig.relative(mod, f)); return out; }
     /** A package is usable when it has one model INI, several to choose from, or a single INI (its own error later). */
-    static void check(File dir) { if(LoadingImages.ini(dir)!=null)return;if (ModConfig.geometryInis(dir).size() <= 1) ModConfig.find(dir); }
+    static void check(File dir) {
+        if(otherImageIni(dir)!=null||GliderMod.ini(dir)!=null)return;
+        Json.check(!ModConfig.allInis(dir).isEmpty(),"找不到 MOD 的 INI 文件");
+    }
 
     /** Content signature: relative path, size and mtime of every file. Stored in model.json "source". */
     public static String signature(File mod) throws Exception {
@@ -105,17 +116,53 @@ public final class ModLibrary {
         for (File f : files) md.update((f.getPath().substring(base.length()) + "|" + f.length() + "|" + f.lastModified() + "\n").getBytes(StandardCharsets.UTF_8));
         StringBuilder s = new StringBuilder(); for (byte b : md.digest()) s.append(String.format("%02x", b)); return s.toString();
     }
-    /** Signature without modification times (relative path and size of every file): the same mod imported twice, as
-     *  the per-game Mods folders before 0.7.101 held it, has the same content key. */
+    /** Complete, modification-time-independent identity for a destructive migration comparison. */
     public static String contentKey(File mod) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-1"); List<File> files = new ArrayList<>(); walk(mod, files, 0);
-        files.sort(Comparator.comparing(File::getPath)); String base = mod.getPath();
-        for (File f : files) md.update((f.getPath().substring(base.length()).replace('\\', '/') + "|" + f.length() + "\n").getBytes(StandardCharsets.UTF_8));
+        Path root = mod.toPath();
+        Map<Path, BasicFileAttributes> before = migrationFiles(root);
+        MessageDigest md = MessageDigest.getInstance("SHA-256"), content = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[65536];
+        ByteBuffer length = ByteBuffer.allocate(Integer.BYTES);
+        for (Path file : before.keySet()) {
+            byte[] relative = root.relativize(file).toString().getBytes(StandardCharsets.UTF_8);
+            md.update(length.putInt(0, relative.length).array());
+            md.update(relative);
+            long bytes = 0;
+            try (java.io.InputStream in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    content.update(buffer, 0, read);
+                    bytes += read;
+                }
+            }
+            if (bytes != before.get(file).size()) throw new IOException("核对期间文件发生变化：" + file);
+            md.update(content.digest());
+        }
+        Map<Path, BasicFileAttributes> after = migrationFiles(root);
+        if (!before.keySet().equals(after.keySet())) throw new IOException("核对期间文件集合发生变化：" + mod);
+        for (Map.Entry<Path, BasicFileAttributes> entry : before.entrySet()) {
+            BasicFileAttributes a = entry.getValue(), b = after.get(entry.getKey());
+            if (a.size() != b.size() || !a.lastModifiedTime().equals(b.lastModifiedTime()) || !Objects.equals(a.fileKey(), b.fileKey())) {
+                throw new IOException("核对期间文件发生变化：" + entry.getKey());
+            }
+        }
         StringBuilder s = new StringBuilder(); for (byte b : md.digest()) s.append(String.format("%02x", b)); return s.toString();
+    }
+    private static Map<Path, BasicFileAttributes> migrationFiles(Path root) throws IOException {
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("无法读取 MOD 目录：" + root);
+        Map<Path, BasicFileAttributes> files = new TreeMap<>();
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes info) throws IOException {
+                if (!info.isRegularFile()) throw new IOException("无法确认文件内容：" + file);
+                if(!file.equals(root.resolve(ModTargets.FILE)))files.put(file, info);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return files;
     }
     private static void walk(File d, List<File> out, int depth) {
         File[] a = d.listFiles(); if (a == null || depth > 8) return;
-        for (File f : a) { if (f.isDirectory()) walk(f, out, depth + 1); else if (out.size() < 5000 && !f.getName().equals("modelswap.txt") && !f.getName().equals(".gibox.tmp")) out.add(f); }
+        for (File f : a) { if (f.isDirectory()) walk(f, out, depth + 1); else if (out.size() < 5000 && !f.getName().equals("modelswap.txt") && !f.getName().equals(".gibox.tmp") && !f.getName().equals(ModTargets.FILE)) out.add(f); }
     }
     static String modelName(String folder) {
         String n = folder.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", "_").trim(); while (n.startsWith(".")) n = n.substring(1);

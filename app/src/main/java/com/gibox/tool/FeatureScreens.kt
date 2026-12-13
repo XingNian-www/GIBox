@@ -121,7 +121,7 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
         val values = remember(state.game, revision) {
-            listOf(state.hideUid(), state.npcModels(), state.synthesisButton(), state.cameraFade() == "disabled")
+            listOf(state.hideUid(), state.synthesisButton(), state.cameraFade() == "disabled")
         }
         val fit = remember(state.game, revision) { state.loadingFit() }
         val inGameKb = remember(state.game, revision) { state.inGameKeyboard() }
@@ -143,11 +143,9 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
             Divider()
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
-            ToggleRow("角色 MOD 同时替换对应 NPC", values[1], modifier = focusRow("角色 MOD 同时替换对应 NPC", target), change = state::setNpcModels)
+            ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
             Divider()
-            ToggleRow("随身合成台", values[2], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
-            Divider()
-            ToggleRow("取消角色渐隐", values[3], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
+            ToggleRow("取消角色渐隐", values[2], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
             Divider()
             ChoiceRow("加载图片比例", fit, Control.LOADING_FITS.zip(Control.LOADING_FIT_LABELS),
                 modifier = focusRow("加载图片比例", target), change = state::setLoadingFit)
@@ -194,6 +192,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("关于界面设置", showNext = true, click = { state.open(Screen.AboutSettings) })
             Divider()
             ActionRow("调试", showNext = true, click = { state.open(Screen.Debug) })
+            Divider()
+            ActionRow("在游戏中打开 GIMI 指南", "运行游戏并启用 MOD 后使用", click = state::openGimiGuide)
         }
     }
 }
@@ -201,27 +201,11 @@ internal fun SettingsScreen(state: AppState, target: String?) {
 @Composable
 internal fun DebugScreen(state: AppState, target: String?) {
     PreferencePage("调试", state::back) {
+        ClientRow(state, showIcon = false)
         val revision = state.revision
-        val strategy = remember(state.game, revision) { state.textureMods("strategy", "auto") }
-        val lod = remember(state.game, revision) { state.textureMods("lod", "full") }
-        val animation = remember(state.game, revision) { state.experimentInt("animationMode").toString() }
-        val lodPin = remember(state.game, revision) { state.lodPin() }
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
         Group {
-            ChoiceRow("替换方式", strategy, listOf("auto" to "自动（默认）", "diagnose" to "只检查，不替换",
-                "direct" to "直接改游戏材质", "clone" to "复制材质再改"),
-                "其他方式用于对比排查，切换前会先还原", modifier = focusRow("替换方式", target)) { state.setTextureMods("strategy", it) }
-            Divider()
-            ChoiceRow("远处的简化模型", lod, listOf("full" to "只换完整模型", "migrate" to "简化模型也换"),
-                "只替换核对一致的简化模型", modifier = focusRow("远处的简化模型", target)) { state.setTextureMods("lod", it) }
-            Divider()
-            ToggleRow("被替换的角色不保持完整模型", !lodPin, "允许游戏正常切换模型精度",
-                modifier = focusRow("被替换的角色不保持完整模型", target)) { state.setLodPin(!it) }
-            Divider()
-            ChoiceRow("动画播放方式", animation, listOf("0" to "缓存帧网格", "1" to "动态网格", "2" to "暂停（初始帧）"),
-                "切换后自动重建，只影响带动画的 MOD", modifier = focusRow("动画播放方式", target)) { state.setExperiment("animationMode", it.toInt()) }
-            Divider()
             ToggleRow("不使用 3DMigoto 转换", skip3dm, "开启后使用内置转换器。应用到已有 MOD 需重新转换",
                 modifier = focusRow("不使用 3DMigoto 转换", target)) { state.setExperiment("skip3dmConversion", it) }
             Divider()

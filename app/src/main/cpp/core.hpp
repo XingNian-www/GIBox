@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -39,7 +40,24 @@ struct Part {std::string name,group;unsigned material,bones;};
 struct Material {std::string name;unsigned slot;};
 struct Skin {Bytes data;std::set<unsigned> used;};
 struct Submesh {unsigned start,count;};
-struct Texture {unsigned w,h;Bytes pixels;};
+enum class TextureColor : unsigned {Role,Linear,Srgb};
+enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7,Astc4x4,Astc6x6};
+enum class TextureUse : unsigned {Color,Normal,Exact,Ui};
+struct Texture {
+ unsigned w,h;Bytes pixels;unsigned mips=1;TextureColor color=TextureColor::Role;
+ TextureStorage storage=TextureStorage::Rgba8;
+ bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
+};
+inline unsigned textureMipCount(unsigned w,unsigned h){unsigned n=0;for(auto side=std::max(w,h);side;side>>=1)++n;return n;}
+inline uint64_t textureLevelBytes(unsigned w,unsigned h,TextureStorage storage){
+ if(storage==TextureStorage::Rgba8)return 4ull*w*h;
+ const unsigned blockBytes=storage==TextureStorage::BC1||storage==TextureStorage::BC4?8:16;
+ const unsigned side=storage==TextureStorage::Astc6x6?6:4;
+ return uint64_t((w+side-1)/side)*((h+side-1)/side)*blockBytes;
+}
+inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips,TextureStorage storage=TextureStorage::Rgba8){uint64_t bytes=0;
+ for(unsigned level=0;level<mips;level++){bytes+=textureLevelBytes(w,h,storage);w=std::max(w/2,1u);h=std::max(h/2,1u);}return bytes;
+}
 // Halved with a 2x2 box filter (edge pixels averaged with what exists) until neither side exceeds maxSide: exactly what
 // the converter and the texture-only import do in Java (ModelConverter.texture, TextureMod, 1024). Done here, in native
 // memory, a 4096x8192 texture never reaches the App's Java heap as 128 MiB of RGBA.
@@ -76,7 +94,14 @@ inline Texture resizeTexture(Texture t,unsigned maxSide){
  return Texture{tw,th,std::move(out)};}
 // Rows in the other order. model.bin keeps textures with rows bottom to top, for the converter's meshes (whose UVs it
 // flips, 1 - v); a texture put on one of the game's own meshes (its UVs untouched) needs the PC rows back.
-inline void flipRows(Texture& t){size_t row=size_t(t.w)*4;if(!row||t.pixels.size()!=row*t.h)return;for(unsigned i=0,j=t.h?t.h-1:0;i<j;i++,j--)std::swap_ranges(t.pixels.begin()+long(i*row),t.pixels.begin()+long((i+1)*row),t.pixels.begin()+long(j*row));}
+inline void flipRows(Texture& t){if(!t.w||!t.h||t.pixels.size()!=textureBytes(t.w,t.h,t.mips))return;
+ size_t offset=0;unsigned w=t.w,h=t.h;
+ for(unsigned level=0;level<t.mips;level++){
+  const size_t row=size_t(w)*4;
+  for(unsigned i=0;i<h/2;i++)std::swap_ranges(t.pixels.data()+offset+i*row,t.pixels.data()+offset+(i+1)*row,t.pixels.data()+offset+(h-1-i)*row);
+  offset+=row*h;w=std::max(w/2,1u);h=std::max(h/2,1u);
+ }
+}
 // ---------------------------------------------------------------- bones
 // Source bones (the model's skeleton) to the bones of the renderer it goes on. Each bone the weights use is matched by
 //  1. its exact name, when that name is on one target bone;
@@ -124,6 +149,11 @@ inline void remap(Skin& s,const std::vector<int>& map){
   float sum=0;for(int k=0;k<n;k++)sum+=slot[k].first;
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
+std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
+std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
+Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role);
+std::optional<Texture> packBlockDds(const Bytes& b);
+void buildTextureMips(Texture& texture,bool roleLinear);
 
 // Identity of an original Mesh asset, readable without CPU vertex data:
 // asset name, vertex count (shared+0x74), submesh count (shared+0xc0), bindpose count (shared+0xe0).

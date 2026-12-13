@@ -59,11 +59,14 @@ public class GameMenuTest {
         write(ini,"[Constants]\nglobal persist $coat = 1\nglobal $style = 0\nglobal $timer = 0\n"
             +"[KeyMouse]\nkey = VK_LBUTTON\nrun = CommandListClick\n[CommandListClick]\nrun = CommandListNested\n"
             +"[CommandListNested]\n$coat = 1 - $coat\n$style = $style + 1\nif $style > 2\n$style = 0\nendif\n"
-            +"[CommandListOther]\n$timer = 1 - $timer\n");
+            +"[CommandListOther]\n$timer = 1 - $timer\n"
+            +"[TextureOverrideCoat]\nif $coat\ndrawindexed = 3,0,0\nendif\n");
         ModelConverter.Ini config=new ModelConverter.Ini(root.toFile(),ini.toFile());
         check(config.choices.get("$coat").equals(new TreeSet<>(Arrays.asList(0,1))));
         check(config.choices.get("$style").equals(new TreeSet<>(Arrays.asList(0,1,2))));
         check(config.choices.get("$timer").size()==1);
+        // Live Vulkan projection needs the same draw control, without exporting UI-only state.
+        check(ModelConverter.menuControls(config).equals(Collections.singletonList("$coat")));
         System.out.println("Game menu PASS: touch mapping, nested toggles, bounded cycles, native frame, bounds, hit/miss, right click, bundles, keyboard refresh, fractional controls");
     }
 }

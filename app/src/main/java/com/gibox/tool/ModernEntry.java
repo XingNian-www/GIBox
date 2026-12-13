@@ -57,6 +57,7 @@ public final class ModernEntry extends XposedModule {
                 Activity activity = (Activity) chain.getThisObject();
                 if (Control.supported(activity.getPackageName())) {
                     Loader.install(activity, apk, log);
+                    GameInput.install(activity);
                     InGameKeyboard.onActivityResumed(activity);
                 }
                 return result;

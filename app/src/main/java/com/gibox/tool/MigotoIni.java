@@ -112,7 +112,7 @@ final class MigotoIni {
                 String id=lower(full);
                 current=sections.get(id);
                 if (current==null) {
-                    current=new Section(local,full,scoped?ns:"",scoped?path:"");
+                    current=new Section(local,full,scoped?ns:"",path);
                     sections.put(id,current);
                 } else if (ns.isEmpty() || scoped) {
                     ignored.add(local); warn(path,"段重复：["+full+"]"); current=null; continue;

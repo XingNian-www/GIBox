@@ -48,7 +48,7 @@ inline bool namespacedSection(const std::string& section,const std::string& ns,s
  size_t n=std::string(p).size();out=std::string(p)+"\\"+ns+"\\"+section.substr(n);return true;}
 inline std::string namespacedVar(const std::string& lowName,const std::string& ns){return "$\\"+lower(ns)+"\\"+lowName.substr(1);}
 
-struct IniFile {std::string path,text;};   // path: relative to the 3DMigoto folder, e.g. "Mods\\Traveler\\Anim.ini"; "" for d3dx.ini
+struct IniFile {std::string path,text;bool library=false,texFxLifecycle=false;};   // "" denotes d3dx.ini
 
 // All sections of all files. Lookup is case-insensitive (3DMigoto lowercases section ids for lookups).
 struct IniSet {
@@ -69,7 +69,7 @@ struct IniSet {
     // taken only the first time (GetPrivateProfileString behaviour).
     bool namespaced=!ns.empty()&&namespacedSection(name,ns,full),appendable=!ns.empty()&&!namespaced;std::string key=lower(full);auto it=sections.find(key);
     if(it!=sections.end()&&!appendable){warn(path,"段重复：["+full+"]");current=nullptr;continue;}
-    if(it==sections.end()){Section s;s.name=full;if(namespaced){s.ns=ns;s.path=path;}it=sections.emplace(key,s).first;order.push_back(key);}
+    if(it==sections.end()){Section s;s.name=full;s.path=path;if(namespaced){s.ns=ns;}it=sections.emplace(key,s).first;order.push_back(key);}
     current=&it->second;
     if(!isCommandListSection(name)&&!inList(name,regularSections()))warn(path,"未知的段类型：["+name+"]");
     noEquals=isCommandListSection(name)||istarts(name,"ShaderRegex")||lower(name)=="profile";continue;}

@@ -2,16 +2,34 @@
 #include "json.hpp"
 #include "logfmt.hpp"
 #include "logic_import.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <jni.h>
 #include <link.h>
 #include <iterator>
 #include <thread>
+#include <unistd.h>
 #include "dobby.h"
 #include "vk_capture.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "ui_input.hpp"
+
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIEnv*,jclass,jint code,jboolean down){
+ ms::uiInput().key(unsigned(code),down==JNI_TRUE);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(
+ JNIEnv*,jclass,jint width,jint height,jint dpi,jint left,jint top,jint right,jint bottom){
+ const auto pixels=[](jint value){return unsigned(std::max(0,value));};
+ ms::uiInput().window(pixels(width),pixels(height),pixels(dpi),{pixels(left),pixels(top),pixels(right),pixels(bottom)});
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
+                                                                                  jboolean mouse,jboolean visible,jboolean requireHit){
+ return ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE,requireHit==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputReset(JNIEnv*,jclass){ms::uiInput().reset();}
 
 namespace {
 std::atomic<bool> started{false};std::unique_ptr<ms::Runtime> runtime;
@@ -21,29 +39,6 @@ uint64_t now(){return std::chrono::duration_cast<std::chrono::milliseconds>(std:
 void onTick(void*,DobbyRegisterContext*){
  if(auto* p=published.load(std::memory_order_acquire))p->tick(now());
 }
-// The game's async model hand-off (abi::receive): attach before its own callback, check after (Runtime::spawned).
-using ReceiveFn=void(*)(uintptr_t,uint64_t,bool,uint32_t,uintptr_t,uintptr_t);
-ReceiveFn receiveOriginal=nullptr;
-void onReceive(uintptr_t self,uint64_t key,bool ok,uint32_t handle,uintptr_t asset,uintptr_t method){
- auto* p=published.load(std::memory_order_acquire);const bool handled=p&&ok&&asset;
- if(handled)p->spawned(asset);
- receiveOriginal(self,key,ok,handle,asset,method);
- if(handled)p->spawnedAfter();
-}
-// The game's own mesh + bone binding: the mesh argument is swapped before the original runs (Runtime::bindMesh). Up to
-// eight integer arguments and x0 are passed through untouched; neither entry takes floating-point arguments.
-using BindFn=uint64_t(*)(uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
-BindFn lodBindOriginal=nullptr,meshBonesOriginal=nullptr;
-uint64_t onLodBind(uintptr_t loader,uintptr_t mesh,uintptr_t renderer,uintptr_t a3,uintptr_t a4,uintptr_t a5,uintptr_t a6,uintptr_t a7){
- if(auto* p=published.load(std::memory_order_acquire))mesh=p->bindMesh(renderer,mesh);
- auto result=lodBindOriginal(loader,mesh,renderer,a3,a4,a5,a6,a7);
- if(auto* p=published.load(std::memory_order_acquire))p->meshBound(renderer);
- return result;}
-uint64_t onMeshBones(uintptr_t renderer,uintptr_t mesh,uintptr_t hashes,uintptr_t bones,uintptr_t a4,uintptr_t a5,uintptr_t a6,uintptr_t a7){
- if(auto* p=published.load(std::memory_order_acquire))mesh=p->bindMesh(renderer,mesh);
- auto result=meshBonesOriginal(renderer,mesh,hashes,bones,a4,a5,a6,a7);
- if(auto* p=published.load(std::memory_order_acquire))p->meshBound(renderer);
- return result;}
 // UID hiding (uid_hide.hpp): Text.set_text runs, then a Text that now shows a UID label is switched off; a Text laid
 // out with one draws nothing. Neither changes the string; ms::uid::on is the live switch.
 using TextSetFn=void(*)(uintptr_t,uintptr_t,uintptr_t);using PopulateFn=void(*)(uintptr_t,uintptr_t,uintptr_t);
@@ -69,13 +64,6 @@ void onSynthesisClick(uintptr_t event,uintptr_t method){
 void onSynthesisFrame(void*,DobbyRegisterContext* ctx){
  if(auto* p=published.load(std::memory_order_acquire))p->synthesisFrame(ctx->general.regs.x0,now());
 }
-using LoadingFrameFn=void(*)(uintptr_t);LoadingFrameFn loadingRenderOriginal=nullptr;
-void onLoadingRender(uintptr_t method){if(auto* p=published.load(std::memory_order_acquire))p->loadingFrame();loadingRenderOriginal(method);}
-UiLifeFn loadingStartOriginal=nullptr,loadingDestroyOriginal=nullptr,imageEnableOriginal=nullptr,imageDisableOriginal=nullptr;
-void onLoadingStart(uintptr_t self,uintptr_t method){loadingStartOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))if(self)p->loadingCanvas(self,ms::load<uintptr_t>(self+0x28));}
-void onLoadingDestroy(uintptr_t self,uintptr_t method){if(auto* p=published.load(std::memory_order_acquire))p->loadingDestroyed(self);loadingDestroyOriginal(self,method);}
-void onImageEnable(uintptr_t self,uintptr_t method){imageEnableOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))p->loadingImage(self,true);}
-void onImageDisable(uintptr_t self,uintptr_t method){imageDisableOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))p->loadingImage(self,false);}
 // The recorded entry bytes (7.1) against this build's: equal, except the immediates that move with the code's address
 // (ADRP / ADR pages, B / BL / conditional branch offsets, literal loads, and the low 12 bits of a load / store / add
 // off a register other than SP: an ADRP's page offset). 7.2's get_gameObject and resource receiver differ only there.
@@ -115,16 +103,94 @@ void bootLog(const std::string& pkg,const std::string& state,const std::string& 
  std::filesystem::create_directories(dir);ms::appendLog(dir,ms::logLine("bootstrap",level,detail.empty()?state:state+' '+detail));}catch(const std::exception&){}}
 void bootStatus(const std::string& pkg,const std::string& state,const std::string& detail){auto dir=sharedDir(pkg);try{std::filesystem::create_directories(dir);auto s="{\"state\":"+ms::quote(state)+",\"detail\":"+ms::quote(detail)+",\"characterId\":0,\"model\":\"\"}";ms::write(dir+"/status.json.tmp",s);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");}catch(const std::exception&){}bootLog(pkg,state,detail);}
 }
+extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLibrarySymbols(JNIEnv* env,jclass,jstring shared,jstring converted){
+ try{
+  const auto result=ms::vkhook::missingPublicLibraries(jstringValue(env,shared),jstringValue(env,converted));
+  return env->NewStringUTF(result.c_str());
+ }catch(const std::exception& error){if(!env->ExceptionCheck()){exception(env,error);}return nullptr;}
+}
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData){try{
  auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;
- // The index-buffer hashes (vk_capture.hpp) hook the Vulkan loader now, before the game makes its device; only when
- // control.json textureMods.hashMode (or the older ibHash / capture switches) is on at this start (a change takes a restart).
- {auto mode=ms::vkcap::Mode::Off;try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
-   if(t.type==ms::Json::Object){auto flag=[&](const char* k){return t.at(k).type==ms::Json::Bool&&t.at(k).boolean;};
-    mode=ms::vkcap::modeFrom(t.at("hashMode").type==ms::Json::String?t.at("hashMode").string:std::string(),flag("ibHash"),flag("capture"));}}catch(const std::exception&){}
-  if(mode!=ms::vkcap::Mode::Off){ms::vkcap::tracker().allForms=mode==ms::vkcap::Mode::Full;std::string detail;bool ok=false;try{ok=ms::vkhook::install(detail);}catch(const std::exception& e){detail=e.what();}
-   bootLog(pkg,ok?"vulkan-capture":"vulkan-capture-disabled",ok?"已安装："+detail+"（只读索引缓冲 hash，模式 "+ms::vkcap::modeName(mode)+(mode==ms::vkcap::Mode::Full?"，每次上传计算全部 12 种":"，每次上传只按原样计算一次")+"）":detail);}}
- std::thread([pkg,priv,icon=std::move(icon)]() mutable{try{bootStatus(pkg,"waiting","等待 libyuanshen.so");Image image;for(unsigned n=0;n<480&&!image.base;n++){dl_iterate_phdr(findImage,&image);if(!image.base)std::this_thread::sleep_for(std::chrono::milliseconds(500));}ms::require(image.base!=0,"等待 libyuanshen.so 加载超时");
+ bool vulkanInstalled=false;
+ {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
+  std::string loadingFit;std::vector<std::string> compatibility;
+  auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false;
+  auto install=[&](){
+   try{installed=ms::vkhook::install(detail);}catch(const std::exception& e){detail=e.what();}
+  };
+  try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
+   if(t.type==ms::Json::Object||t.type==ms::Json::Null){auto flag=[&](const char* k){return t.at(k).type==ms::Json::Bool&&t.at(k).boolean;};
+    mode=ms::vkcap::modeFrom(t.at("hashMode").type==ms::Json::String?t.at("hashMode").string:std::string(),flag("ibHash"),flag("capture"));
+    master=c.at("enabled").type==ms::Json::Bool&&c.at("enabled").boolean;
+    loadingFit=c.at("loadingFit").string;
+    for(const auto& m:c.at("selected").array)if(m.type==ms::Json::String)selected.push_back(m.string);
+    const auto models=sharedDir(pkg)+"/models/";
+    sharedSkins=std::any_of(selected.begin(),selected.end(),[&](const auto& name){
+     return !name.empty()&&name!="."&&name!=".."&&name.find_first_of("/\\")==name.npos&&
+      (access((models+name+"/model.json").c_str(),R_OK)==0||access((models+name+"/bundle.json").c_str(),R_OK)==0);
+    });
+    tracker.renderTextures=std::any_of(selected.begin(),selected.end(),[&](const auto& name){
+     if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos)return false;
+     const auto dir=models+name+"/";
+     return access((dir+"texture.json").c_str(),R_OK)==0||access((dir+"profile.json").c_str(),R_OK)==0||access((dir+"loading.json").c_str(),R_OK)==0;
+    });
+    tracker.allForms=mode==ms::vkcap::Mode::Full;tracker.probeOnly=mode==ms::vkcap::Mode::Off;
+    tracker.inspectResources=mode>=ms::vkcap::Mode::Collect;
+    tracker.inspectShaders=mode==ms::vkcap::Mode::Full;
+    for(const auto& m:t.at("vulkanSkinCompatibility").array){if(m.type==ms::Json::String){compatibility.push_back(m.string);}}
+    ms::vkcap::SkinChoices choices;
+    for(const auto& model:c.at("variables").object)for(const auto& var:model.second.object)
+     if(var.second.type==ms::Json::Number&&std::abs(var.second.number)<=1000000&&var.second.number==std::floor(var.second.number))
+      choices[model.first][var.first]=int(var.second.number);
+    tracker.setSkinChoices(choices,ms::vkcap::skinChoiceEditsOf(c));
+    paimonTint=flag("vulkanPaimonTint");
+    const auto& skin=t.at("vulkanPaimonModel");skinned=skin.type==ms::Json::String&&!skin.string.empty();
+    const auto& preset=skinned?skin:t.at("vulkanPaimonTextures");
+    if(!sharedSkins&&!tracker.renderTextures&&preset.type==ms::Json::String&&!preset.string.empty()){
+     const auto& name=preset.string;
+     if(name.size()<=128&&name!="."&&name!=".."&&name.find_first_of("/\\")==name.npos){
+      try{ms::vkhook::preparePaimonTextures(sharedDir(pkg)+"/models/"+name,skinned);paimonTextureMod=name;}
+      catch(const std::exception& e){paimonTint=false;bootLog(pkg,"vulkan-texture-disabled",e.what());}
+     }else{paimonTint=false;bootLog(pkg,"vulkan-texture-disabled","派蒙贴图 MOD 目录无效");}
+    }
+    if(!sharedSkins&&(paimonTint||!paimonTextureMod.empty()))probes.push_back(ms::vkcap::paimonBodyHash);
+    size_t invalid=0;
+    auto add=[&](const ms::Json& value){auto hash=value.type==ms::Json::String?ms::vkcap::drawHash(value.string):std::nullopt;
+     if(!hash){++invalid;return;}if(std::find(probes.begin(),probes.end(),*hash)!=probes.end())return;
+     probes.push_back(*hash);};
+    const auto& single=t.at("vulkanDrawHash");if(single.type!=ms::Json::Null)add(single);
+    const auto& list=t.at("vulkanDrawHashes");
+    if(list.type==ms::Json::Array){for(const auto& value:list.array)add(value);}else if(list.type!=ms::Json::Null){++invalid;}
+    if(invalid)bootLog(pkg,"vulkan-draw-config-warning","忽略无效哈希或配置 "+std::to_string(invalid)+" 项");
+   }}catch(const std::exception&){}
+  const bool presetOnly=!sharedSkins&&!tracker.renderTextures&&(paimonTint||!paimonTextureMod.empty());
+  if(presetOnly){
+   tracker.tintHooks=true;tracker.paimonTextureMod=paimonTextureMod;
+   tracker.skinnedModel=skinned&&!paimonTextureMod.empty();
+   tracker.setDrawHashes(probes);
+   tracker.setPaimonReplacement(master,paimonTint,paimonTextureMod);
+   install();
+  }else{
+   tracker.hotReload=true;tracker.allSkins=true;tracker.skinnedModel=true;tracker.renderTextures=true;tracker.tintHooks=true;
+   tracker.routesReady.store(false,std::memory_order_relaxed);
+   tracker.probeOnly=mode==ms::vkcap::Mode::Off;
+   tracker.setDrawHashes(probes);
+   ms::vkhook::configureVulkanProbes(probes);
+   install();
+   tracker.perf.enabled.store(installed,std::memory_order_relaxed);
+   if(installed)try{
+    ms::vkhook::stageVulkanRegistry(sharedDir(pkg),selected,compatibility);
+    for(const auto& note:ms::vkhook::publishVulkanRegistry(master,selected,compatibility,loadingFit)){
+     const auto split=note.find(' ');bootLog(pkg,note.substr(0,split),note.substr(split+1));
+    }
+   }catch(const std::exception& e){bootLog(pkg,"vulkan-reload-error",e.what());}
+  }
+  bootLog(pkg,installed?"vulkan-capture":"vulkan-capture-disabled",installed?"已安装："+detail+"（索引采集模式 "+ms::vkcap::modeName(mode)+"）":detail);
+  vulkanInstalled=installed;
+ }
+ if(vulkanInstalled){std::thread(ms::runVulkanControl,sharedDir(pkg)).detach();}
+ else{std::error_code ec;std::filesystem::remove(sharedDir(pkg)+"/vulkan-status.json",ec);}
+ std::thread([pkg,priv,vulkanInstalled,icon=std::move(icon)]() mutable{try{bootStatus(pkg,"waiting","等待 libyuanshen.so");Image image;for(unsigned n=0;n<480&&!image.base;n++){dl_iterate_phdr(findImage,&image);if(!image.base)std::this_thread::sleep_for(std::chrono::milliseconds(500));}ms::require(image.base!=0,"等待 libyuanshen.so 加载超时");
  auto actual=ms::loadedBuildId(image.base,image.ph,image.count,sizeof(ElfW(Phdr)));if(!ms::abi::select(actual)){bootStatus(pkg,"buildid-mismatch","实际 Build ID："+actual);return;}
  // UID hiding: hooked only when "hideUid" is on at this start. Each address must be inside an executable segment and
  // start a function body (not a B to elsewhere: hooking a 4-byte wrapper would write over the next method).
@@ -143,7 +209,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  if(*ms::abi::pendingRequired){bootStatus(pkg,"offsets-pending",std::string("此版本还缺偏移：")+ms::abi::pendingRequired);return;}
  ms::Engine engine(image.base);
  bool hasSynthesisIcon=!icon.pixels.empty();
- auto rt=std::make_unique<ms::Runtime>(std::move(engine),pkg,priv,"/storage/emulated/0/Android/media",true,std::move(icon));
+ auto rt=std::make_unique<ms::Runtime>(std::move(engine),pkg,priv,"/storage/emulated/0/Android/media",true,std::move(icon),vulkanInstalled);
  // Publish before Dobby makes Tick executable through its trampoline.
  runtime=std::move(rt);published.store(runtime.get(),std::memory_order_release);
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);
@@ -162,26 +228,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
   else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::synthesisClick)),reinterpret_cast<dobby_dummy_func_t>(onSynthesisClick),reinterpret_cast<dobby_dummy_func_t*>(&synthesisClickOriginal))!=0||!synthesisClickOriginal)bootLog(pkg,"synthesis-disabled","合成台点击挂钩失败");
   else if(DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::synthesisHudFrame)),onSynthesisFrame)!=0)bootLog(pkg,"synthesis-disabled","合成台界面挂钩失败");
  }
- // Loading backgrounds: only this build's verified entries; the tiny get_bgImg getter is not patched.
- if(ms::abi::at(ms::abi::loadingStart)<ms::abi::notFound){
-  struct UiHook{ms::abi::Offset offset;UiLifeFn replacement;UiLifeFn* original;};
-  bool installed=true;size_t hookIndex=0;for(const auto& h:{UiHook{ms::abi::loadingStart,onLoadingStart,&loadingStartOriginal},UiHook{ms::abi::loadingDestroy,onLoadingDestroy,&loadingDestroyOriginal},UiHook{ms::abi::imageEnable,onImageEnable,&imageEnableOriginal},UiHook{ms::abi::imageDisable,onImageDisable,&imageDisableOriginal}}){
-   if(!codeMatches(image.base,ms::abi::loadingChecks[hookIndex++])){installed=false;bootLog(pkg,"loading-image-hook-error","加载界面入口代码不符");continue;}
-   auto address=image.base+ms::abi::at(h.offset);if(DobbyHook(reinterpret_cast<void*>(address),reinterpret_cast<dobby_dummy_func_t>(h.replacement),reinterpret_cast<dobby_dummy_func_t*>(h.original))!=0||!*h.original){installed=false;bootLog(pkg,"loading-image-hook-error","加载图片界面事件挂钩失败");}
-  }
-  if(!codeMatches(image.base,ms::abi::loadingChecks[4])||DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::loadingRender)),reinterpret_cast<dobby_dummy_func_t>(onLoadingRender),reinterpret_cast<dobby_dummy_func_t*>(&loadingRenderOriginal))!=0||!loadingRenderOriginal){installed=false;bootLog(pkg,"loading-image-hook-error","加载界面渲染事件挂钩失败");}
-  if(installed)bootLog(pkg,"loading-image-hook","加载界面事件已安装");}
- // Replacement at the hand-off; without it the scan still replaces, just not before activation.
- {std::string bad;for(auto& c:ms::abi::handoffChecks)if(!codeMatches(image.base,c)){char b[24];std::snprintf(b,sizeof(b),"0x%llx ",static_cast<unsigned long long>(ms::abi::at(c.rva)));bad+=b;}
-  if(!bad.empty())bootLog(pkg,"spawn-hook-disabled","代码不符："+bad);
-  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::receive)),reinterpret_cast<dobby_dummy_func_t>(onReceive),reinterpret_cast<dobby_dummy_func_t*>(&receiveOriginal))!=0||!receiveOriginal)bootLog(pkg,"spawn-hook-disabled","DobbyHook 失败");
-  else bootLog(pkg,"spawn-hook","已安装");}
- // Mesh + bone binding: each entry is hooked only when its own code bytes match.
- for(size_t i=0;i<std::size(ms::abi::bindChecks);i++){auto& c=ms::abi::bindChecks[i];const bool lod=i==0;const char* what=lod?"lod-bind-hook":"mesh-bones-hook";
-  if(!ms::abi::found(ms::abi::at(c.rva))){bootLog(pkg,std::string(what)+"-disabled","本版本尚未找到偏移");continue;}
-  if(!codeMatches(image.base,c)){bootLog(pkg,std::string(what)+"-disabled","代码不符");continue;}
-  auto replacement=lod?reinterpret_cast<dobby_dummy_func_t>(onLodBind):reinterpret_cast<dobby_dummy_func_t>(onMeshBones);auto* original=reinterpret_cast<dobby_dummy_func_t*>(lod?&lodBindOriginal:&meshBonesOriginal);
-  if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(c.rva)),replacement,original)!=0||!*original)bootLog(pkg,std::string(what)+"-disabled","DobbyHook 失败");else bootLog(pkg,what,"已安装");}
  }catch(const std::exception& e){bootStatus(pkg,"error",e.what());}}).detach();
  }catch(const std::exception& e){exception(env,e);} }
 // The converter's 3DMigoto backend: what the INI draws (logic_import.hpp drawsJson), UTF-8 JSON in and out.
@@ -196,6 +242,67 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_rehears
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_menu2dUtf8(JNIEnv* env,jclass,jbyteArray input){try{ms::require(input!=nullptr,"2D 菜单请求为空");auto n=env->GetArrayLength(input);ms::require(n>0&&n<=16*1024*1024,"2D 菜单请求大小无效");
  std::string request(size_t(n),'\0');env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(request.data()));if(env->ExceptionCheck())return nullptr;auto out=ms::menu2dJson(request);
  auto a=env->NewByteArray(jsize(out.size()));if(!a)return nullptr;env->SetByteArrayRegion(a,0,jsize(out.size()),reinterpret_cast<const jbyte*>(out.data()));return a;}catch(const std::exception& e){exception(env,e);return nullptr;}}
-static jbyteArray decodeDdsWithLimit(JNIEnv* env,jbyteArray input,int maxSide){try{ms::require(input!=nullptr,"DDS 数据为空");auto n=env->GetArrayLength(input);ms::require(n>=128&&n<=256*1024*1024,"DDS input size");ms::Bytes b(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(b.data()));if(env->ExceptionCheck())return nullptr;unsigned limit=maxSide<64?64u:(maxSide>4096?4096u:unsigned(maxSide));auto t=ms::resizeTexture(ms::decodeDds(b),limit);ms::Bytes out(8+t.pixels.size());ms::put32(out.data(),t.w);ms::put32(out.data()+4,t.h);std::memcpy(out.data()+8,t.pixels.data(),t.pixels.size());auto a=env->NewByteArray(out.size());if(!a)return nullptr;env->SetByteArrayRegion(a,0,out.size(),reinterpret_cast<jbyte*>(out.data()));return a;}catch(const std::exception& e){exception(env,e);return nullptr;}}
-extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeDds(JNIEnv* env,jclass,jbyteArray input){return decodeDdsWithLimit(env,input,2048);}
-extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeDdsSized(JNIEnv* env,jclass,jbyteArray input,jint maxSide){return decodeDdsWithLimit(env,input,maxSide);}
+static jbyteArray decodeDdsPayload(JNIEnv* env,jbyteArray input,bool model,bool linear,ms::TextureColor color,int maxSide=0){try{
+ ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
+ ms::Bytes bytes(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(bytes.data()));if(env->ExceptionCheck())return nullptr;
+ auto t=model?ms::decodeModelDds(bytes,linear,color):maxSide?ms::resizeTexture(ms::decodeDds(bytes),unsigned(maxSide)):ms::shrinkTexture(ms::decodeDds(bytes),1024);
+ ms::Bytes header(model?16:8);ms::put32(header.data(),t.w);ms::put32(header.data()+4,t.h);
+ if(model){ms::put32(header.data()+8,t.mips);ms::put32(header.data()+12,unsigned(t.color));}
+ auto out=env->NewByteArray(jsize(header.size()+t.pixels.size()));if(!out)return nullptr;
+ env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
+ env->SetByteArrayRegion(out,jsize(header.size()),jsize(t.pixels.size()),reinterpret_cast<const jbyte*>(t.pixels.data()));
+ return out;
+ }catch(const std::exception& e){exception(env,e);return nullptr;}}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeDds(JNIEnv* env,jclass,jbyteArray input){return decodeDdsPayload(env,input,false,false,ms::TextureColor::Role);}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeDdsSized(JNIEnv* env,jclass,jbyteArray input,jint maxSide){return decodeDdsPayload(env,input,false,false,ms::TextureColor::Role,std::clamp(maxSide,64,4096));}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeModelDds(JNIEnv* env,jclass,jbyteArray input,jboolean linear,jint color){
+ return decodeDdsPayload(env,input,true,linear,static_cast<ms::TextureColor>(std::clamp(color,0,2)));
+}
+static jbyteArray gpuTexturePayload(JNIEnv* env,const ms::Texture& packed){
+ const uint32_t values[]={packed.w,packed.h,packed.mips,unsigned(packed.color),unsigned(packed.storage)};
+ std::array<uint8_t,20> header{};for(size_t i=0;i<std::size(values);i++){ms::put32(header.data()+4*i,values[i]);}
+ auto out=env->NewByteArray(jsize(header.size()+packed.pixels.size()));if(!out)return nullptr;
+ env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
+ env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed.pixels.size()),reinterpret_cast<const jbyte*>(packed.pixels.data()));
+ return out;
+}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDdsBlocks(JNIEnv* env,jclass,jbyteArray input){try{
+ ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);
+ ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
+ ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
+ if(env->ExceptionCheck())return nullptr;
+ auto packed=ms::packBlockDds(data);if(!packed)return nullptr;
+ return gpuTexturePayload(env,*packed);
+ }catch(const std::exception& e){exception(env,e);return nullptr;}}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
+ JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ if(started.load(std::memory_order_acquire))return nullptr;
+ ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
+             (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
+ const auto n=env->GetArrayLength(input);
+ ms::require(n>=8&&n<=(256<<20)+8,"GPU 贴图输入大小无效");
+ ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
+ if(env->ExceptionCheck())return nullptr;
+ const auto colorSpace=ms::TextureColor(color);
+ const auto use=ms::TextureUse(role);
+ std::optional<ms::Texture> pixels;
+ if(dds){pixels=ms::decodeGpuDds(data,colorSpace);}
+ else{
+  auto w=ms::u32(data.data()),h=ms::u32(data.data()+4);
+  ms::require(w&&h&&w<=8192&&h<=8192,"GPU RGBA 尺寸无效");
+  if(data.size()==8+4ull*w*h){
+   data.erase(data.begin(),data.begin()+8);
+   pixels=ms::Texture{w,h,std::move(data),1,colorSpace};
+   if(use!=ms::TextureUse::Exact){ms::buildTextureMips(*pixels,linear);}
+  }else{
+   ms::require(data.size()>=16&&w<=1024&&h<=1024,"GPU 模型贴图尺寸无效");
+   const auto mips=ms::u32(data.data()+8);
+   ms::require(mips&&mips<=ms::textureMipCount(w,h)&&data.size()==16+ms::textureBytes(w,h,mips),"GPU 模型贴图 mipmap 数据无效");
+   data.erase(data.begin(),data.begin()+16);
+   pixels=ms::Texture{w,h,std::move(data),mips,colorSpace};
+  }
+ }
+ if(!pixels)return nullptr;
+ auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);
+ return result?gpuTexturePayload(env,*result):nullptr;
+ }catch(const std::exception& e){exception(env,e);return nullptr;}}

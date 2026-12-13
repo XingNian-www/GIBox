@@ -21,7 +21,6 @@ private data class ModDetails(
     val keySet: KeyBinds.KeySet?,
     val schemes: List<Pair<String, String>>,
     val scheme: String,
-    val animationBoneFallback: Boolean,
     val record: File?,
 )
 
@@ -34,7 +33,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val source = mod?.source
     val details by produceState<ModDetails?>(null, mod, pkg) {
         value = withContext(Dispatchers.IO) {
-            val manifest = model?.let { runCatching { ModelManifest.read(it) }.getOrNull() }
+            val manifest = model?.let { runCatching { ModelManifest.readForControls(it) }.getOrNull() }
             val variants = manifest?.let(Variants::fromManifest)
             val keySet = if (model != null || source != null) runCatching { KeyBinds.load(model, source) }.getOrNull() else null
             val schemes = state.schemes(source)
@@ -44,7 +43,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 keySet = keySet,
                 schemes = schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
-                animationBoneFallback = state.animationBoneFallback(source),
                 record = model?.let { File(it, "conversion.log") }?.takeIf { it.isFile },
             )
         }
@@ -53,10 +51,9 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val manifest = modelDetails?.manifest
     val keys = manifest?.keys.orEmpty()
     val modEnabled = mod?.converted == true && state.selected(name)
-    val logicCore = remember(revision) { state.experiment("logicCore") }
     val steps = remember(revision) { state.experiment("keySteps") }
-    val showKeyPanel = modEnabled && logicCore && keys.isNotEmpty()
-    if (active && showKeyPanel) LaunchedEffect(pkg, name) {
+    val showKeyPanel = modEnabled && keys.isNotEmpty()
+    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
         while (isActive) {
             state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
             delay(500)
@@ -70,32 +67,35 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         }
         Group(title = "状态") {
             ToggleRow("启用", modEnabled,
-                if (mod.converted) who(mod) else "还没转换：先选择角色", Glyph.Check,
+                if (mod.converted) state.targetLabels(mod).joinToString("、").ifBlank { who(mod) } else "尚未转换",
                 enabled = mod.converted) { state.setSelected(mod, it) }
         }
         Group(title = "名称") {
             ActionRow("重命名", state.label(mod.name), Glyph.Edit, showNext = true) { state.renaming = mod.name }
         }
         if (source != null) {
-            Group(title = "角色") {
-                ActionRow(if (mod.converted) "更换角色并重新转换" else "选择角色并转换",
-                    who(mod) + if (!mod.outdated) "" else if (mod.reason.isNotEmpty()) "（${mod.reason}，需要重新转换）" else "（已更改，还没重新转换）",
-                    Glyph.Person, showNext = true) { state.chooseCharacter(mod) }
-                if (mod.converted && mod.id != 0) {
+            Group(title = "分类") {
+                ActionRow("编辑分类", state.targetLabels(mod).joinToString("、").ifBlank { "未分类" },
+                    showNext = true) { state.chooseCharacter(mod) }
+                Divider()
+                ActionRow("重新识别") { state.identifyAgain(mod) }
+                if (mod.targets.manual != null) {
                     Divider()
-                    ActionRow("重新转换", "改了 Mods 里的文件后用；角色不变", Glyph.Refresh) { state.convert(source, mod.id) }
+                    ActionRow("恢复自动分类") { state.clearManualCategory(mod) }
                 }
-            }
-            if (state.logLevel == "debug" && modelDetails != null) {
-                Group(title = "动画转换实验（调试）") {
-                    ToggleRow("忽略越界骨骼关联", modelDetails.animationBoneFallback,
-                        "只作用于此 MOD 的逐帧动画：保留有效权重并重新归一化，需完整骨骼库。保存后重新转换。",
-                        Glyph.Wrench, enabled = state.busy == null) { state.setAnimationBoneFallback(mod, it) }
-                }
+                val candidates = mod.targets.candidates.mapNotNull { t ->
+                    if (t.id in 10000000..10001999) {
+                        listOf(Characters.nameOf(t.id), Outfits.current().label(t.outfit))
+                            .filter(String::isNotEmpty).joinToString(" · ")
+                    } else t.kind.takeIf(String::isNotEmpty)
+                }.distinct()
+                if (candidates.isNotEmpty()) Footer(text = "候选目标 ${candidates.joinToString("、")}")
+                Divider()
+                ActionRow(if (mod.converted) "重新转换" else "转换", "源文件变更后重新转换") { state.reconvert(mod) }
             }
             if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 方案") {
                 ChoiceRow("转换方案", modelDetails.scheme, modelDetails.schemes,
-                    if (mod.converted) "换一套会重新转换" else "选一套，再选择角色转换", Glyph.Wrench) { state.chooseScheme(mod, it) }
+                    if (mod.converted) "换一套会重新转换" else "指定后可手动转换") { state.chooseScheme(mod, it) }
             }
         }
         if (manifest?.hasMenu2d == true) {
@@ -116,16 +116,20 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         if (mod.converted && keySet != null && keySet.hasKeyboardKeys()) {
             VirtualKeyboardPanel(state, mod, keySet, variants, choices)
         }
-        if (variants != null) {
-            val names = variants.values.keys.filterNot(variants::hidden)
-            if (names.isNotEmpty() || variants.hasSwitch()) Group(title = "款式") {
-                if (variants.hasSwitch()) {
+        if (variants != null && manifest?.driven != true) {
+            val keyVariables = if (showKeyPanel) {
+                keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()
+            } else emptySet()
+            val names = variants.values.keys.filterNot { variants.hidden(it) || it in keyVariables }
+            val showReplacing = variants.hasSwitch() && manifest?.replaceVars.orEmpty().none { it in keyVariables }
+            if (names.isNotEmpty() || showReplacing) Group(title = "款式") {
+                if (showReplacing) {
                     ToggleRow("显示替换", variants.replacing(choices)) {
                         state.setReplacing(mod, variants, it)
                     }
                 }
                 names.forEachIndexed { i, variable ->
-                    if (i != 0 || variants.hasSwitch()) Divider()
+                    if (i != 0 || showReplacing) Divider()
                     val values = variants.values[variable].orEmpty()
                     val selectedValue = state.pendingVariant(name, variable) ?: choices.getValue(variable)
                     if (Characters.isLoading(mod.id) && variable == "\$skip_ui") {
@@ -144,7 +148,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         Group(title = "其他") {
             val record = modelDetails?.record
             if (record != null) {
-                ActionRow("转换记录", "部件、骨骼、款式变量", Glyph.Info, showNext = true) {
+                ActionRow("转换记录", "部件、骨骼、款式变量", showNext = true) {
                     state.showConversionRecord(record)
                 }
                 Divider()
@@ -156,6 +160,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 state.delete(mod)
             }
         }
-        if (source == null) Footer(text = "手动转换的模型没有源文件，只能启用、停用和删除。要换角色请重新导入 MOD。")
+        if (source == null) Footer(text = "手动转换的模型没有源文件，可以启停及删除。要重新转换请重新导入 MOD。")
     }
 }

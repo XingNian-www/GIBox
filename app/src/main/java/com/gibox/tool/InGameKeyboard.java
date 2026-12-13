@@ -111,7 +111,6 @@ final class InGameKeyboard {
     private String pkg = "";
     private boolean resumed;
     private boolean enabledByControl;
-    private boolean logicCore;
     private boolean expanded;
     private int mode; // 0=Smart, 1=PC Keyboard, 2=Numpad
     private int heldMods;
@@ -246,7 +245,6 @@ final class InGameKeyboard {
                     });
                     // A missing/broken MOD must never prevent the launcher from appearing.
                     if (!wantOn || !scan) return;
-                    final boolean lc = ctl.optJSONObject("experiments") != null && ctl.optJSONObject("experiments").optBoolean("logicCore", false);
                     Set<String> selected = new LinkedHashSet<>();
                     JSONArray selArr = ctl.optJSONArray("selected");
                     if (selArr != null) {
@@ -318,7 +316,6 @@ final class InGameKeyboard {
                         @Override public void run() {
                             if (session != generation || !resumed || !enabledByControl || !expanded) return;
                             boolean wasEmpty = loadedMods.isEmpty();
-                            logicCore = lc;
                             loadedMods = merged;
                             currentVarsByMod.clear();
                             currentVarsByMod.putAll(varsMap);
@@ -373,13 +370,12 @@ final class InGameKeyboard {
         if (res.handled()) {
             final String targetPkg = pkg;
             final String modelName = m.name;
-            final boolean useLogic = logicCore;
             final Map<String, Integer> updates = new LinkedHashMap<>(res.modelUpdates);
             final List<KeyBinds.LogicAction> actions = new ArrayList<>(res.logicActions);
             worker.execute(new Runnable() {
                 @Override public void run() {
                     try {
-                        if (useLogic && !actions.isEmpty()) {
+                        if (!actions.isEmpty()) {
                             for (int i = 0; i < actions.size(); i++) {
                                 KeyBinds.LogicAction act = actions.get(i);
                                 Map<String, Integer> vw = (i == actions.size() - 1) ? updates : Collections.<String, Integer>emptyMap();

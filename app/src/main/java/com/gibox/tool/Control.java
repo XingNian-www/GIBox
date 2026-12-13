@@ -95,28 +95,24 @@ public final class Control {
     public static String textureResolution(String pkg){return textureResolution(load(pkg));}
     static String textureResolution(JSONObject control){String v=control.optString("textureResolution","auto");for(String s:TEXTURE_RESOLUTIONS)if(s.equals(v))return v;return "auto";}
     public static synchronized void setTextureResolution(String pkg,String value)throws Exception{boolean valid=false;for(String s:TEXTURE_RESOLUTIONS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("MOD 贴图分辨率档位无效");JSONObject j=load(pkg);j.put("textureResolution",value);save(pkg,j);}
-    public static boolean npcModels(String pkg) { return load(pkg).optBoolean("npcModels", false); }
-    public static synchronized void setNpcModels(String pkg, boolean on) throws Exception { JSONObject j=load(pkg); j.put("npcModels", on); save(pkg,j); }
-    /** Replaced characters held at the full model (LOD0) by the game's own LOD component (control.json "lodPin", default on). */
-    public static boolean lodPin(String pkg) { return load(pkg).optBoolean("lodPin", true); }
-    public static synchronized void setLodPin(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("lodPin", on); save(pkg, j); }
     public static synchronized void setEnabled(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("enabled", on); save(pkg, j); }
+    public static synchronized void requestGimiGuide(String pkg) throws Exception {
+        JSONObject control = load(pkg);
+        control.put("gimiGuideRequest", control.optLong("gimiGuideRequest", 0) + 1);
+        save(pkg, control);
+    }
     /** Log file verbosity, as in XXMI: disabled / warning / info / debug (control.json "logLevel", read by the game too). */
     public static final String[] LOG_LEVELS = {"disabled", "warning", "info", "debug"};
     public static final String[] LOG_LEVEL_LABELS = {"禁用", "警告", "信息", "调试"};
     public static String logLevel(String pkg) { String s = load(pkg).optString("logLevel", "info"); for (String l : LOG_LEVELS) if (l.equals(s)) return s; return "info"; }
     public static int logThreshold(String pkg) { return AppLog.threshold(logLevel(pkg)); }
     public static synchronized void setLogLevel(String pkg, String level) throws Exception { JSONObject j = load(pkg); j.put("logLevel", level); save(pkg, j); }
-    /** Experiments (control.json "experiments"; read by the game): animationMode (0 cached frame meshes, 1 dynamic,
-     *  2 paused) and logicCore (boolean: the mod's own INI logic picks the frame shown), keySteps for the App. The rest
-     *  are retired (below); slotTextures, gameMaterials and glowTrace are no longer read by the game (0.7.92, 0.7.93). */
     public static boolean experiment(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("experiments"); return x != null && x.optBoolean(key, false); }
-    public static int experimentInt(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("experiments"); return x == null ? 0 : x.optInt(key, 0); }
     /** Experiments the App no longer offers: slot textures, the first material re-copy time, neutral vertex colours,
      *  zeroed UV2, unmerged draws (0.7.47); the game's own materials on the model and the material write trace (0.7.93).
      *  A value left in control.json by an earlier version is taken out, so none stays on without a switch to turn it
      *  off; the runtime then keeps their defaults. */
-    static final String[] RETIRED_EXPERIMENTS = {"slotTextures", "firstRefreshMs", "neutralColors", "noUv2", "separateDraws", "gameMaterials", "glowTrace"};
+    static final String[] RETIRED_EXPERIMENTS = {"slotTextures", "firstRefreshMs", "neutralColors", "noUv2", "separateDraws", "gameMaterials", "glowTrace", "animationMode", "logicCore"};
     public static synchronized void retireExperiments(String pkg) throws Exception {
         if (!new File(shared(pkg), "control.json").isFile()) return;
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) return; boolean changed = false;
@@ -127,16 +123,6 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) x = new JSONObject();
         x.put(key, value); j.put("experiments", x); save(pkg, j);
     }
-    /** Texture-only mods (control.json "textureMods", read by the game): "strategy" auto (default: the game's own instance
-     *  written in place, an asset or shared material copied) / diagnose (match and log, no writes) / direct (the game's
-     *  material gets the texture) / clone (a copy of the material does); "lod" full (only a
-     *  slot confirmed on the full mesh is written) / migrate (a confirmed slot also on a checked lower LOD); "testRequest"
-     *  a counter: each new value runs the test rounds over "testStrategies", "observeMs" each (save, apply, read back,
-     *  observe, restore, verify; a failed restore stops them); "ibHash" true: the index-buffer hash diagnostic (Vulkan,
-     *  read-only), read by the game only when it starts; "capture" true: every character's index buffers against the
-     *  PC database (hash-report.txt, hash-map.json), also read only at the game's start. */
-    public static String textureMods(String pkg, String key, String fallback) { JSONObject x = load(pkg).optJSONObject("textureMods"); return x == null ? fallback : x.optString(key, fallback); }
-    public static boolean textureModsFlag(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("textureMods"); return x != null && x.optBoolean(key, false); }
     /** "hashMode" (1.0.3, read by the game at its start): off / match (each index upload hashed once, as uploaded, against
      *  the mods' rules, like XXMI in normal play) / collect (also every shown mesh, characters, NPCs and monsters, into
      *  hash-map.json and hash-report.txt) / full (every hash form, ib-hashes.txt, per-mesh candidates). Without it, the
@@ -152,18 +138,29 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("textureMods"); if (x == null) x = new JSONObject();
         x.put("hashMode", mode); x.remove("ibHash"); x.remove("capture"); j.put("textureMods", x); save(pkg, j);
     }
-    public static synchronized void setTextureMods(String pkg, String key, Object value) throws Exception {
-        JSONObject j = load(pkg); JSONObject x = j.optJSONObject("textureMods"); if (x == null) x = new JSONObject(); x.put(key, value); j.put("textureMods", x); save(pkg, j);
-    }
     /** Variant choice per model, read by the runtime from control.json "variables". */
     public static synchronized void setVariable(String pkg, String model, String var, int value) throws Exception {
-        JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
-        JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); m.put(var, value); all.put(model, m); j.put("variables", all); save(pkg, j);
+        setVariables(pkg, model, java.util.Collections.singletonMap(var, value));
     }
     /** Several variables of one model in one write (显示替换 can change more than one). */
     public static synchronized void setVariables(String pkg, String model, java.util.Map<String, Integer> values) throws Exception {
-        JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
-        JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); for (java.util.Map.Entry<String, Integer> e : values.entrySet()) m.put(e.getKey(), (int) e.getValue()); all.put(model, m); j.put("variables", all); save(pkg, j);
+        JSONObject j = load(pkg);
+        updateVariables(j, model, values);
+        save(pkg, j);
+    }
+    private static void updateVariables(JSONObject j, String model, java.util.Map<String, Integer> values) throws Exception {
+        if (values.isEmpty()) return;
+        long revision = Math.max(System.currentTimeMillis(), j.optLong("variableEditSeq", 0) + 1);
+        JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
+        JSONObject edits = j.optJSONObject("variableEdits"); if (edits == null) edits = new JSONObject();
+        JSONObject vars = all.optJSONObject(model); if (vars == null) vars = new JSONObject();
+        JSONObject marks = edits.optJSONObject(model); if (marks == null) marks = new JSONObject();
+        for (java.util.Map.Entry<String, Integer> entry : values.entrySet()) {
+            vars.put(entry.getKey(), entry.getValue());
+            marks.put(entry.getKey(), revision);
+        }
+        all.put(model, vars); j.put("variables", all);
+        edits.put(model, marks); j.put("variableEdits", edits); j.put("variableEditSeq", revision);
     }
     /** A press of a model's [Key] (model.json logic.keys), read by the runtime from control.json "keys": numbered from
      *  "keySeq", the last 16 per model kept; the runtime takes each number once and ignores the ones there at game start. */
@@ -171,16 +168,18 @@ public final class Control {
     /** One key input: a press (back: a cycle's back =), "select" a cycle's preset by position (activated as stepping to it
      *  would: its condition, transition and run list), or "hold" "down" / "up" for a hold key. */
     public static synchronized void keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
-        keyInputWithVariables(pkg,model,file,section,back,select,hold,java.util.Collections.emptyMap());
+        keyInputWithVariables(pkg, model, file, section, back, select, hold, java.util.Collections.emptyMap());
     }
-    public static synchronized void keyInputWithVariables(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values) throws Exception {
-        JSONObject j = load(pkg); long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
+    public static synchronized void keyInputWithVariables(String pkg, String model, int file, String section, boolean back,
+            int select, String hold, java.util.Map<String,Integer> values) throws Exception {
+        JSONObject j = load(pkg);
+        updateVariables(j, model, values);
+        long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);
         if (select >= 0) p.put("select", select); if (hold != null) p.put("hold", hold); keep.put(p);
         all.put(model, keep); j.put("keys", all);
-        if(!values.isEmpty()){JSONObject vars=j.optJSONObject("variables");if(vars==null)vars=new JSONObject();JSONObject mine=vars.optJSONObject(model);if(mine==null)mine=new JSONObject();for(java.util.Map.Entry<String,Integer> entry:values.entrySet())mine.put(entry.getKey(),entry.getValue());vars.put(model,mine);j.put("variables",vars);}
         save(pkg, j);
     }
     public static int variable(String pkg, String model, String var, int fallback) {
@@ -192,35 +191,55 @@ public final class Control {
         public long boneRefreshRequest; public int boneRefreshCharacter; public String boneRefreshState = "", boneRefreshDetail = "";
         /** Per model the logic core runs, its keys in model.json order: see KeyState. */
         public final java.util.Map<String, List<KeyState>> keys = new java.util.HashMap<>();
+        public final java.util.Map<String, java.util.Map<String, Integer>> liveVariables = new java.util.HashMap<>();
     }
     /** A key as the logic core has it now: a cycle's preset whose values are in effect (current, -1: none, as 3DMigoto's
      *  smart cycle resyncs), whether an activate / toggle / hold key is on (active) and whether its values are in effect (matches). */
     public static final class KeyState {
         public String section = "";
+        public int file = -1;
         public int current = -1;
         public boolean active, matches;
 
         @Override public boolean equals(Object other) {
             if (!(other instanceof KeyState)) return false;
             KeyState key = (KeyState) other;
-            return current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
+            return file == key.file && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
         }
 
-        @Override public int hashCode() { return java.util.Objects.hash(section, current, active, matches); }
+        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches); }
     }
     public static Status status(String pkg) {
         Status st = new Status();
+        JSONObject j = new JSONObject();
         try {
-            JSONObject j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
+            j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
             st.loaded = true; st.state = j.optString("state", ""); st.detail = j.optString("detail", ""); st.scan = j.optString("scan", ""); st.model = j.optString("model", ""); st.characterId = j.optInt("characterId", 0);
             JSONArray a = j.optJSONArray("models"); if (a != null) for (int i = 0; i < a.length(); i++) st.models.add(a.optString(i));
             st.boneRefreshRequest = j.optLong("boneRefreshRequest", 0); st.boneRefreshCharacter = j.optInt("boneRefreshCharacter", 0);
             st.boneRefreshState = j.optString("boneRefreshState", ""); st.boneRefreshDetail = j.optString("boneRefreshDetail", "");
+        } catch (Exception ignored) {}
+        try {
+            File vulkan = new File(shared(pkg), "vulkan-status.json");
+            if (System.currentTimeMillis() - vulkan.lastModified() < 15_000L)
+                j = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+        try {
             JSONObject keys = j.optJSONObject("keys");
             if (keys != null) for (java.util.Iterator<String> it = keys.keys(); it.hasNext(); ) {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();
-                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
+                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.file = x.optInt("file", -1); k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
                 st.keys.put(model, out);
+            }
+            JSONObject live = j.optJSONObject("liveVariables");
+            if (live != null) for (java.util.Iterator<String> it = live.keys(); it.hasNext(); ) {
+                String model = it.next();
+                JSONObject values = live.optJSONObject(model); if (values == null) continue;
+                java.util.Map<String, Integer> out = new java.util.HashMap<>();
+                for (java.util.Iterator<String> names = values.keys(); names.hasNext(); ) {
+                    String name = names.next(); out.put(name, values.optInt(name, 0));
+                }
+                st.liveVariables.put(model, out);
             }
         } catch (Exception ignored) {}
         return st;
