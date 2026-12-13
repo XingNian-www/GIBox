@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 private data class ModDetails(
     val manifest: ModelManifest?,
     val variants: Variants?,
+    val keySet: KeyBinds.KeySet?,
     val schemes: List<Pair<String, String>>,
     val scheme: String,
     val record: File?,
@@ -34,10 +35,12 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         value = withContext(Dispatchers.IO) {
             val manifest = model?.let { runCatching { ModelManifest.readForControls(it) }.getOrNull() }
             val variants = manifest?.let(Variants::fromManifest)
+            val keySet = if (model != null || source != null) runCatching { KeyBinds.load(model, source) }.getOrNull() else null
             val schemes = state.schemes(source)
             ModDetails(
                 manifest = manifest,
                 variants = variants,
+                keySet = keySet,
                 schemes = schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
                 record = model?.let { File(it, "conversion.log") }?.takeIf { it.isFile },
@@ -96,8 +99,14 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             }
         }
         val variants = modelDetails?.variants
+        val choices = remember(variants, revision, name) {
+            if (variants != null) state.variantChoices(variants, name) else emptyMap()
+        }
+        val keySet = modelDetails?.keySet
+        if (mod.converted && keySet != null && keySet.hasKeyboardKeys()) {
+            VirtualKeyboardPanel(state, mod, keySet, variants, choices)
+        }
         if (variants != null && manifest?.driven != true) {
-            val choices = state.variantChoices(variants, name)
             val keyVariables = if (showKeyPanel) {
                 keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()
             } else emptySet()

@@ -31,6 +31,8 @@ public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteIni
         XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam hook) {
                 install((Context) hook.args[0]);
+                try { InGameKeyboard.register((Application) hook.thisObject); }
+                catch (Throwable e) { XposedBridge.log(e); }
             }
         });
         XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
@@ -39,6 +41,19 @@ public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteIni
                 if (!Control.supported(activity.getPackageName())) return;
                 install(activity);
                 GameInput.install(activity);
+                InGameKeyboard.onActivityResumed(activity);
+            }
+        });
+        XposedHelpers.findAndHookMethod(Activity.class, "onPause", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam hook) {
+                final Activity activity = (Activity) hook.thisObject;
+                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityPaused(activity);
+            }
+        });
+        XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam hook) {
+                final Activity activity = (Activity) hook.thisObject;
+                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityDestroyed(activity);
             }
         });
     }

@@ -45,7 +45,10 @@ public final class ModernEntry extends XposedModule {
             hook(create).intercept(chain -> {
                 Object result = chain.proceed();
                 step("Application created", null);
-                Loader.install((Application) chain.getArg(0), apk, log);
+                Application app = (Application) chain.getArg(0);
+                Loader.install(app, apk, log);
+                try { InGameKeyboard.register(app); }
+                catch (Throwable e) { step("keyboard initialization failed", e); }
                 return result;
             });
             Method resume = Activity.class.getDeclaredMethod("onResume");
@@ -55,10 +58,23 @@ public final class ModernEntry extends XposedModule {
                 if (Control.supported(activity.getPackageName())) {
                     Loader.install(activity, apk, log);
                     GameInput.install(activity);
+                    InGameKeyboard.onActivityResumed(activity);
                 }
                 return result;
             });
-            step("hooks installed (Instrumentation.callApplicationOnCreate, Activity.onResume); module APK " + apk, null);
+            Method pause = Activity.class.getDeclaredMethod("onPause");
+            hook(pause).intercept(chain -> {
+                Activity activity = (Activity) chain.getThisObject();
+                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityPaused(activity);
+                return chain.proceed();
+            });
+            Method destroy = Activity.class.getDeclaredMethod("onDestroy");
+            hook(destroy).intercept(chain -> {
+                Activity activity = (Activity) chain.getThisObject();
+                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityDestroyed(activity);
+                return chain.proceed();
+            });
+            step("hooks installed (Instrumentation.callApplicationOnCreate, Activity.onResume/onPause/onDestroy); module APK " + apk, null);
         } catch (Throwable e) { step("hooks not installed", e); }
     }
 

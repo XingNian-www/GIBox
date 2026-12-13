@@ -77,6 +77,8 @@ public final class Control {
         JSONArray a = load(pkg).optJSONArray("selected"); if (a != null) for (int i = 0; i < a.length(); i++) if (model.equals(a.optString(i))) return true; return false;
     }
     public static boolean enabled(String pkg) { return load(pkg).optBoolean("enabled", false); }
+    public static boolean inGameKeyboard(String pkg) { return load(pkg).optBoolean("inGameKeyboard", false); }
+    public static synchronized void setInGameKeyboard(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("inGameKeyboard", on); save(pkg, j); }
     public static boolean synthesisButton(String pkg) { return load(pkg).optBoolean("synthesisButton", false); }
     public static synchronized void setSynthesisButton(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("synthesisButton", on); save(pkg, j); }
     public static String cameraFade(String pkg){return cameraFade(load(pkg));}
@@ -162,7 +164,13 @@ public final class Control {
     /** One key input: a press (back: a cycle's back =), "select" a cycle's preset by position (activated as stepping to it
      *  would: its condition, transition and run list), or "hold" "down" / "up" for a hold key. */
     public static synchronized long keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
-        JSONObject j = load(pkg); long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
+        return keyInputWithVariables(pkg, model, file, section, back, select, hold, java.util.Collections.emptyMap());
+    }
+    public static synchronized long keyInputWithVariables(String pkg, String model, int file, String section, boolean back,
+            int select, String hold, java.util.Map<String,Integer> values) throws Exception {
+        JSONObject j = load(pkg);
+        updateVariables(j, model, values);
+        long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);

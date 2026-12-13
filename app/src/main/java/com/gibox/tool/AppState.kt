@@ -366,8 +366,10 @@ class AppState private constructor(private val context: Context) {
     private fun readLibrary(pkg: String, canReadStorage: Boolean): LibrarySnapshot {
         if (canReadStorage) runCatching { configureShared(pkg) }
             .onFailure { AppLog.warning(pkg, LOGGER, "shared-mods-error ${it.message}") }
-        return LibrarySnapshot(Importer.list(modsRoot, Control.models(pkg)), Labels.read(labelsFile),
-            Control.status(pkg), Control.load(pkg))
+        val mods = Importer.list(modsRoot, Control.models(pkg))
+        val control = Control.load(pkg)
+        if (canReadStorage && control.optBoolean("inGameKeyboard", false)) prepareKeyboard(mods)
+        return LibrarySnapshot(mods, Labels.read(labelsFile), Control.status(pkg), control)
     }
 
     private val checkedTexturePacks = mutableSetOf<String>()
@@ -670,6 +672,85 @@ class AppState private constructor(private val context: Context) {
         }) { pkg -> Control.setVariable(pkg, mod.name, variable, value) }
     }
 
+    /** Apply a virtual PC keyboard press (works with or without logicCore; writes control.json atomically). */
+    fun applyVirtualKeyResult(mod: Importer.Mod, result: KeyBinds.TriggerResult) {
+        if (!result.handled()) return
+        val updates = result.modelUpdates
+        val actions = result.logicActions
+        if (updates.isEmpty() && actions.isEmpty()) return
+        val pending = updates.mapValues { (variable, value) ->
+            val choice = PendingVariant(value)
+            pendingVariants[Triple(game, mod.name, variable)] = choice
+            choice
+        }
+        savePreference("虚拟键盘", settled = {
+            for ((variable, choice) in pending) {
+                val key = Triple(game, mod.name, variable)
+                if (pendingVariants[key] === choice) pendingVariants.remove(key)
+            }
+        }) { pkg ->
+            if (actions.isNotEmpty()) {
+                actions.forEachIndexed { idx, act ->
+                    val varsToWrite = if (idx == actions.lastIndex) updates else emptyMap()
+                    Control.keyInputWithVariables(pkg, mod.name, act.file, act.section, act.back, act.select, act.hold, varsToWrite)
+                }
+            } else if (updates.isNotEmpty()) {
+                Control.setVariables(pkg, mod.name, updates)
+            }
+            AppLog.info(pkg, LOGGER, "vkey ${mod.name}: ${result.summary}")
+        }
+    }
+
+    fun inGameKeyboard(): Boolean = currentControl.optBoolean("inGameKeyboard", false)
+
+    // Game processes cannot read the app's private library. Publish bindings after import as well as on first enable.
+    private fun prepareKeyboard(mods: List<Importer.Mod>) {
+        for (mod in mods) {
+            val model = mod.model ?: continue
+            if (mod.converted && mod.source != null && !File(model, KeyBinds.FILE).isFile) {
+                runCatching { KeyBinds.load(model, mod.source) }
+            }
+        }
+    }
+
+    fun setInGameKeyboard(on: Boolean) = savePreference("保存游戏内键盘设置") { pkg ->
+        if (on) prepareKeyboard(Importer.list(modsRoot, Control.models(pkg)))
+        Control.setInGameKeyboard(pkg, on)
+        AppLog.info(pkg, LOGGER, "in-game-keyboard " + if (on) "开启（Xposed 游戏内子窗口，免悬浮窗权限）" else "关闭")
+    }
+
+    fun setFloatingKeyboard(on: Boolean, initialMod: String? = null) {
+        if (!on) {
+            VirtualKeyboardOverlayService.stop(context)
+            return
+        }
+        if (!VirtualKeyboardOverlayService.canDrawOverlays(context)) {
+            prompt = Prompt(
+                title = "开启独立进程悬浮键盘",
+                text = "如果你已激活 LSPosed，建议直接使用「游戏内虚拟键盘（Xposed 免权限）」，无需悬浮窗权限也不会被杀后台。\n\n若需要独立进程悬浮窗，可直接点「ROOT 一键授权」静默授予悬浮窗权限，或前往系统设置手动开启。",
+                confirm = "ROOT 一键授权",
+                onConfirm = {
+                    scope.launch {
+                        val granted = withContext(Dispatchers.IO) {
+                            VirtualKeyboardOverlayService.grantOverlayWithRoot(context)
+                        }
+                        if (granted) {
+                            VirtualKeyboardOverlayService.start(context, game, initialMod)
+                            notice = "已通过 ROOT 授权并开启独立悬浮键盘"
+                        } else {
+                            notice = "ROOT 授权未通过，已跳转系统悬浮窗设置"
+                            VirtualKeyboardOverlayService.requestOverlayPermission(context)
+                        }
+                    }
+                },
+                neutral = "系统设置开启",
+                onNeutral = { VirtualKeyboardOverlayService.requestOverlayPermission(context) },
+                dismiss = "取消",
+            )
+            return
+        }
+        VirtualKeyboardOverlayService.start(context, game, initialMod)
+    }
     internal class KeyRequest(val game: String, val model: String, val file: Int, val section: String, val select: Int) {
         val created = android.os.SystemClock.elapsedRealtime()
         var sequence by mutableStateOf(0L)

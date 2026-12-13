@@ -124,7 +124,23 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
             listOf(state.hideUid(), state.synthesisButton(), state.cameraFade() == "disabled")
         }
         val fit = remember(state.game, revision) { state.loadingFit() }
+        val inGameKb = remember(state.game, revision) { state.inGameKeyboard() }
+        val overlayOn = VirtualKeyboardOverlayService.running
         Group {
+            ToggleRow(
+                "游戏内虚拟键盘（Xposed 免权限）",
+                inGameKb,
+                "通过 Xposed 在游戏窗口内显示可拖动 PC 虚拟键盘，零悬浮窗权限、不杀后台，进游戏自动出现",
+                modifier = focusRow("游戏内虚拟键盘（Xposed 免权限）", target),
+            ) { state.setInGameKeyboard(it) }
+            Divider()
+            ToggleRow(
+                "独立进程悬浮键盘（支持 ROOT 授权）",
+                overlayOn,
+                "运行在 GIBox 自身进程，不向游戏挂窗口；无权限时支持 ROOT 一键静默授权",
+                modifier = focusRow("独立进程悬浮键盘（支持 ROOT 授权）", target),
+            ) { state.setFloatingKeyboard(it) }
+            Divider()
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
             ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
