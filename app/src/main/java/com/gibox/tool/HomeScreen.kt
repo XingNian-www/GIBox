@@ -45,7 +45,7 @@ import com.itos.coui.text.CouiTextKind
 import com.itos.coui.text.Text
 import com.itos.coui.theme.CouiTheme
 
-private val categories = listOf("角色 MOD", "场景 MOD", "加载图片")
+private val categories = listOf("角色 MOD", "场景 MOD", "其他")
 
 @Composable
 internal fun ModManagementScreen(
@@ -69,7 +69,7 @@ internal fun ModManagementScreen(
     val filter = query.trim()
     val results = remember(groups, searching, filter, category) {
         groups.filter { group ->
-            if (searching) filter.isNotEmpty() && (group.title.contains(filter, true) || group.id.toString().contains(filter))
+            if (searching) filter.isNotEmpty() && (group.title.contains(filter, true) || group.id.toString().contains(filter) || group.mods.any { state.matchesMod(it, filter) })
             else category == when {
                 Characters.isLoading(group.id) -> 2
                 Characters.isScene(group.id) -> 1
@@ -77,11 +77,11 @@ internal fun ModManagementScreen(
             }
         }
     }
-    val flatMods = remember(results) { results.flatMap { it.mods } }
+    val flatMods = remember(results) { results.flatMap { it.mods }.distinctBy { it.name } }
     val home = openFeature != null
     val showFloatingImport = pickZip != null && state.libraryReady && !searching
     Page("模组管理", toolbar = {
-        SearchToolbar("模组管理", if (home) "搜索功能、分类、角色名或 ID" else "搜索分类、角色名或 ID", query, { query = it }, searching, {
+        SearchToolbar("模组管理", if (home) "搜索功能、模组、角色或衣装" else "搜索模组、分类、角色或衣装", query, { query = it }, searching, {
             searching = it
             if (!it) query = ""
         }, back = if (home) null else state::back,
@@ -117,6 +117,8 @@ internal fun ModManagementScreen(
                             enabled = state.libraryReady, change = state::setReplacement)
                         Divider()
                         ActionRow("刷新", click = state::refreshInBackground)
+                        Divider()
+                        ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
                     }
                 }
                 item {
@@ -132,8 +134,8 @@ internal fun ModManagementScreen(
             if (state.libraryReady && results.isEmpty() && (!searching || query.isNotBlank())) item {
                 Footer(text = when {
                     searching && query.isNotBlank() -> "没有找到“${query.trim()}”"
-                    category == 2 -> "还没有加载图片。导入加载背景 MOD 时，选择「加载图片」。"
-                    category == 1 -> "还没有场景 MOD。导入 NPC、怪物、武器或风之翼 MOD 时，选择「场景 MOD」。"
+                    category == 2 -> "还没有加载图片、头像、名片或其他 MOD。"
+                    category == 1 -> "还没有 NPC、怪物、武器或风之翼 MOD。"
                     else -> "还没有角色 MOD。点右下角的加号，选择 MOD 的 .zip 压缩包。"
                 })
             }

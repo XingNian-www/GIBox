@@ -191,13 +191,13 @@ public class ImporterTest {
   ok(ModLibrary.recorded(ob,10000063,ff.prefab).bones.getName().equals(ff.prefab)&&ModLibrary.recorded(ob,10000063,"avatar_lady_pole_shenhe").bones.getName().equals("10000063")&&ModLibrary.recordedOutfits(ob,10000063,table).size()==2,"a library per outfit");
   File shm=renamed(base,"ShenheFF","Shenhe");File shIni=new File(shm,"Shenhe.ini");Files.write(shIni.toPath(),read(shIni).replace("hash = 44444444","hash = 83a9116d").getBytes(StandardCharsets.UTF_8));
   Outfits.use(table);File omodels=new File(base,"模型-外观");omodels.mkdirs();
-  ok(Importer.guessOutfit(shm,10000063,ob).outfit==ff,"the picker's suggestion");
   Importer.setOutfit(shm,"avatar_lady_pole_shenhe");boolean refused=false;
   try{Importer.convert(shm,10000063,omodels,ob,dec,new StringBuilder());}catch(IllegalArgumentException e){refused=e.getMessage().contains("此 MOD 适用于「冷花幽露」")&&e.getMessage().contains("83a9116d")&&e.getMessage().contains("所选外观为「原皮」");}
   ok(refused&&!new File(omodels,"ShenheFF").exists(),"a Frostflower Dew mod is refused as the original look");
   Importer.setOutfit(shm,null);StringBuilder olog=new StringBuilder();r=Importer.convert(shm,10000063,omodels,ob,dec,olog);
-  ok(r.library&&olog.toString().contains("外观：冷花幽露（avatar_lady_pole_shenhecostumedai）；依据 INI 哈希识别：83a9116d")&&olog.toString().contains("使用骨骼库："+new File(new File(ob,"10000063"),ff.prefab))&&r.summary.startsWith("申鹤·冷花幽露（10000063）"),"converted for the skin with its library: "+olog);
-  ok(ModelManifest.read(new File(omodels,"ShenheFF")).outfit.equals(ff.prefab)&&Importer.outfit(shm)==null,"model.json names the outfit");
+  ok(!r.library&&r.summary.contains("未识别衣装")&&ModelManifest.read(new File(omodels,"ShenheFF")).outfit.isEmpty(),"unselected skin must not infer an outfit or use an unrelated rig");
+  Importer.setOutfit(shm,ff.prefab);olog.setLength(0);r=Importer.convert(shm,10000063,omodels,ob,dec,olog);
+  ok(r.library&&olog.toString().contains("使用骨骼库："+new File(new File(ob,"10000063"),ff.prefab))&&ModelManifest.read(new File(omodels,"ShenheFF")).outfit.equals(ff.prefab),"manual outfit must retain its own library");
   Outfits.use(null);
   // Shared Mods (0.7.101): per-game Mods folders merged; same content once, a different mod of the same name renamed with its model.
   File shared=new File(base,"library"),legA=new File(base,"legacy/a"),legB=new File(base,"legacy/b"),modelsB=new File(base,"modelsB");
@@ -213,6 +213,25 @@ public class ImporterTest {
   ok(new File(modelsB,"Clash (2)/model.json").isFile()&&!new File(modelsB,"Clash").exists(),"the renamed mod's model follows it");
   File[] lib=shared.listFiles(f->!f.getName().startsWith("."));ok(lib!=null&&lib.length==4,"four shared entries: "+Arrays.toString(lib));
   Importer.deleteModel("Clash (2)",modelsB);ok(!new File(modelsB,"Clash (2)").exists(),"another game's model deleted");
+  {
+   File current=new File(base,"digest-shared"),previous=new File(base,"digest-legacy");
+   Files.createDirectories(new File(current,"SameSize/deep").toPath());
+   Files.createDirectories(new File(previous,"SameSize/deep").toPath());
+   Files.createDirectories(new File(current,"Unreadable/hidden").toPath());
+   GimiPatternsTest.put(new File(current,"SameSize"),"deep/asset.buf",new byte[]{1,2});
+   GimiPatternsTest.put(new File(previous,"SameSize"),"deep/asset.buf",new byte[]{2,1});
+   GimiPatternsTest.put(new File(current,"Unreadable"),"hidden/asset.buf",new byte[]{3});
+   File unreadable=new File(previous,"Unreadable/hidden/asset.buf");
+   unreadable.getParentFile().mkdirs();
+   Files.createSymbolicLink(unreadable.toPath(),unreadable.toPath().resolveSibling("missing"));
+   StringBuilder digestLog=new StringBuilder();
+   Importer.mergeMods(current,previous,new File(base,"digest-models"),digestLog);
+   ok(Arrays.equals(new byte[]{2,1},Files.readAllBytes(new File(current,"SameSize (2)/deep/asset.buf").toPath())),
+       "same name, paths and sizes with different bytes must keep both copies");
+   ok(Files.isSymbolicLink(new File(current,"Unreadable (2)/hidden/asset.buf").toPath())
+       && new File(current,"Unreadable/hidden/asset.buf").isFile()
+       && digestLog.toString().contains("无法核对内容"),"an entry that cannot be read keeps both packages");
+  }
   {File source=new File(base,"loading-source");source.mkdirs();
    GimiPatternsTest.put(source,"LSMod.ini","[Constants]\nglobal $skip_ui = 1\n[ResourceLS.0]\nfilename = bg.dds\n[ResourceLS.1]\nfilename = bg2.dds\n");
    GimiPatternsTest.put(source,"DarkModeFix.ini","[ShaderRegexLoadingScreenDarkMode]\nshader_model = ps_5_0\n");GimiPatternsTest.put(source,"bg.dds",new byte[128]);GimiPatternsTest.put(source,"bg2.dds",new byte[128]);

@@ -115,7 +115,6 @@ class VirtualKeyboardOverlayService : Service() {
 
     private var pkg: String = Control.GAMES[0]
     private var preferredMod: String? = null
-    private var logicCore: Boolean = false
     private var loadedMods: List<LoadedMod> = emptyList()
     private var activeModIndex: Int = 0
     private var currentVarsByMod: MutableMap<String, MutableMap<String, Int>> = HashMap()
@@ -155,7 +154,13 @@ class VirtualKeyboardOverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        pkg = intent?.getStringExtra(EXTRA_PKG)?.takeIf { it.isNotBlank() } ?: pkg
+        // A sticky restart has lost the target package. Never attach to the default game.
+        val target = intent?.getStringExtra(EXTRA_PKG)
+        if (target.isNullOrBlank() || !Control.supported(target) || Control.inGameKeyboard(target)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        pkg = target
         intent?.getStringExtra(EXTRA_MOD)?.takeIf { it.isNotBlank() }?.let { preferredMod = it }
         if (rootView == null) {
             attachView()
@@ -228,8 +233,6 @@ class VirtualKeyboardOverlayService : Service() {
                 if (selArr != null) {
                     for (i in 0 until selArr.length()) selArr.optString(i).takeIf { it.isNotEmpty() }?.let(selected::add)
                 }
-                val exps = ctl.optJSONObject("experiments")
-                val lc = exps?.optBoolean("logicCore", false) ?: false
                 val labels = Labels.read(File(filesDir, "labels/library.json"))
                 val allMods = Importer.list(Control.mods(filesDir), Control.models(targetPkg))
                 val varsObj = ctl.optJSONObject("variables")
@@ -256,7 +259,7 @@ class VirtualKeyboardOverlayService : Service() {
                     }
                     varsMap[m.name] = cur
                     val display = labels[m.name]?.takeIf { it.isNotBlank() } ?: m.name
-                    val lm = LoadedMod(m.name, display, isEn, manifest, variants, ks)
+                    val lm = LoadedMod(m.name, display, isEn && ctl.optBoolean("enabled", false), manifest, variants, ks)
                     if (isEn) enabledList.add(lm) else otherList.add(lm)
                 }
                 // Fallback: if no enabled mod has keys, also scan any converted mod with keys so the user still sees something useful.
@@ -275,14 +278,13 @@ class VirtualKeyboardOverlayService : Service() {
                         if (otherList.size >= 8) break
                     }
                 }
-                Triple(lc, enabledList + otherList, varsMap)
+                Pair(enabledList + otherList, varsMap)
             }.getOrNull()
 
             if (result != null) {
                 mainHandler.post {
-                    logicCore = result.first
-                    loadedMods = result.second
-                    currentVarsByMod = result.third
+                    loadedMods = result.first
+                    currentVarsByMod = result.second
                     val pref = preferredMod
                     if (pref != null) {
                         val idx = loadedMods.indexOfFirst { it.name == pref }
@@ -303,7 +305,7 @@ class VirtualKeyboardOverlayService : Service() {
         val holds = activeHoldsByMod.getOrPut(m.name) { HashSet() }
         val result = KeyBinds.trigger(
             m.keySet, code, mods, curModelVars, sessionRaw,
-            m.variants?.values, m.variants?.defaults, cycles, holds,
+            m.variants?.values, m.variants?.defaults, cycles, holds, m.enabled,
         )
         sessionRaw.clear()
         sessionRaw.putAll(result.rawState)
@@ -312,12 +314,11 @@ class VirtualKeyboardOverlayService : Service() {
         if (result.handled()) {
             val targetPkg = pkg
             val modelName = m.name
-            val useLogic = logicCore
             val updates = LinkedHashMap(result.modelUpdates)
             val actions = ArrayList(result.logicActions)
             worker.execute {
                 runCatching {
-                    if (useLogic && actions.isNotEmpty()) {
+                    if (actions.isNotEmpty()) {
                         actions.forEachIndexed { idx, act ->
                             val vWrite = if (idx == actions.lastIndex) updates else emptyMap()
                             Control.keyInputWithVariables(targetPkg, modelName, act.file, act.section, act.back, act.select, act.hold, vWrite)

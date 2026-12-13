@@ -175,7 +175,7 @@ private fun decodeMenuAsset(file: File): ImageBitmap? {
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
     }
-    val rgba = NativeBridge.decodeTexture(bytes, 2048) ?: return null
+    val rgba = NativeBridge.decodeTexture(bytes) ?: return null
     if (rgba.size < 8) return null
     val header = ByteBuffer.wrap(rgba, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
     val w = header.int

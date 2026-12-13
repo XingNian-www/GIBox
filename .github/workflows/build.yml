@@ -20,7 +20,8 @@ jobs:
         with:
           gradle-version: '9.7.1'
       # compileSdk 37.1 and build-tools are downloaded by AGP (licenses accepted by setup-android).
-      - run: sdkmanager 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - run: sdkmanager 'ndk;27.2.12479018' 'cmake;3.31.6'
+      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools
       - run: python3 tools/check_source.py && python3 tools/test_host.py
       - name: Decode signing keystore
         id: keystore
@@ -57,10 +58,10 @@ jobs:
           out="$RUNNER_TEMP/GIBox-$type-${GITHUB_SHA::7}.apk"
           cp "${apks[0]}" "$out"
           echo "APK_PATH=$out" >> "$GITHUB_ENV"
-      - name: Verify packaged ART profile and Android 12+ metadata
+      - name: Verify packaged ART profile and default GIMI libraries
         run: |
           python3 - <<'PY'
-          import os
+          import hashlib, json, os
           from zipfile import ZIP_STORED, ZipFile
 
           with ZipFile(os.environ["APK_PATH"]) as apk:
@@ -70,6 +71,17 @@ jobs:
                   if entry.compress_type != ZIP_STORED or not data.startswith(magic) or len(data) <= 8:
                       raise SystemExit(f"Invalid packaged ART file: {name}")
                   print(f"{name}: {len(data)} bytes")
+              root = "assets/gimi-libraries/"
+              index = json.loads(apk.read(root + "deploy.json"))
+              for name, expected in index["files"].items():
+                  data = apk.read(root + name)
+                  if len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]:
+                      raise SystemExit(f"Invalid default GIMI asset: {name}")
+              registry = json.loads(apk.read(root + "texture.json"))
+              required = {"vs", "ps", "cs"}
+              stages = {entry["stage"] for entry in registry["gpuShaders"]}
+              if missing := required - stages:
+                  raise SystemExit(f"Default GIMI shader stages missing: {', '.join(sorted(missing))}")
           PY
       - uses: actions/upload-artifact@v7
         with:

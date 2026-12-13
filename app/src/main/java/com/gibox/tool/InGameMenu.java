@@ -250,7 +250,7 @@ final class InGameMenu {
         Bitmap b=cache.get(file);if(b!=null)return b;
         Json.check(file.length()<=64L<<20,"菜单贴图过大");byte[] data=Files.readAllBytes(file.toPath());
         if(file.getName().endsWith(".dds")){
-            ByteBuffer buf=ByteBuffer.wrap(NativeBridge.decodeTexture(data,1536)).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer buf=ByteBuffer.wrap(NativeBridge.decodeTexture(data)).order(ByteOrder.LITTLE_ENDIAN);
             int w=buf.getInt(),h=buf.getInt();Json.check(w>0&&h>0&&4L*w*h==buf.remaining(),"DDS 尺寸无效");
             int[] pixels=new int[w*h];
             for(int i=0;i<pixels.length;i++){int rgba=buf.getInt();pixels[i]=(rgba&0xff00ff00)|((rgba&255)<<16)|((rgba>>>16)&255);}

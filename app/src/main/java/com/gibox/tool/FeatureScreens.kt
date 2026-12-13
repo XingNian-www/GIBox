@@ -98,7 +98,7 @@ internal fun FeatureResults(state: AppState, query: String, open: (Feature) -> U
         }
     }
     ClientRow(state)
-    if (results.isEmpty()) Footer(text = if (query.isBlank()) "搜索模组管理、辅助功能、设置或关于" else "没有找到相关功能")
+    if (results.isEmpty()) Footer(text = if (query.isBlank()) "可搜索模组 辅助功能以及设置" else "没有找到相关功能")
     else Group {
         results.forEachIndexed { index, feature ->
             if (index > 0) Divider()
@@ -121,7 +121,7 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
         val values = remember(state.game, revision) {
-            listOf(state.hideUid(), state.npcModels(), state.synthesisButton(), state.cameraFade() == "disabled")
+            listOf(state.hideUid(), state.synthesisButton(), state.cameraFade() == "disabled")
         }
         val fit = remember(state.game, revision) { state.loadingFit() }
         val inGameKb = remember(state.game, revision) { state.inGameKeyboard() }
@@ -130,24 +130,22 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
             ToggleRow(
                 "游戏内虚拟键盘（Xposed 免权限）",
                 inGameKb,
-                "通过 Xposed 在游戏窗口内显示可拖动 PC 虚拟键盘，零悬浮窗权限、不杀后台，进游戏自动出现",
+                "在游戏窗口内显示可拖动的按键面板，无需悬浮窗权限",
                 modifier = focusRow("游戏内虚拟键盘（Xposed 免权限）", target),
             ) { state.setInGameKeyboard(it) }
             Divider()
             ToggleRow(
                 "独立进程悬浮键盘（支持 ROOT 授权）",
                 overlayOn,
-                "运行在 GIBox 自身进程，不向游戏挂窗口；无权限时支持 ROOT 一键静默授权",
+                "由 GIBox 显示，需悬浮窗权限。与游戏内虚拟键盘二选一",
                 modifier = focusRow("独立进程悬浮键盘（支持 ROOT 授权）", target),
             ) { state.setFloatingKeyboard(it) }
             Divider()
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
-            ToggleRow("角色 MOD 同时替换对应 NPC", values[1], modifier = focusRow("角色 MOD 同时替换对应 NPC", target), change = state::setNpcModels)
+            ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
             Divider()
-            ToggleRow("随身合成台", values[2], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
-            Divider()
-            ToggleRow("取消角色渐隐", values[3], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
+            ToggleRow("取消角色渐隐", values[2], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
             Divider()
             ChoiceRow("加载图片比例", fit, Control.LOADING_FITS.zip(Control.LOADING_FIT_LABELS),
                 modifier = focusRow("加载图片比例", target), change = state::setLoadingFit)
@@ -160,8 +158,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
     PreferencePage("设置", state::back) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
+        val textureResolution = remember(state.game, revision) { state.textureResolution() }
         val hashMode = remember(state.game, revision) { state.hashMode() }
-        val textureRes = remember(state.game, revision) { state.textureResolution() }
         Group {
             ActionRow("打开 Mods 文件夹", showNext = true,
                 modifier = focusRow("打开 Mods 文件夹", target)) { state.openFolder(state.modsRoot) }
@@ -172,21 +170,16 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
             Divider()
-            ChoiceRow("MOD 贴图分辨率", textureRes,
-                listOf("auto" to "智能高清（推荐）", "1024" to "1K（省内存）", "2048" to "2K（全高清）", "4096" to "4K（原画）"),
-                when (textureRes) {
-                    "1024" -> "全部贴图最高 1024，体积最小、加载最快"
-                    "2048" -> "全部贴图最高 2048，画面清晰与内存均衡"
-                    "4096" -> "保留最高 4096 原画，显存与体积开销较大"
-                    else -> "主贴图最高 2048，光照/法线最高 1024；超多款式自动降档防爆内存"
-                } + "。对新导入或重新转换的 MOD 生效",
+            ChoiceRow("MOD 贴图分辨率", textureResolution,
+                listOf("auto" to "默认", "1024" to "1K", "2048" to "2K", "4096" to "4K"),
+                "新导入或重新转换时生效。模型贴图和纯贴图的回退图默认上限 1K，高分辨率会增加内存和存储占用",
                 modifier = focusRow("MOD 贴图分辨率", target), change = state::setTextureResolution)
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {
-                    "match" -> "模型上传时计算 hash，匹配角色、NPC 和怪物部件；可常开"
-                    "collect" -> "匹配并记录出现过的网格；采集完成后改回匹配"
-                    "full" -> "计算全部 hash 并记录诊断报告，开销较大"
+                    "match" -> "模型上传时计算 hash 匹配角色 NPC 和怪物部件"
+                    "collect" -> "匹配并记录出现过的网格"
+                    "full" -> "计算全部 hash 并记录诊断报告"
                     else -> "仅使用内置和本机已采集的 hash 表"
                 } + "。重启游戏后生效", modifier = focusRow("hash 模式", target), change = state::setHashMode)
         }
@@ -194,6 +187,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("关于界面设置", showNext = true, click = { state.open(Screen.AboutSettings) })
             Divider()
             ActionRow("调试", showNext = true, click = { state.open(Screen.Debug) })
+            Divider()
+            ActionRow("在游戏中打开 GIMI 指南", "运行游戏并启用 MOD 后使用", click = state::openGimiGuide)
         }
     }
 }
@@ -201,27 +196,11 @@ internal fun SettingsScreen(state: AppState, target: String?) {
 @Composable
 internal fun DebugScreen(state: AppState, target: String?) {
     PreferencePage("调试", state::back) {
+        ClientRow(state, showIcon = false)
         val revision = state.revision
-        val strategy = remember(state.game, revision) { state.textureMods("strategy", "auto") }
-        val lod = remember(state.game, revision) { state.textureMods("lod", "full") }
-        val animation = remember(state.game, revision) { state.experimentInt("animationMode").toString() }
-        val lodPin = remember(state.game, revision) { state.lodPin() }
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
         Group {
-            ChoiceRow("替换方式", strategy, listOf("auto" to "自动（默认）", "diagnose" to "只检查，不替换",
-                "direct" to "直接改游戏材质", "clone" to "复制材质再改"),
-                "其他方式用于对比排查，切换前会先还原", modifier = focusRow("替换方式", target)) { state.setTextureMods("strategy", it) }
-            Divider()
-            ChoiceRow("远处的简化模型", lod, listOf("full" to "只换完整模型", "migrate" to "简化模型也换"),
-                "只替换核对一致的简化模型", modifier = focusRow("远处的简化模型", target)) { state.setTextureMods("lod", it) }
-            Divider()
-            ToggleRow("被替换的角色不保持完整模型", !lodPin, "允许游戏正常切换模型精度",
-                modifier = focusRow("被替换的角色不保持完整模型", target)) { state.setLodPin(!it) }
-            Divider()
-            ChoiceRow("动画播放方式", animation, listOf("0" to "缓存帧网格", "1" to "动态网格", "2" to "暂停（初始帧）"),
-                "切换后自动重建，只影响带动画的 MOD", modifier = focusRow("动画播放方式", target)) { state.setExperiment("animationMode", it.toInt()) }
-            Divider()
             ToggleRow("不使用 3DMigoto 转换", skip3dm, "开启后使用内置转换器。应用到已有 MOD 需重新转换",
                 modifier = focusRow("不使用 3DMigoto 转换", target)) { state.setExperiment("skip3dmConversion", it) }
             Divider()

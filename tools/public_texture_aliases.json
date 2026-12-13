@@ -1,0 +1,20 @@
+[
+  {"pc": "0e22a02d", "android": "618636df", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_MengDe", "sha256": "ece511822fbe346c4137b4877ceed7036f46e277defb7716b0b310d2ff599b37"},
+  {"pc": "e215b20a", "android": "bfc047b0", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_LiYue", "sha256": "76bb681caca6120eb432f8c74de4035c457119ad49cef1b1718949bb47ea38ab"},
+  {"pc": "d7b6f066", "android": "ccc00807", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Dragonspine", "sha256": "f26b6a42f3474a026b61db3bfd86a6b9e64aaa40afad6a6936e068f09affd55d"},
+  {"pc": "f7659a3a", "android": "afc45efd", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Inazuma", "sha256": "993d7f64598e3cad3b207a770da08e6226ed3dc86b85469bd5f74b816e7609d5"},
+  {"pc": "4869caec", "android": "ec09364b", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Enkanomiya", "sha256": "e06189cc68ae443bbce135281ddd55bb373571e98c55152d4d0e14e1896ebcb7"},
+  {"pc": "910ff5fe", "android": "f132d855", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_TheChasm", "sha256": "1664f3c167c7ca750fdd3566c05dbdfdc9178498e374b7e759d32b1420e5e1a2"},
+  {"pc": "593c1434", "android": "bd47faeb", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Sumeru", "sha256": "70e5f845f1bfe78ea4ad113cf05b66e31f7ba94f0f1321cb3df89d878c6a9ace"},
+  {"pc": "08b0e6b4", "android": "a26b0bde", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Deshret", "sha256": "fb4eec00be09abd1bd582ddf097785970bc6f8cb3b415ddd0d96f4e237fbd0e7"},
+  {"pc": "59fed606", "android": "c879b6ce", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Fontaine", "sha256": "33f7a3c17cc5fe88e01b773cbba5f02661efc54fb8f34aca3d7ee5bd40912d1e"},
+  {"pc": "121d3c8f", "android": "483a5dfb", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Dungeon", "sha256": "759f697393be2022b0d04ac7fbd8667a04362ea2d521da5ba8cdae64e9c80d08"},
+  {"pc": "874fa63b", "android": "adee27c5", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Homeworld", "sha256": "64d0baa1e229eb6133d0f1a0eb092205cf4a7650c7076a3460a19102d6143519"},
+  {"pc": "a292accf", "android": "5716e16e", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_ChenyuValley", "sha256": "c557e8c820554e02871aa56d5f887a8cdf8fb91460cd5e47db6bd58f937027da"},
+  {"pc": "66196151", "android": "e4b7f1c7", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Natlan", "sha256": "f14fe3368ea5710fab88fc1306720a7270c07da3fc78a78693ca8cf7e9d1ce06"},
+  {"pc": "8686954c", "android": "e9d61b5b", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_EasybreezeHolidayResort", "sha256": "100841192f7e2545db1d705fda409e0068ed5072394fa8c8f2cb98de06fc2962"},
+  {"pc": "5352112f", "android": "b016ca9b", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_NodKrai", "sha256": "ed5f6361685b83a73469e94a607d4374c753a42523f22bfab065f91b9a26b39b"},
+  {"pc": "cb3097a8", "android": "5046c60a", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Firmament", "sha256": "c026581c9ea2640fbbd4e5e17416653d45230b46004370bf14f7a1764d958bbb"},
+  {"pc": "35708c77", "android": "4ec6aa0c", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_MoonCanon", "sha256": "602abe9ae6001a30c9cf425954fde0cb069c895b5720e57c3eba75c0797a4aa2"},
+  {"pc": "e59a0109", "android": "f662d9cc", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Snezhnaya", "sha256": "c0fd5cc8066f526e3bd3e5732bc9e1b7f2518263f8e8ea2845a51c080ae9c653"}
+]

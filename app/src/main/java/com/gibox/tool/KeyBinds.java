@@ -621,10 +621,10 @@ public final class KeyBinds {
 
     /**
      * Load a model's PC key bindings from:
-     * 1) modelDir/keys.json (written by converter for every model),
-     * 2) sourceDir INIs (fallback for already-converted legacy models without keys.json),
+     * 1) modelDir/keys.json (published by the app for game-side readers),
+     * 2) sourceDir INIs on cache miss or upgrade,
      * 3) modelDir/model.json logic.keys (final fallback when source folder was deleted).
-     * Always tags entries that also exist in model.json logic.keys so logic-core press events can fire alongside variable sync.
+     * Tag logic.keys so an active runtime can own those sections instead of pre-writing their variables.
      */
     public static KeySet load(File modelDir, File sourceDir) {
         KeySet out = null;
@@ -654,12 +654,10 @@ public final class KeyBinds {
                     Map<String, Bundle> prevBundles = out != null ? out.bundles : null;
                     Map<String, Integer> prevDefaults = out != null ? out.defaults : null;
                     KeySet fresh = extractFromTexts(texts, prevBundles, prevDefaults);
-                    if (!fresh.isEmpty()) {
-                        out = fresh;
-                        // Persist the upgraded cache for readers without source access.
-                        if (modelDir != null && modelDir.isDirectory()) {
-                            try { writeJson(new File(modelDir, FILE), fresh); } catch (Exception ignored) {}
-                        }
+                    out = fresh;
+                    // Cache empty results too, so a library refresh need not parse a keyless MOD again.
+                    if (modelDir != null && modelDir.isDirectory()) {
+                        try { writeJson(new File(modelDir, FILE), fresh); } catch (Exception ignored) {}
                     }
                 }
             } catch (Exception ignored) {}
@@ -673,7 +671,7 @@ public final class KeyBinds {
             for (ModelManifest.Key mk : manifest.keys) bySec.put(mk.file + ":" + lower(mk.section), mk);
             for (Entry e : out.entries) {
                 ModelManifest.Key mk = bySec.get(e.stateKey());
-                if (mk != null) { e.hasLogicKey = true; e.file = mk.file; }
+                if (mk != null) { e.hasLogicKey = true; e.section = mk.section; }
             }
         }
         return out;
@@ -756,9 +754,16 @@ public final class KeyBinds {
             Map<String, Integer> modelDefaults,
             Map<String, Integer> cycleIndices,
             Set<String> activeHolds) {
+        return trigger(set, pressedKey, heldMods, currentModelVars, sessionRaw, modelVarChoices, modelDefaults, cycleIndices, activeHolds, true);
+    }
+
+    public static TriggerResult trigger(KeySet set, String pressedKey, int heldMods,
+            Map<String, Integer> currentModelVars, Map<String, Integer> sessionRaw,
+            Map<String, List<Integer>> modelVarChoices, Map<String, Integer> modelDefaults,
+            Map<String, Integer> cycleIndices, Set<String> activeHolds, boolean runtimeEnabled) {
         List<Match> matches = set.match(pressedKey, heldMods);
         String chordLabel = new KeyChord(pressedKey, heldMods, 0, false, "").label();
-        return executeMatches(set, matches, chordLabel, currentModelVars, sessionRaw, modelVarChoices, modelDefaults, cycleIndices, activeHolds);
+        return executeMatches(set, matches, chordLabel, currentModelVars, sessionRaw, modelVarChoices, runtimeEnabled, cycleIndices, activeHolds);
     }
 
     public static TriggerResult triggerEntry(
@@ -776,7 +781,7 @@ public final class KeyBinds {
             : (entry.binds.isEmpty() ? new KeyChord("", 0, 0, false, "") : entry.binds.get(0));
         String label = c.key.isEmpty() ? entry.displayName() : c.label();
         return executeMatches(set, Collections.singletonList(new Match(entry, back, c)), label,
-            currentModelVars, sessionRaw, modelVarChoices, modelDefaults, cycleIndices, activeHolds);
+            currentModelVars, sessionRaw, modelVarChoices, true, cycleIndices, activeHolds);
     }
 
     private static TriggerResult executeMatches(
@@ -786,7 +791,7 @@ public final class KeyBinds {
             Map<String, Integer> currentModelVars,
             Map<String, Integer> sessionRaw,
             Map<String, List<Integer>> modelVarChoices,
-            Map<String, Integer> modelDefaults,
+            boolean runtimeEnabled,
             Map<String, Integer> cycleIndices,
             Set<String> activeHolds) {
         TriggerResult res = new TriggerResult();
@@ -798,12 +803,36 @@ public final class KeyBinds {
 
         Map<String, Integer> changedRaw = new LinkedHashMap<>();
         List<String> notes = new ArrayList<>();
+        Set<String> dispatched = new HashSet<>();
         for (Match m : matches) {
             Entry e = m.entry;
             String secKey = e.stateKey();
             boolean cycle = "cycle".equals(e.type);
-            boolean release = "hold".equals(e.type) && activeHolds != null && activeHolds.contains(secKey);
             if (m.back && !cycle) continue;
+            if (!dispatched.add(secKey)) continue;
+            // The core applies variable overrides before processing keys. Pre-writing a
+            // preset would step back twice or replace a hold's original value.
+            if (runtimeEnabled && e.hasLogicKey) {
+                String hold = null;
+                if ("hold".equals(e.type)) {
+                    boolean down = activeHolds == null || !activeHolds.remove(secKey);
+                    if (down && activeHolds != null) activeHolds.add(secKey);
+                    hold = down ? "down" : "up";
+                }
+                res.matchedSections.add(e.section);
+                // appShortcut expands the first chord to every matching section in this INI library.
+                // Explicit hold edges are section-local and must never be folded into a press.
+                List<KeyChord> shortcuts = m.back ? e.backBinds : e.binds;
+                if (hold == null && !shortcuts.isEmpty()) {
+                    KeyChord first = shortcuts.get(0);
+                    String id = "chord:" + e.file + ":" + first.key + ":" + first.reqMods + ":" + first.forbidMods;
+                    if (!dispatched.add(id)) continue;
+                }
+                res.logicActions.add(new LogicAction(e.file, e.section, m.back, -1, hold));
+                notes.add(e.displayName() + (hold == null ? "" : ("down".equals(hold) ? " 按住" : " 松开")));
+                continue;
+            }
+            boolean release = "hold".equals(e.type) && activeHolds != null && activeHolds.contains(secKey);
             if (!cycle && !release && !e.condition.isEmpty() && !evalCondition(e.condition, evalEnv)) continue;
             if (cycle) {
                 int n = e.presets.size();
@@ -819,16 +848,9 @@ public final class KeyBinds {
                     next = (next+n)%n;
                 }
                 if (cycleIndices != null) cycleIndices.put(secKey,next);
-                // XXMI moves the cursor before testing the target preset. Forward
-                // even a blocked step to keep smart=false native cursors in sync.
+                // XXMI moves the cursor before testing the target preset.
                 String condition = cell(column(e.condition,true),next);
-                if (!condition.isEmpty() && !evalCondition(condition,evalEnv)) {
-                    if (e.hasLogicKey) {
-                        res.matchedSections.add(e.section);
-                        res.logicActions.add(new LogicAction(e.file,e.section,m.back,-1,null));
-                    }
-                    continue;
-                }
+                if (!condition.isEmpty() && !evalCondition(condition,evalEnv)) continue;
                 res.matchedSections.add(e.section);
                 Preset p = e.presets.get(next);
                 for (Map.Entry<String, Integer> ve : p.values.entrySet()) {
@@ -836,7 +858,6 @@ public final class KeyBinds {
                     changedRaw.put(ve.getKey(), ve.getValue());
                 }
                 notes.add(e.displayName() + " " + (next + 1) + "/" + e.presets.size());
-                if (e.hasLogicKey) res.logicActions.add(new LogicAction(e.file, e.section, m.back, p.special ? -1 : next, null));
             } else if ("toggle".equals(e.type) || "hold".equals(e.type)) {
                 res.matchedSections.add(e.section);
                 boolean hold = "hold".equals(e.type);
@@ -867,7 +888,6 @@ public final class KeyBinds {
                     }
                 }
                 notes.add(e.displayName() + (hold ? (on ? " 按住" : " 松开") : (on ? " 开" : " 关")));
-                if (e.hasLogicKey) res.logicActions.add(new LogicAction(e.file,e.section,false,-1,hold ? (on ? "down" : "up") : null));
             } else {
                 res.matchedSections.add(e.section);
                 // activate
@@ -878,7 +898,6 @@ public final class KeyBinds {
                     }
                 }
                 notes.add(e.displayName());
-                if (e.hasLogicKey) res.logicActions.add(new LogicAction(e.file, e.section, false, -1, null));
             }
         }
         res.rawState.putAll(raw);

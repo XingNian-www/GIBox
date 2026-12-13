@@ -29,14 +29,57 @@ int main(int argc,char**argv){
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--menu2d"){std::cout<<menu2dJson(text(argv[2]))<<"\n";return 0;}
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
- if(argc==2){std::string p=argv[1];auto m=loadModelFile(p);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
-  for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());}
-  if(m->animation.present())for(size_t i=0;i<m->animation.frames.size();i++){auto frame=loadModelFile(p,false,false,int(i),m->generation);assert(frame->parts.size()==m->parts.size());}
+ if(argc==2){std::string p=argv[1];auto m=loadModelFile(p,true,true,-1,{},false,true);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
+  if(std::any_of(s.parts.begin(),s.parts.end(),[](const auto& part){return !staticModelPart(part);})){
+   auto unity=loadModelFile(p,false,false,-1,m->generation,false,false,true);
+   size_t i=0;
+   for(const auto& part:s.parts){if(staticModelPart(part)){assert(unity->parts.at(i++).spec.name==part.name);}}
+   assert(unity->parts.size()==i);
+  }
+  for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());
+   if(part.pcMatrixView){
+    const auto mesh=packVulkanSkin(part,{},1,{},true);
+    assert(mesh.pcMatrixView==part.pcMatrixView&&mesh.requiredBones<=part.pcMatrixView);
+    for(unsigned vertex=0;vertex<mesh.vertices;vertex++){
+     const auto* raw=part.weights.data()+32*vertex;
+     const auto* uploaded=mesh.weights.data()+32*vertex;
+     for(unsigned lane=0;lane<4;lane++){
+      const auto joint=u32(raw+16+4*lane);
+      const auto weight=f32(raw+4*lane);
+      assert(u32(uploaded+16+4*lane)<part.pcMatrixView);
+      if(joint>=part.pcMatrixView||weight==0){
+       assert(f32(uploaded+4*lane)==0&&u32(uploaded+16+4*lane)==0);
+      }else assert(u32(uploaded+16+4*lane)==joint&&f32(uploaded+4*lane)==weight);
+     }
+    }
+   }
+   if(part.transparency){
+    const auto& extra=*part.transparency;
+    const auto mesh=packVulkanSkin(part,{},1,{},true,true);
+    assert(mesh.vertices==part.geo.n+extra.geo.n);
+    assert(mesh.indices.size()==uint64_t(part.geo.ni+extra.geo.ni)*mesh.indexBytes);
+    assert(mesh.weights.size()==32u*mesh.vertices&&mesh.rest.size()==40u*mesh.vertices);
+    const auto indexAt=[&](size_t index){const auto* at=mesh.indices.data()+index*mesh.indexBytes;return mesh.indexBytes==2?unsigned(at[0])+256u*at[1]:u32(at);};
+    for(size_t i=0;i<part.geo.ni;++i){assert(indexAt(i)==u32(part.geo.idx()+4*i));}
+    for(size_t i=0;i<extra.geo.ni;++i){assert(indexAt(part.geo.ni+i)==part.geo.n+u32(extra.geo.idx()+4*i));}
+    assert(!loadModelFile(p,false,false)->parts.at(&part-m->parts.data()).transparency);
+   }
+  }
+  if(m->animation.present())for(size_t i=0;i<m->animation.frames.size();i++){
+   auto frame=loadModelFile(p,false,false,int(i),m->generation,false,m->animation.liveEffects);
+   assert(frame->parts.size()==m->parts.size());
+   if(m->animation.liveEffects){
+    assert(!m->animation.frames[i].state.empty());
+    for(const auto& name:m->animation.frames[i].texFxTextures){
+     assert(frame->shaderTextures.count(name)||frame->shaderTextures.count(name+":flip"));
+    }
+   }
+  }
   if(m->logic.present()&&!m->animation.present()){LogicDriver d(m->logic);
    for(size_t i=0;i<m->logic.assignments.size();i++){for(auto& kv:m->logic.assignments[i])assert(d.set(kv.first,kv.second));d.reselect();
     if(d.frame()<0||m->logic.choices[size_t(d.frame())]!=m->logic.choices[i]){std::cerr<<"logic outfit "<<i<<": driver picked "<<d.frame()<<"; "<<d.miss<<"\n";return 1;}}
    std::cout<<"Native logic: "<<d.summary()<<"; every outfit picked when its values are set\n";}
-  if(m->logic.present()&&m->animation.present()){LogicDriver d(m->logic);assert(d.frame()>=0);FrameLoop loop(m->animation);loop.tick(0);d.tick(0,0);
+  if(m->logic.present()&&m->animation.present()&&!m->animation.liveEffects){LogicDriver d(m->logic);assert(d.frame()>=0);FrameLoop loop(m->animation);loop.tick(0);d.tick(0,0);
    for(uint32_t t=1;t<=60;t++){loop.tick(t);d.tick(t,t/60.0);if(m->logic.choices[size_t(d.frame())]!=m->logic.choices[loop.current]){std::cerr<<"logic frame "<<d.frame()<<" vs FrameLoop "<<loop.current<<" at "<<t<<"\n";return 1;}}
    std::cout<<"Native logic: "<<d.summary()<<"; 60 frames as FrameLoop\n";}
   if(exists(p+"/learned.json"))learnedOf(JsonParser(text(p+"/learned.json")).parse());
@@ -68,7 +111,7 @@ int main(int argc,char**argv){
  // ---- the checks: every one names what is wrong
  auto bad=root+"/bad";
  refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"gibox-model","other-model");};},"不是 GIBox 模型");
- refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":5");};},"不支持的版本");
+ refused(bad,[](Spec& s){s.edit=[](std::string& j){replaceIn(j,"\"version\":1","\"version\":7");};},"不支持的版本");
  refused(bad,[](Spec& s){s.character(9999);},"角色 ID 超出范围");
  refused(bad,[](Spec& s){s.character(0);},"须指定角色 ID 或角色名称");
  refused(bad,[](Spec& s){s.character(0,{"Citlali"});},"角色名称无效");
@@ -150,18 +193,48 @@ int main(int argc,char**argv){
  auto j=JsonParser("{\"enabled\":true,\"selected\":[\"\\u6a21\\u578b\",\"\\ud83d\\ude00\"],\"cycle\":2}").parse();assert(j.at("selected").array[0].string=="模型");assert(j.at("cycle").number==2);rejects([]{JsonParser("{\"a\":1,\"a\":2}").parse();});rejects([]{JsonParser("[01]").parse();});rejects([]{JsonParser("\"\\ud800\"").parse();});
  Bytes note(32);put32(note.data(),4);put32(note.data()+4,16);put32(note.data()+8,3);put32(note.data()+12,0x00554e47);for(int i=0;i<16;i++)note[16+i]=i;Elf64_Phdr ph{};ph.p_type=PT_NOTE;ph.p_memsz=note.size();auto id=loadedBuildId(reinterpret_cast<Ptr>(note.data()),&ph,1,sizeof(ph));assert(id=="000102030405060708090a0b0c0d0e0f"&&id!=abi::buildId);ph.p_memsz=16;rejects([&]{loadedBuildId(reinterpret_cast<Ptr>(note.data()),&ph,1,sizeof(ph));});
  Bytes dds(136);put32(dds.data(),0x20534444);put32(dds.data()+4,124);put32(dds.data()+12,3);put32(dds.data()+16,3);put32(dds.data()+76,32);put32(dds.data()+80,4);put32(dds.data()+84,0x31545844);dds[128]=0;dds[129]=0xf8;auto tex=decodeDds(dds);assert(tex.w==3&&tex.h==3&&tex.pixels.size()==36&&tex.pixels[0]==255&&tex.pixels[3]==255);dds.pop_back();rejects([&]{decodeDds(dds);});
+ {Bytes source(148);auto set=[&](size_t at,uint32_t value){put32(source.data()+at,value);};
+  set(0,0x20534444);set(4,124);set(12,2);set(16,2);set(28,1);set(76,32);set(80,4);set(84,0x30315844);
+  set(128,29);set(132,3);set(140,1);
+  const Bytes base{0,0,0,0,255,255,255,0,0,0,0,255,255,255,255,255};
+  source.insert(source.end(),base.begin(),base.end());
+  auto srgb=decodeModelDds(source,true);assert(srgb.color==TextureColor::Srgb&&!srgb.linear(true)&&srgb.mips==2);
+  assert(std::equal(base.begin(),base.end(),srgb.pixels.begin())&&Bytes(srgb.pixels.begin()+16,srgb.pixels.end())==Bytes({188,188,188,128}));
+  auto forced=decodeModelDds(source,false,TextureColor::Linear);assert(forced.linear(false)&&forced.pixels[16]==128&&forced.pixels[19]==128);
+  set(128,28);auto linear=decodeModelDds(source,false);assert(linear.linear(false)&&Bytes(linear.pixels.begin()+16,linear.pixels.end())==Bytes({128,128,128,128}));
+  set(28,2);source.insert(source.end(),{6,18,47,23});auto authored=decodeModelDds(source,false);
+  assert(Bytes(authored.pixels.begin()+16,authored.pixels.end())==Bytes({6,18,47,23}));
+  flipRows(authored);assert(authored.pixels[3]==255&&authored.pixels[11]==0&&authored.pixels.back()==23);
+  auto ref=detail::textureRef(JsonParser(R"({"width":2,"height":2,"mips":2,"colorSpace":"linear","data":[0,20]})").parse(),20,"mip");
+  assert(ref.mips==2&&ref.linear(false)&&ref.decoded(authored.pixels).mips==2);
+  source.pop_back();rejects([&]{decodeModelDds(source,false);});
+  set(12,1);set(16,4096);source.resize(148+4*(4096+2048),0);source[148+4*4096]=77;
+  auto original=decodeModelDds(source,false);
+  assert(original.w==1024&&original.pixels==decodeModelDds(source,false,TextureColor::Role,1024).pixels);
+  auto half=decodeModelDds(source,false,TextureColor::Role,2048);
+  assert(half.w==2048&&half.h==1&&half.mips==12&&half.pixels[0]==77);
+  auto full=decodeModelDds(source,false,TextureColor::Role,4096);
+  assert(full.w==4096&&full.mips==13&&full.pixels[4*4096]==77);
+  rejects([&]{decodeModelDds(source,false,TextureColor::Role,0);});
+ }
+ {Bytes source(148+16);auto set=[&](size_t at,uint32_t value){put32(source.data()+at,value);};
+  set(0,0x20534444);set(4,124);set(12,3);set(16,4);set(28,2);set(76,32);set(80,4);set(84,0x30315844);
+  set(128,72);set(132,3);set(140,1);source[149]=0xf8;source[157]=0x07;
+  auto packed=packBlockDds(source);
+  auto full=decodeGpuDds(source,TextureColor::Role);
+  assert(full&&full->w==4&&full->h==3&&full->mips==2&&full->color==TextureColor::Srgb&&
+         full->pixels.size()==textureBytes(4,3,2));
+  assert(textureBytes(7,7,3,TextureStorage::Astc6x6)==96);
+  assert(packed&&packed->storage==TextureStorage::BC1&&packed->color==TextureColor::Srgb&&packed->mips==2);
+  assert(packed->pixels==Bytes(source.begin()+148,source.end()));
+  source.pop_back();rejects([&]{packBlockDds(source);});
+ }
  // The App's DDS decode returns at most 1024 a side, halved as ModelConverter.texture / TextureMod halve in Java: 2x2
  // box average, an odd last row or column dropped, the halving repeated while either side is over.
  {Texture big{5,3,Bytes(5*3*4)};for(size_t i=0;i<big.pixels.size();i++)big.pixels[i]=uint8_t(i*7);auto s1=shrinkTexture(big,2);
   assert(s1.w==2&&s1.h==1&&s1.pixels.size()==8);for(unsigned i=0;i<2;i++)for(unsigned c=0;c<4;c++){unsigned sum=0;for(unsigned y=0;y<2;y++)for(unsigned x=0;x<2;x++)sum+=big.pixels[((y*5)+i*2+x)*4+c];assert(s1.pixels[i*4+c]==uint8_t(sum/4));}
   auto same=shrinkTexture(big,8);assert(same.w==5&&same.h==3&&same.pixels==big.pixels);
   Texture tall{2,2048,Bytes(2*2048*4,9)};auto s2=shrinkTexture(tall,1024);assert(s2.w==1&&s2.h==1024&&s2.pixels==Bytes(1024*4,9));}
- // Proportional area-averaged resizeTexture preserves aspect ratio for non-power-of-two sizes and uses exact 2x2 halving for octaves.
- {Texture npot{300,200,Bytes(300*200*4)};for(size_t i=0;i<npot.pixels.size();i+=4){npot.pixels[i]=40;npot.pixels[i+1]=120;npot.pixels[i+2]=200;npot.pixels[i+3]=255;}
-  auto r1=resizeTexture(npot,200);assert(r1.w==200&&r1.h==133&&r1.pixels.size()==200*133*4);
-  assert(r1.pixels[0]==40&&r1.pixels[1]==120&&r1.pixels[2]==200&&r1.pixels[3]==255);
-  auto r2=resizeTexture(npot,512);assert(r2.w==300&&r2.h==200&&r2.pixels==npot.pixels);
-  Texture oct{64,32,Bytes(64*32*4,80)};auto r3=resizeTexture(oct,16);assert(r3.w==16&&r3.h==8&&r3.pixels==Bytes(16*8*4,80));}
  Fingerprint t{"Body","Avatar_Body_LOD1",23521,3,142},live{"Body","avatar_body (Clone)",23521,3,142};assert(matches(t,live)&&fingerprintOf(JsonParser(fingerprintJson(t)).parse()).mesh==t.mesh);
  assert(lowerLod("Body_LOD3")&&lowerLod("body_lod1 (Clone)")&&lowerLod("Body_LOD12 Instance")&&!lowerLod("Body")&&!lowerLod("Body_LOD0")&&!lowerLod("Body_LOD")&&!lowerLod("Body_LODx")&&!lowerLod("Lod1_Body"));
  live.mesh="avatar_body Instance";assert(matches(t,live));live.vertices++;assert(!matches(t,live));live.vertices--;live.mesh="Avatar_Face";assert(!matches(t,live));
@@ -189,15 +262,6 @@ int main(int argc,char**argv){
   m=mergeDraws({{6,3},{0,3}},{a,a},true);assert(m.size()==1&&joinedIndices(idx,m[0])==fixture::words32({6,7,8,0,1,2}));   // draw order, not buffer order
   m=mergeDraws({{0,0},{3,3}},{a,a},true);assert(m.size()==1&&m[0].ranges.size()==1&&m[0].ranges[0].start==3&&m[0].count==3);
   activeDraws({{{0,3},a,mid}},Assignment{{"$mid",0}},subs,rows);m=mergeDraws(subs,rows,true);assert(m.size()==1&&m[0].count==0&&joinedIndices(idx,m[0]).empty());   // nothing drawn
-  // Compact `when` formats: negated `deny` tuples and DNF `clauses` (including >16 vars up to 32).
-  {Variants vs;for(int i=0;i<20;i++)vs.vars.push_back({"$v"+std::to_string(i),{0,1,2,3}});
-   When wDeny=whenOf(JsonParser("{\"vars\":[\"$v0\",\"$v1\"],\"deny\":[[0,0],[1,2]]}").parse(),vs,"deny-test");
-   assert(wDeny.negate&&!drawn(wDeny,{{"$v0",0},{"$v1",0}})&&!drawn(wDeny,{{"$v0",1},{"$v1",2}})&&drawn(wDeny,{{"$v0",0},{"$v1",1}})&&drawn(wDeny,{{"$v0",3},{"$v1",3}}));
-   When wClauses=whenOf(JsonParser("{\"clauses\":[{\"$v0\":[1],\"$v1\":[0,2]},{\"$v19\":[3]}]}").parse(),vs,"clauses-test");
-   assert(wClauses.clauses.size()==2&&drawn(wClauses,{{"$v0",1},{"$v1",2},{"$v19",0}})&&drawn(wClauses,{{"$v0",0},{"$v1",0},{"$v19",3}})&&!drawn(wClauses,{{"$v0",1},{"$v1",1},{"$v19",0}}));
-   rejects([&]{whenOf(JsonParser("{\"clauses\":[{\"$nope\":[0]}]}").parse(),vs,"bad-var");});
-   rejects([&]{whenOf(JsonParser("{\"clauses\":[{\"$v0\":[99]}]}").parse(),vs,"bad-val");});
-  }
   rejects([&]{joinedIndices(idx,MergedDraw{a,{{9,6}},6});});rejects([&]{mergeDraws({{0,3}},{},true);});}
  // Texture swaps ("textures"): a material of its own onto a game renderer; always among the materials an assignment needs.
  {auto swaps=[](const std::string& list){return [list](Spec& x){x.textures=true;x.extraMaterials=1;x.edit=[list](std::string& j){replaceIn(j,",\"parts\":[",",\"textures\":"+list+",\"parts\":[");};};};
@@ -256,12 +320,36 @@ int main(int argc,char**argv){
    saved["$\\mods\\k\\a.ini\\armed"]=0;   // not persist: ignored, as upstream ignores it in d3dx_user.ini
    LogicDriver back(k,saved);assert(back.frame()==1&&back.restoredCount()==1&&back.restoredVar("$look")&&!back.restoredVar("$armed")&&!back.persistChanged());
    assert(back.press(k.keys[0]));back.tick(0,0);assert(back.frame()==1);back.tick(1,1/60.0);assert(back.frame()==2);   // no Present on the first tick; smart cycle goes on from the restored 1
-   // The App's panel: a cycle's preset chosen directly (its condition still applies), the state read back, other types refused.
+   // Conditional cycles must be stepped through the original key.
    using In=LogicDriver::KeyInput;
-   assert(back.input(k.keys[0],In::Select,0));back.tick(2,2/60.0);assert(back.frame()==0&&back.keyStates()[0].current==0&&back.keyStates()[0].name=="KeyLook");
+   assert(!back.input(k.keys[0],In::Select,0));assert(back.press(k.keys[0]));back.tick(2,2/60.0);assert(back.frame()==0&&back.keyStates()[0].current==0&&back.keyStates()[0].name=="KeyLook");
    assert(!back.input(k.keys[0],In::Select,3)&&!back.input(k.keys[1],In::Select,0)&&!back.input(k.keys[0],In::Back)&&!back.input(k.keys[0],In::HoldDown));
-   assert(back.set("$armed",0));assert(back.input(k.keys[0],In::Select,2));back.tick(3,3/60.0);assert(back.frame()==0);   // condition not met: as stepping
-   assert(back.set("$armed",1));assert(back.input(k.keys[0],In::Select,2));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+   assert(back.set("$armed",0));assert(back.press(k.keys[0]));back.tick(3,3/60.0);assert(back.frame()==0);
+   assert(back.set("$armed",1));assert(back.press(k.keys[0]));assert(back.press(k.keys[0]));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+  {LogicSpec k;k.mainNs="Mods\\Guard\\main.ini";
+   k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $enabled = 0\nglobal $a = 0\nglobal $b = 3\n"
+     "[KeyColors]\nkey = J\ntype = cycle\ncondition = $enabled == 1\n$a = 0,1,2\n$b = 3,4,5\n"}};
+   k.keys={{0,"KeyColors","cycle"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(d.input(k.keys[0],In::Select,2));d.tick(1,1/60.0);assert(d.keyStates()[0].current==0);
+   assert(d.set("$enabled",1)&&d.input(k.keys[0],In::Select,2));d.tick(2,2/60.0);assert(d.keyStates()[0].current==2);
+   assert(d.set("$enabled",0)&&d.input(k.keys[0],In::Select,0));d.tick(3,3/60.0);assert(d.keyStates()[0].current==2);
+  }
+  {LogicSpec k;k.mainNs="Mods\\K\\main.ini";
+   k.files={{"", "logic/0.ini","[Constants]\nglobal $other = 0\n[KeyLook]\nkey = O\ntype = cycle\n$other = 0,1\n"},
+    {k.mainNs,"logic/1.ini","[Constants]\nglobal persist $look = 0\nglobal persist $trim = 2\nglobal $mode = 0\n"
+     "[KeyLook]\nkey = H\ntype = cycle\n$look = 0,1,2\n$trim = 2,3,4\n"
+     "[KeyMode]\nkey = J\ntype = cycle\n$mode = 0,1\n"
+     "[KeyPartial]\nkey = K\ntype = cycle\n$look = 0,1\n$trim = 2,\n"}};
+   k.keys={{0,"KeyLook","cycle"},{1,"KeyLook","cycle"},{1,"KeyMode","cycle"},{1,"KeyPartial","cycle"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(!d.input(k.keys[3],In::Select,1));
+   assert(d.input(k.keys[1],In::Select,2)&&d.input(k.keys[2],In::Select,1));d.tick(1,1/60.0);
+   auto states=d.keyStates();assert(states[0].current==0&&states[1].current==2&&states[2].current==1);
+   const auto saved=d.persistent();assert(saved.at("$\\mods\\k\\main.ini\\look")==2&&saved.at("$\\mods\\k\\main.ini\\trim")==4);
+   assert(d.set("$look",1)&&d.set("$trim",3)&&d.keyStates()[1].current==1);
+   LogicDriver restored(k,saved);assert(restored.keyStates()[1].current==2);
+  }
   // A hold key and an activate key (a MOD's own "1 2 3" keys): held and released, pressed; their states.
   {LogicSpec k;k.mainNs="Mods\\H\\a.ini";k.files.push_back({k.mainNs,"logic/0.ini","[Constants]\nglobal $look = 0\n[KeyHold]\nkey = 1\ntype = hold\n$look = 1\n[KeyTwo]\nkey = 2\n$look = 2\n"
     "[TextureOverridePart]\nhash = aaaa0001\nhandling = skip\nif $look == 0\n ib = ResourceL0\nelif $look == 1\n ib = ResourceL1\nelse\n ib = ResourceL2\nendif\ndrawindexed = auto\n[ResourceL0]\nfilename = l0.ib\n[ResourceL1]\nfilename = l1.ib\n[ResourceL2]\nfilename = l2.ib\n"});
@@ -388,11 +476,5 @@ int main(int argc,char**argv){
    std::string req="{\"keyboardSession\":\"game-a\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}],\"actions\":[{\"type\":\"key\",\"section\":"+quote("Key\\m\\"+key)+"}]}";
    auto result=JsonParser(menu2dJson(req)).parse();assert(result.at("ok").boolean && result.at("quads").array.size()==size_t(visible));};
   press("X",1);press("X",0);press("X",1);press("X",0);press("Y",1);press("Y",0);}
- // Active draws > 64 (up to 256) merge into <= 64 submeshes when consecutive material+slot match.
- {std::vector<DrawSpec> draws;for(int i=0;i<90;i++){DrawSpec d;d.sub={uint32_t(i*3),3};d.row={"Material"+std::to_string(i/30),unsigned(i/30)};draws.push_back(d);}
-  std::vector<Submesh> subs;std::vector<Material> rows;
-  activeDraws(draws,{},subs,rows);assert(subs.size()==90);
-  auto merged=mergeDraws(subs,rows,true);assert(merged.size()==3&&merged[0].count==90&&merged[1].count==90&&merged[2].count==90);}
-
  std::cout<<"Native core: PASS (global client build table selected by Build ID; GIBox model format: manifest, model.bin views, CRC-32, value/range/reference checks, variants, on-demand textures, learned.json, skeleton.json; bones, JSON, ELF notes, DDS, targets)\n";
 }

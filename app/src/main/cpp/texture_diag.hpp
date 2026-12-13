@@ -19,6 +19,7 @@
 // A PC segment that starts inside an Android submesh (not at its start) means PC draws were merged into one submesh
 // and one material slot: reported as such, ambiguous when the merged segments ask for different textures.
 #include "core.hpp"
+#include "gpu_texture.hpp"
 #include "json.hpp"
 #include "pc_hashes.hpp"
 #include "runtime.hpp"
@@ -36,7 +37,7 @@ namespace ms::texdiag {
 struct Binding {std::string slot,resource,role,condition,via;};
 // What the PC database says a rule's hash is (annotate): a component's index buffer, or a texture of some of its draws.
 struct PcPart {std::string character,component,ib,slot,role;size_t submesh=0;std::vector<uint64_t> indexes,counts;};
-struct Rule {std::string section,part,hint,hash,kind,evidence;int slotLetter=-1;long long first=-1;int priority=0;bool textureName=false;
+struct Rule {std::string section,part,hint,hash,kind,evidence,gpu;int slotLetter=-1;long long first=-1,count=-1,firstVertex=-1,vertices=-1;int priority=0;bool textureName=false;
  unsigned ownerId=0;std::string ownerAvatar;
  std::vector<Binding> textures;std::vector<std::string> external,conditions,draws;
  bool pcHasIb=false;PcPart pcIb;std::vector<PcPart> pcTextures;std::string pcNote;};
@@ -55,6 +56,7 @@ inline Doc parseDoc(const Json& j,const std::string& path){Doc d;d.path=path;
  d.name=str(j,"name");d.ini=str(j,"ini");d.characterName=str(j,"characterName");auto c=num(j,"character",0);require(c==0||validCharacter(c),"贴图诊断文件的角色无效");d.character=unsigned(c);
  const auto& rules=j.at("rules");require(rules.type==Json::Array&&rules.array.size()<=4096,"贴图诊断文件的规则列表无效");
  for(auto& r:rules.array){require(r.type==Json::Object,"贴图诊断文件的规则无效");Rule x;x.section=str(r,"section");x.part=str(r,"part");x.hint=str(r,"hint");x.hash=str(r,"hash");x.kind=str(r,"kind");x.evidence=str(r,"hashEvidence");
+  x.gpu=str(r,"matchVulkan");x.count=num(r,"indexCount",-1);x.firstVertex=num(r,"firstVertex",-1);x.vertices=num(r,"vertexCount",-1);
   x.slotLetter=int(num(r,"slotLetter",-1));x.first=num(r,"first",-1);x.priority=int(num(r,"priority",0));x.textureName=r.at("textureName").type==Json::Bool&&r.at("textureName").boolean;
   if(x.kind=="glider-owner"){auto id=num(r,"ownerId",0);require(id>=10000000&&id<=10001999,"风之翼角色无效");x.ownerId=unsigned(id);x.ownerAvatar=str(r,"ownerAvatar");require(x.ownerAvatar.empty()||(x.ownerAvatar.size()<=128&&x.ownerAvatar.rfind("avatar_",0)==0),"风之翼衣装无效");}
   require(!x.section.empty()&&!x.kind.empty(),"贴图诊断规则缺少段名或类型");
@@ -343,12 +345,21 @@ inline std::vector<std::string> materialLines(const Renderer& r){std::vector<std
 // ---------------------------------------------------------------- texture-only mods (0.7.52)
 // models/<name>/texture.json (TextureMod.java): the rules (the diagnostic document as "diag"), the variants and the
 // decoded textures (textures/<n>.rgba, RGBA8, rows top to bottom as on the PC).
-struct ModTexture {std::string resource,file;unsigned width=0,height=0;};
+struct ModTexture {
+ using Blocks=GpuTextureVariant;
+ std::string resource,file;unsigned width=0,height=0,mips=1;
+ TextureColor color=TextureColor::Role;
+ std::string mipFile;
+ std::optional<Blocks> blocks;
+ std::vector<GpuTextureVariant> gpu;
+};
 struct TextureMod {std::string name,generation;unsigned character=0;std::map<std::string,std::vector<int>> vars;std::map<std::string,int> defaults;std::vector<ModTexture> textures;Doc doc;};
 inline TextureMod parseMod(const std::string& text,const std::string& dir){Json j=JsonParser(text).parse();
- require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");require(num(j,"version",0)==1,"纯贴图 MOD 版本 "+std::to_string(num(j,"version",0))+" 不受支持");
+ require(j.type==Json::Object&&str(j,"format")=="gibox-texture-mod","不是 GIBox 纯贴图 MOD");
+ const auto version=num(j,"version",0);
+ require(version==1||version==2||version==3,"纯贴图 MOD 版本 "+std::to_string(version)+" 不受支持");
  TextureMod m;m.name=str(j,"name");m.generation=str(j,"generation");require(!m.name.empty()&&!m.generation.empty(),"纯贴图 MOD 的名称或生成号无效");
- auto c=num(j.at("character"),"id",0);require(validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
+ auto c=num(j.at("character"),"id",0);require(c==0||validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
  const auto& v=j.at("variants");require(v.type==Json::Object,"纯贴图 MOD 的款式无效");const auto& d=v.at("default");
  if(v.at("vars").type==Json::Array)for(auto& x:v.at("vars").array){auto n=str(x,"name");require(n.size()>1&&n[0]=='$'&&!m.vars.count(n),"纯贴图 MOD 的变量无效");auto& vals=m.vars[n];
   const auto& a=x.at("values");require(a.type==Json::Array&&!a.array.empty()&&a.array.size()<=64,"纯贴图 MOD 的取值无效："+n);for(auto& k:a.array){require(k.type==Json::Number&&std::floor(k.number)==k.number&&std::fabs(k.number)<=1000000,"纯贴图 MOD 的值无效："+n);vals.push_back(int(k.number));}
@@ -356,7 +367,28 @@ inline TextureMod parseMod(const std::string& text,const std::string& dir){Json 
  const auto& t=j.at("textures");require(t.type==Json::Array&&t.array.size()<=256,"纯贴图 MOD 的贴图列表无效");
  for(auto& x:t.array){ModTexture mt;mt.resource=str(x,"resource");mt.file=str(x,"file");auto w=num(x,"width",0),h=num(x,"height",0);
   bool safe=mt.file.size()>14&&mt.file.compare(0,9,"textures/")==0&&mt.file.compare(mt.file.size()-5,5,".rgba")==0&&mt.file.find_first_not_of("0123456789",9)==mt.file.size()-5;
-  require(!mt.resource.empty()&&safe&&w>0&&h>0&&w<=4096&&h<=4096,"纯贴图 MOD 的贴图无效："+mt.resource);mt.width=unsigned(w);mt.height=unsigned(h);m.textures.push_back(mt);}
+  require(!mt.resource.empty()&&safe&&w>0&&h>0&&w<=4096&&h<=4096,"纯贴图 MOD 的贴图无效："+mt.resource);
+  mt.width=unsigned(w);mt.height=unsigned(h);
+  auto integer=[](const Json& row,const char* key,unsigned lo,unsigned hi){
+   const auto value=num(row,key,-1);
+   require(value>=lo&&value<=hi,std::string("纯贴图资源字段无效：")+key);
+   return unsigned(value);
+  };
+  if(x.at("colorSpace").type!=Json::Null){mt.color=TextureColor(integer(x,"colorSpace",0,2));}
+  const auto stem=mt.file.substr(0,mt.file.size()-5);
+  if(x.at("mips").type!=Json::Null){
+   mt.mips=integer(x,"mips",2,textureMipCount(mt.width,mt.height));
+   mt.mipFile=str(x,"mipFile");require(mt.mipFile==stem+".mips","贴图 mipmap 路径无效");
+  }
+  const auto& blocks=x.at("blocks");
+  if(blocks.type!=Json::Null){
+   auto path=str(blocks,"file");require(path==stem+".blocks","压缩贴图路径无效");
+   const auto bw=integer(blocks,"width",1,8192),bh=integer(blocks,"height",1,8192);
+   mt.blocks=ModTexture::Blocks{std::move(path),bw,bh,integer(blocks,"mips",1,textureMipCount(bw,bh)),
+    TextureColor(integer(blocks,"colorSpace",0,2)),TextureStorage(integer(blocks,"format",1,8))};
+  }
+  mt.gpu=gpuTextureVariants(x);
+  m.textures.push_back(std::move(mt));}
  const auto& diag=j.at("diag");require(diag.type==Json::Object,"纯贴图 MOD 的规则（diag）无效");m.doc=parseDoc(diag,dir+"/texture.json");m.doc.name=m.name;m.doc.character=m.character;
  return m;}
 

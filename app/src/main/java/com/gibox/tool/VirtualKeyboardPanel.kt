@@ -99,17 +99,7 @@ internal fun VirtualKeyboardPanel(
         val result = KeyBinds.trigger(
             keySet, code, mods, effectiveChoices, sessionRaw,
             variants?.values, variants?.defaults, cycleIndices, activeHolds,
-        )
-        sessionRaw.clear()
-        sessionRaw.putAll(result.rawState)
-        feedback = result.summary
-        if (result.handled()) state.applyVirtualKeyResult(mod, result)
-    }
-
-    fun fireEntry(entry: KeyBinds.Entry, back: Boolean) {
-        val result = KeyBinds.triggerEntry(
-            keySet, entry, back, effectiveChoices, sessionRaw,
-            variants?.values, variants?.defaults, cycleIndices, activeHolds,
+            state.enabled && state.selected(mod.name),
         )
         sessionRaw.clear()
         sessionRaw.putAll(result.rawState)

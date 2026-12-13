@@ -48,7 +48,7 @@ inline bool namespacedSection(const std::string& section,const std::string& ns,s
  size_t n=std::string(p).size();out=std::string(p)+"\\"+ns+"\\"+section.substr(n);return true;}
 inline std::string namespacedVar(const std::string& lowName,const std::string& ns){return "$\\"+lower(ns)+"\\"+lowName.substr(1);}
 
-struct IniFile {std::string path,text;};   // path: relative to the 3DMigoto folder, e.g. "Mods\\Traveler\\Anim.ini"; "" for d3dx.ini
+struct IniFile {std::string path,text;bool library=false,texFxLifecycle=false;};   // "" denotes d3dx.ini
 
 // All sections of all files. Lookup is case-insensitive (3DMigoto lowercases section ids for lookups).
 struct IniSet {
@@ -59,19 +59,29 @@ struct IniSet {
  const Section* find(const std::string& name)const{auto it=sections.find(lower(name));return it==sections.end()?nullptr:&it->second;}
  // condition: the include condition evaluator (a static expression in the file's namespace); null accepts every file.
  void add(const IniFile& f,const std::function<bool(const std::string&,const std::string&)>& condition=nullptr){
-  std::vector<std::string> text;for(size_t pos=0;;){size_t end=f.text.find('\n',pos);if(end==std::string::npos){text.push_back(f.text.substr(pos));break;}size_t stop=end>pos&&f.text[end-1]=='\r'?end-1:end;text.push_back(f.text.substr(pos,stop-pos));pos=end+1;}
+  std::vector<std::string> text;for(size_t pos=0;;){size_t end=f.text.find('\n',pos);if(end==std::string::npos){text.push_back(f.text.substr(pos));break;}text.push_back(f.text.substr(pos,end-pos));pos=end+1;}
   if(!text.empty()&&startsWith(text[0],"\xEF\xBB\xBF"))text[0]=text[0].substr(3);
   std::string ns=f.path;const std::string& path=f.path;bool preamble=true,noEquals=false;Section* current=nullptr;
-  for(size_t n=0;n<text.size();n++){std::string line=trim(text[n]);
+  bool ignoredSection=false;
+  for(size_t n=0;n<text.size();n++){std::string line=trim(text[n]," \t\r");
    if(line.empty()||line[0]==';')continue;   // a ';' later in a line is not a comment
-   if(line[0]=='['){preamble=false;size_t last=line.find(']');if(last==std::string::npos)last=line.size();std::string name=trim(line.substr(1,last-1)),full=name;
+   const auto notice=[&](const std::string& message){
+    if(diag)diag->add(Diagnostic::Notice,path+":"+std::to_string(n+1),message);
+   };
+   if(line[0]=='['){
+    preamble=false;size_t last=line.find(']');
+    if(last==std::string::npos){
+     notice("段头缺少 ]，按原文读到行末，请核对命令归属："+line);last=line.size();
+    }
+    std::string name=trim(line.substr(1,last-1)),full=name;
+    ignoredSection=!isCommandListSection(name)&&!inList(name,regularSections());
     // Included files may add lines to a global section; a namespaced section, or any section of d3dx.ini, is
     // taken only the first time (GetPrivateProfileString behaviour).
     bool namespaced=!ns.empty()&&namespacedSection(name,ns,full),appendable=!ns.empty()&&!namespaced;std::string key=lower(full);auto it=sections.find(key);
-    if(it!=sections.end()&&!appendable){warn(path,"段重复：["+full+"]");current=nullptr;continue;}
-    if(it==sections.end()){Section s;s.name=full;if(namespaced){s.ns=ns;s.path=path;}it=sections.emplace(key,s).first;order.push_back(key);}
+    if(it!=sections.end()&&!appendable){notice("重复段，仅使用首次定义：["+full+"]");current=nullptr;continue;}
+    if(it==sections.end()){Section s;s.name=full;s.path=path;if(namespaced){s.ns=ns;}it=sections.emplace(key,s).first;order.push_back(key);}
     current=&it->second;
-    if(!isCommandListSection(name)&&!inList(name,regularSections()))warn(path,"未知的段类型：["+name+"]");
+    if(ignoredSection)notice("未知的段类型，请检查段名：["+name+"]");
     noEquals=isCommandListSection(name)||istarts(name,"ShaderRegex")||lower(name)=="profile";continue;}
    size_t eq=line.find('=');
    if(preamble){
@@ -79,10 +89,15 @@ struct IniSet {
      if(k=="condition"){if(condition&&!condition(v,ns)){warn(path,"condition = false, skipping \""+ns+"\"");return;}continue;}
      if(k=="namespace"){ns=v;continue;}}
     warn(path,"条目不在任何段内："+line);continue;}
-   if(!current || current->name.empty())continue;   // duplicate or unnamed section
+   if(!current)continue;   // the lines of a duplicate section that was not taken
+   if(ignoredSection){
+    if(eq==line.npos&&line.back()==']')notice("疑似缺少 [ 的段头："+line);
+    else if(current->lines.empty())notice("此行归入未知段 ["+current->name+"]："+line);
+    // Keep the section for lookups, but do not compile its body as a command list.
+    if(eq==line.npos)continue;
+   }
    Line l;l.raw=line;l.ns=ns;l.file=path;l.number=int(n+1);
-   // At column zero IniHandler's find_last_not_of(..., delim-1) searches the whole line.
-   if(eq!=std::string::npos){l.hasEquals=true;l.key=eq==0?line:trim(line.substr(0,eq));l.val=trim(line.substr(eq+1));
+   if(eq!=std::string::npos){l.hasEquals=true;l.key=trim(line.substr(0,eq));l.val=trim(line.substr(eq+1));
     if(l.val.empty()){warn(path,"条目没有值：\""+line+"\"（["+current->name+"]）");continue;}}
    else if(!noEquals){warn(path,"格式错误的行：\""+line+"\"（["+current->name+"]）");continue;}
    current->lines.push_back(l);}

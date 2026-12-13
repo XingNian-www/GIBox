@@ -40,19 +40,7 @@ public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteIni
                 final Activity activity = (Activity) hook.thisObject;
                 if (!Control.supported(activity.getPackageName())) return;
                 install(activity);
-                InGameKeyboard.onActivityResumed(activity);
-            }
-        });
-        XposedHelpers.findAndHookMethod(Activity.class, "onPause", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam hook) {
-                final Activity activity = (Activity) hook.thisObject;
-                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityPaused(activity);
-            }
-        });
-        XposedHelpers.findAndHookMethod(Activity.class, "onDestroy", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam hook) {
-                final Activity activity = (Activity) hook.thisObject;
-                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityDestroyed(activity);
+                GameInput.install(activity);
             }
         });
     }

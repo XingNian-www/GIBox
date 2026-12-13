@@ -56,14 +56,19 @@ public class GameMenuTest {
         restored.frame(null,null,engine);
         check(Json.obj(restored.request.get("vars"),"seed").get("$amount").equals(0.375));
         Path ini=root.resolve("buttons.ini");
-        write(ini,"[Constants]\nglobal persist $coat = 1\nglobal $style = 0\nglobal $timer = 0\n"
+        write(ini,"[Constants]\nglobal persist $coat = 1\nglobal $mx = 0.5\n[Constants]\nglobal $style = 0\nglobal $timer = 0\n"
+            +"[CommandListCursor]\nif $mx > 0.2\n$timer = 1\nendif\n"
             +"[KeyMouse]\nkey = VK_LBUTTON\nrun = CommandListClick\n[CommandListClick]\nrun = CommandListNested\n"
             +"[CommandListNested]\n$coat = 1 - $coat\n$style = $style + 1\nif $style > 2\n$style = 0\nendif\n"
-            +"[CommandListOther]\n$timer = 1 - $timer\n");
+            +"[CommandListOther]\n$timer = 1 - $timer\n"
+            +"[TextureOverrideCoat]\nif $coat && $style == 0\ndrawindexed = 3,0,0\nendif\n");
         ModelConverter.Ini config=new ModelConverter.Ini(root.toFile(),ini.toFile());
-        check(config.choices.get("$coat").equals(new TreeSet<>(Arrays.asList(0,1))));
-        check(config.choices.get("$style").equals(new TreeSet<>(Arrays.asList(0,1,2))));
+        Map<String,TreeSet<Integer>> controls=MenuPackage.controls(config);
+        check(controls.get("$coat").equals(new TreeSet<>(Arrays.asList(0,1))));
+        check(controls.get("$style").equals(new TreeSet<>(Arrays.asList(0,1,2))));
         check(config.choices.get("$timer").size()==1);
+        // Live Vulkan projection needs the same draw control, without exporting UI-only state.
+        check(controls.size()==2&&!controls.containsKey("$timer")&&config.choices.get("$coat").size()==1);
         System.out.println("Game menu PASS: touch mapping, nested toggles, bounded cycles, native frame, bounds, hit/miss, right click, bundles, keyboard refresh, fractional controls");
     }
 }

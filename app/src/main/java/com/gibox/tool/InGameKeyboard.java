@@ -111,7 +111,7 @@ final class InGameKeyboard {
     private String pkg = "";
     private boolean resumed;
     private boolean enabledByControl;
-    private boolean logicCore;
+    private boolean modsEnabled;
     private boolean expanded;
     private int mode; // 0=Smart, 1=PC Keyboard, 2=Numpad
     private int heldMods;
@@ -232,6 +232,7 @@ final class InGameKeyboard {
                     main.post(() -> {
                         if (session != generation || !resumed) return;
                         enabledByControl = wantOn;
+                        modsEnabled = ctl.optBoolean("enabled", false);
                         if (menu != null) {
                             boolean selectedNow = false;
                             if (selectedNames != null) for (int i=0; i<selectedNames.length(); i++)
@@ -246,7 +247,6 @@ final class InGameKeyboard {
                     });
                     // A missing/broken MOD must never prevent the launcher from appearing.
                     if (!wantOn || !scan) return;
-                    final boolean lc = ctl.optJSONObject("experiments") != null && ctl.optJSONObject("experiments").optBoolean("logicCore", false);
                     Set<String> selected = new LinkedHashSet<>();
                     JSONArray selArr = ctl.optJSONArray("selected");
                     if (selArr != null) {
@@ -318,7 +318,6 @@ final class InGameKeyboard {
                         @Override public void run() {
                             if (session != generation || !resumed || !enabledByControl || !expanded) return;
                             boolean wasEmpty = loadedMods.isEmpty();
-                            logicCore = lc;
                             loadedMods = merged;
                             currentVarsByMod.clear();
                             currentVarsByMod.putAll(varsMap);
@@ -365,7 +364,7 @@ final class InGameKeyboard {
             m.keySet, code, mods, curVars, sRaw,
             m.variants != null ? m.variants.values : null,
             m.variants != null ? m.variants.defaults : null,
-            cycles, holds);
+            cycles, holds, modsEnabled && m.enabled);
         sRaw.clear();
         sRaw.putAll(res.rawState);
         curVars.putAll(res.modelUpdates);
@@ -373,13 +372,12 @@ final class InGameKeyboard {
         if (res.handled()) {
             final String targetPkg = pkg;
             final String modelName = m.name;
-            final boolean useLogic = logicCore;
             final Map<String, Integer> updates = new LinkedHashMap<>(res.modelUpdates);
             final List<KeyBinds.LogicAction> actions = new ArrayList<>(res.logicActions);
             worker.execute(new Runnable() {
                 @Override public void run() {
                     try {
-                        if (useLogic && !actions.isEmpty()) {
+                        if (!actions.isEmpty()) {
                             for (int i = 0; i < actions.size(); i++) {
                                 KeyBinds.LogicAction act = actions.get(i);
                                 Map<String, Integer> vw = (i == actions.size() - 1) ? updates : Collections.<String, Integer>emptyMap();

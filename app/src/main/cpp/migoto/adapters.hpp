@@ -22,6 +22,8 @@ namespace migoto {
 
 inline std::string describe(const Engine& e,const Ref& r){
  switch(r.kind){case Ref::None:return "-";case Ref::Null:return "null";
+  case Ref::Attachment:return "attachment:"+std::to_string(r.attachment.generation);
+  case Ref::Buffer:return "buffer:"+std::to_string(r.buffer.generation);
   case Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
   case Ref::Mod:{auto it=e.resources.find(r.resource);return it==e.resources.end()?r.resource:it->second.shortName;}}
  return "?";}
@@ -55,7 +57,8 @@ struct ImportScan {
   return false;}
  static void reads(const Node& n,std::set<Var*>& out){if(n.kind==Node::Variable)out.insert(n.var);if(n.lhs)reads(*n.lhs,out);if(n.rhs)reads(*n.rhs,out);}
  // What an expression reads that is not a variable: a keyword, an ini param, a texture filter, random().
- static std::string outside(const Node& n){if(n.kind==Node::Key)return n.key->name;if(n.kind==Node::Param)return std::string(1,n.comp)+std::to_string(n.index);if(n.kind==Node::Slot)return "贴图过滤 "+n.slot;
+ static std::string outside(const Node& n){if(n.kind==Node::Key)return n.key->name;if(n.kind==Node::Param)return std::string(1,n.comp)+std::to_string(n.index);if(n.kind==Node::Slot)return (istarts(n.slot,"resource")?"资源状态 ":"贴图过滤 ")+n.slot;
+  if(n.kind==Node::Property||n.kind==Node::Pool)return "实时描述 "+n.slot;
   if(n.kind==Node::Unary&&n.op==Op::Random)return "random()";
   for(auto* c:{n.lhs.get(),n.rhs.get()})if(c){auto o=outside(*c);if(!o.empty())return o;}
   return "";}
@@ -92,6 +95,8 @@ struct ImportScan {
     else if(b->dstResource&&b->src!="null")external.push_back(where+"："+b->line);}
    else if(!first)continue;
    else if(auto* s=cmd->kind()==Kind::CustomShader?static_cast<CustomShaderRun*>(cmd):nullptr)customShaders.push_back(s->where);
+   else if(cmd->kind()==Kind::Store)unported.push_back(where+"："+cmd->line+" 需要实时 Buffer 快照");
+   else if(cmd->kind()==Kind::Clear)unported.push_back(where+"："+cmd->line+" 需要实时附件");
    else if(auto* u=cmd->kind()==Kind::Unported?static_cast<Unported*>(cmd):nullptr)unported.push_back(u->where);}}
 
  explicit ImportScan(Engine& e,uint64_t limit=4096){
@@ -107,6 +112,16 @@ struct ImportScan {
    for(auto& p:k.presets){std::set<Var*> ctl=keyVars;if(p.conditional){reads(*p.condition.root,ctl);auto o=outside(*p.condition.root);if(!o.empty()){ctl.insert(&outsideCondition);if(outsideText.empty())outsideText="["+k.name+"] 的条件读取了 "+o;}}
     for(auto& v:p.vars){Write w;w.var=v.first;w.keyValue=v.second;w.transition=p.transition||p.releaseTransition;w.control=ctl;w.where="["+k.name+"]";writes.push_back(w);}
     if(p.run){control.push_back(ctl);walk(e,p.run->pre,false,control,k.name,1);walk(e,p.run->post,false,control,k.name,1);control.pop_back();}}}
+  for(auto& [name,preset]:e.framePresets){
+   auto& p=preset.settings;
+   std::set<Var*> ctl;
+   if(p.conditional){reads(*p.condition.root,ctl);}
+   for(auto& [var,value]:p.vars){
+    Write w;w.var=var;w.keyValue=value;w.transition=p.transition||p.releaseTransition;w.control=ctl;w.where="["+name+"]";
+    writes.push_back(w);
+   }
+   if(p.run){control.push_back(ctl);walk(e,p.run->pre,false,control,name,1);walk(e,p.run->post,false,control,name,1);control.pop_back();}
+  }
   // Draw variables: the seeds, and whatever the writes of a draw variable read or sit under.
   std::set<Var*> draw=seeds;for(bool grew=true;grew;){grew=false;
    for(auto& w:writes){if(!draw.count(w.var))continue;std::set<Var*> r=w.control;if(w.value)reads(*w.value->root,r);for(auto* x:r)grew|=draw.insert(x).second;}}

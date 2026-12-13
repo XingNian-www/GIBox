@@ -66,11 +66,18 @@ final class TextureDiag {
 
         List<Object> rules = new ArrayList<>(); Set<String> usedResources = new LinkedHashSet<>(); Set<String> conditionVars = new TreeSet<>();
         for (ModelConverter.Section s : ini.sections.values()) {
-            if (!lower(s.name).startsWith("textureoverride")) continue;
+            if (!lower(s.name).startsWith("textureoverride")&&!lower(s.name).startsWith("shaderoverride")) continue;
             Map<String, Object> r = new LinkedHashMap<>(); String part = s.name.length() > 15 ? s.name.substring(15) : s.name;
             String hash = "", first = null, priority = null; List<Object> textures = new ArrayList<>(), draws = new ArrayList<>(), sets = new ArrayList<>(), conds = new ArrayList<>(), external = new ArrayList<>(), runs = new ArrayList<>(), other = new ArrayList<>();
             for (String l : s.lines) { String[] a = kv(l); if (a == null) continue;
-                if (a[0].equals("hash")) hash = lower(a[1]); else if (a[0].equals("match_first_index")) first = a[1].trim(); else if (a[0].equals("match_priority")) priority = a[1].trim(); }
+                if (a[0].equals("hash")) hash = lower(a[1]); else if (a[0].equals("match_first_index")) first = a[1].trim(); else if (a[0].equals("match_priority")) priority = a[1].trim();
+                else if (a[0].equals("match_vulkan")) r.put("matchVulkan",lower(a[1]).trim());
+                else if (a[0].equals("match_index_count")) r.put("indexCount",parseInt(a[1].trim(),-2));
+                else if (a[0].equals("match_first_vertex")) r.put("firstVertex",parseInt(a[1].trim(),-2));
+                else if (a[0].equals("match_vertex_count")) r.put("vertexCount",parseInt(a[1].trim(),-2));
+                else if (a[0].equals("match_instance_count")) r.put("instances",parseInt(a[1].trim(),-2));
+                else if (a[0].equals("match_first_instance")) r.put("firstInstance",parseInt(a[1].trim(),-2));
+                else if (a[0].equals("match_base_vertex")) r.put("baseVertex",Integer.parseInt(a[1].trim())); }
             walk(ini, s, null, new ArrayList<>(), new HashSet<>(), 0, textures, draws, sets, conds, external, runs, other, notes);
             for (Object o : textures) { @SuppressWarnings("unchecked") Map<String, Object> t = (Map<String, Object>) o; if (t.get("resource") instanceof String) usedResources.add((String) t.get("resource")); }
             for (Object c : conds) { java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\$[a-z_][a-z0-9_]*").matcher((String) c); while (m.find()) conditionVars.add(m.group()); }
@@ -90,6 +97,16 @@ final class TextureDiag {
                 .append(" kind=").append(kind).append(" textures=[").append(t).append("] drawindexed=").append(draws).append(external.isEmpty() ? "" : " external=" + external).append('\n');
         }
         // Resources the bindings name: file, existence and header (size, format, mips); textures are not decoded.
+        for(ModelConverter.Section section:ini.sections.values()){
+            if(!lower(section.name).startsWith("resource")||usedResources.size()>=256)continue;
+            for(String line:section.lines){
+                String[] a=kv(line);
+                if(a!=null&&a[0].equals("filename")&&lower(a[1].replace("\"","").trim()).matches(".*\\.(dds|png)$")){
+                    usedResources.add(lower(section.name));
+                    break;
+                }
+            }
+        }
         List<Object> resources = new ArrayList<>();
         for (String rn : usedResources) { Map<String, Object> x = new LinkedHashMap<>(); x.put("name", rn); ModelConverter.Section s = ini.sections.get(rn);
             if (s == null) { x.put("error", "no such resource section in this INI"); resources.add(x); continue; }
@@ -160,7 +177,10 @@ final class TextureDiag {
     }
     /** A resource path as 3DMigoto takes it: relative to the INI's folder; missing components matched without case. */
     static File resolve(File base, String path) throws Exception {
-        String r = base.getCanonicalPath() + File.separator; File cursor = base;
+        return resolve(base,base,path);
+    }
+    static File resolve(File root,File base,String path) throws Exception {
+        String r = root.getCanonicalPath() + File.separator; File cursor = base;
         for (String part : path.replace('\\', '/').split("/")) { if (part.isEmpty() || part.equals(".")) continue;
             File exact = new File(cursor, part); if (exact.exists() || part.equals("..")) { cursor = exact; continue; }
             File[] hits = cursor.listFiles(x -> x.getName().equalsIgnoreCase(part)); if (hits != null && hits.length > 1) throw new IllegalArgumentException("资源大小写有歧义：" + path);

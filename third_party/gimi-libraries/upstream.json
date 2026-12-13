@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "upstream": "https://github.com/SilentNightSound/GIMI-Package",
+  "commit": "5c5328968d189726660337d1a00cbef895bd8120",
+  "upstreamPath": "GIMI/Core/GIMI",
+  "components": [
+    {
+      "name": "GIMIv8",
+      "version": "8.94",
+      "license": "GPL-3.0",
+      "licenseFile": "GIMI-LICENSE"
+    },
+    {
+      "name": "ORFix",
+      "version": "0.9.21",
+      "license": "GPL-3.0",
+      "licenseFile": "GIMI-LICENSE"
+    },
+    {
+      "name": "ORFixAPI",
+      "version": "5c5328968d189726660337d1a00cbef895bd8120",
+      "license": "GPL-3.0",
+      "licenseFile": "GIMI-LICENSE"
+    },
+    {
+      "name": "TexFx",
+      "version": "1.0661",
+      "license": "CC-BY-SA-4.0",
+      "licenseFile": "Libraries/TexFx/LICENSE"
+    }
+  ],
+  "entrypoints": [
+    "main.ini"
+  ],
+  "files": {
+    "API.ini": "cf55ee3dfa9f03e9ae06522c56de57aa2d67a472fe2142cc0b57cca84b3fc583",
+    "Fonts/LiberationSans-Bold.dds": "c84ba851f4d8ca5741f09364fc02e474c4db1acc3fcf58a77d7f43aac9f8b8ea",
+    "GIMI-LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "KeyBindings.ini": "f7e25a00a8c7dea7916cd5061fecb331d6e3ccc5bf9089fefd9d6cce2bac2c16",
+    "Libraries/HealthBar.ini": "f57b882895b52f5c27aff7f82fe0c285787c0146ed8ce133d16b98bb2902f317",
+    "Libraries/Help.ini": "c380332d4d70911396d90180aac1d88a09405a48cd9729c3b9cc1e4596a859cd",
+    "Libraries/Includes.ini": "e672b8aefab517b241a9324ada78a9cfe4a9561d8620000124b6c3013a6b2b8a",
+    "Libraries/Mouse.ini": "6d2bbe29885022cf3f73028c249041b431ac4b5ddbbcd02d84bdaab7ada8e8fe",
+    "Libraries/ORFix.ini": "b0944df0e572ef597a70d9bd6ec77865c58ebc8623554e50cfb99f2d2c44868d",
+    "Libraries/ORFixAPI.ini": "2444b2b1dd71babac39999e32ee254e04dda553c1a4c8c73147e3fd0d2b14661",
+    "Libraries/Offset.ini": "a8ee7556a0d94b537f6cf1e3e50bf6d279c2395afb15e656bf0534cb9f1bb56a",
+    "Libraries/Region.ini": "9628f085518d5b7566ce128c435b53b9c02932199b026de148f39f29acc2cd69",
+    "Libraries/Shaders/Mouse.hlsl": "351d25a2af804b92788e9b79a06a782ffb568b82d8e1974a76cb077071467301",
+    "Libraries/TexFx/ChangeLog.md": "d28672ec910537cc1866857e06b5f76b5e2f2b6fa5fb5abb01aa90f505c0c3ac",
+    "Libraries/TexFx/Config.ini": "af6dcd18985d33e7d5ecc3b9cb53cc4ae1c8200010adb552d68f1e9f2fabe962",
+    "Libraries/TexFx/DISABLED_Includes.ini": "10bbd9ab7e3cd38da97f9f5cabe428b6f52b1d941f0430115dd0b139cdf46210",
+    "Libraries/TexFx/DISABLED_Keybindings.ini": "ceb7bade0d33b985676b38db6af8bd5e5d0075ed4cc489ad38b1f740b8a82a1a",
+    "Libraries/TexFx/LICENSE": "13c099a09db98d50282d7a154a5eec9c27c260f0b31360ce0c766c6b35c3c1bf",
+    "Libraries/TexFx/Main.ini": "6b8dba7b83e91ec7d2839525e04d206583c6518a4047bdf4faf2e2f49893f0b0",
+    "Libraries/TexFx/README.md": "93173298ff26085aa64912ddf56e265207c5d4790cca7235d013ae7d2e977e52",
+    "Libraries/TexFx/hic_sunt_dracones/DebugShaderOutput.hlsl": "88920e423ddef66372fdbf4deee03c310f9f348b80650cb51c41f871f6e97c99",
+    "Libraries/TexFx/hic_sunt_dracones/DiffusePixelShaderRegex.ini": "2a1adc2083b4e1524ead31caa9e78984ac0ea960197a63e1dd9096bfb2093317",
+    "Libraries/TexFx/hic_sunt_dracones/LegacyCommands.ini": "b139df02b1193bc074747ad6616a6b3533d99606d55a30c3b79afe8956af4ee5",
+    "Libraries/TexFx/hic_sunt_dracones/OutlinePixelShaderRegex.ini": "012ec49b914e4a1f69591a5cc14609e6d7e1d8a74eaea9843ddd192c9f81b176",
+    "Libraries/TexFx/hic_sunt_dracones/TransparencyAnchors.ini": "47b52fd4d1271246c6fc13fab7a46c369d0925d05c93d9ff85816182efd93db1",
+    "Libraries/TexFx/hic_sunt_dracones/TransparencyDriver.ini": "fab3edee122a2fb2994c78ae9e4f61c8efe9b9b75881a32316bbb2921dad193d",
+    "Libraries/Tracking.ini": "7ccc10688d6e9d6b7a70912cdd38963717f40c3051814bad7a2f2d19ea2cd7cb",
+    "Notifications/HuntingModeGuide.md": "403442c3a7c44a01886b1e3c38b0c5a8ad0f2802e6743ffee916d854dcb93bc7",
+    "Notifications/UserGuide.md": "ca298020d1fbdfcf21a5bdb5a7b75d5f17c6fb100515feed8648712c5560c997",
+    "Shaders/TextPrinter.hlsl": "47a69014c994413b1d66faf1827a860da8b55a8830abc4bdcc324692c593d9f0",
+    "d3dx_patch.ini": "0ff77d77880149db54c448f8a1d092b33452ef6077dca69b73049e1d6d57d437",
+    "main.ini": "49136767e9f797a45c9f57157292c4295b8a2fd64731669a6ba92f1a478c9f3a"
+  },
+  "notices": [
+    {
+      "path": "Fonts/Liberation-OFL.txt",
+      "source": "https://raw.githubusercontent.com/liberationfonts/liberation-fonts/49e1358e4017577429c9f8c39a3e6e879093264e/LICENSE",
+      "sha256": "93fed46019c38bbe566b479d22148e2e8a1e85ada614accb0211c37b2c61c19b"
+    }
+  ]
+}

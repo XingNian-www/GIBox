@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -39,7 +40,24 @@ struct Part {std::string name,group;unsigned material,bones;};
 struct Material {std::string name;unsigned slot;};
 struct Skin {Bytes data;std::set<unsigned> used;};
 struct Submesh {unsigned start,count;};
-struct Texture {unsigned w,h;Bytes pixels;};
+enum class TextureColor : unsigned {Role,Linear,Srgb};
+enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7,Astc4x4,Astc6x6};
+enum class TextureUse : unsigned {Color,Normal,Exact,Ui};
+struct Texture {
+ unsigned w,h;Bytes pixels;unsigned mips=1;TextureColor color=TextureColor::Role;
+ TextureStorage storage=TextureStorage::Rgba8;
+ bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
+};
+inline unsigned textureMipCount(unsigned w,unsigned h){unsigned n=0;for(auto side=std::max(w,h);side;side>>=1)++n;return n;}
+inline uint64_t textureLevelBytes(unsigned w,unsigned h,TextureStorage storage){
+ if(storage==TextureStorage::Rgba8)return 4ull*w*h;
+ const unsigned blockBytes=storage==TextureStorage::BC1||storage==TextureStorage::BC4?8:16;
+ const unsigned side=storage==TextureStorage::Astc6x6?6:4;
+ return uint64_t((w+side-1)/side)*((h+side-1)/side)*blockBytes;
+}
+inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips,TextureStorage storage=TextureStorage::Rgba8){uint64_t bytes=0;
+ for(unsigned level=0;level<mips;level++){bytes+=textureLevelBytes(w,h,storage);w=std::max(w/2,1u);h=std::max(h/2,1u);}return bytes;
+}
 // Halved with a 2x2 box filter (edge pixels averaged with what exists) until neither side exceeds maxSide: exactly what
 // the converter and the texture-only import do in Java (ModelConverter.texture, TextureMod, 1024). Done here, in native
 // memory, a 4096x8192 texture never reaches the App's Java heap as 128 MiB of RGBA.
@@ -50,33 +68,16 @@ inline Texture shrinkTexture(Texture t,unsigned maxSide){
    n[(size_t(j)*nw+i)*4+c]=uint8_t(sum/count);}
   t.pixels=std::move(n);t.w=nw;t.h=nh;}
  return t;}
-// High-quality proportional resize to fit within maxSide x maxSide: uses fast 2x2 box halving for integer octaves
-// (anti-aliased, exact for 4096->2048/1024) and exact area averaging for non-power-of-two ratios (e.g. 3000->2048).
-inline Texture resizeTexture(Texture t,unsigned maxSide){
- if(!maxSide||!t.w||!t.h||(t.w<=maxSide&&t.h<=maxSide))return t;
- unsigned big=std::max(t.w,t.h);
- unsigned tw=t.w>=t.h?maxSide:std::max(1u,unsigned(std::lround(double(t.w)*double(maxSide)/double(big))));
- unsigned th=t.h>=t.w?maxSide:std::max(1u,unsigned(std::lround(double(t.h)*double(maxSide)/double(big))));
- while(t.w>=tw*2&&t.h>=th*2){unsigned nw=t.w/2,nh=t.h/2;Bytes n(size_t(nw)*nh*4);
-  for(unsigned j=0;j<nh;j++)for(unsigned i=0;i<nw;i++){
-   size_t p00=(size_t(j*2)*t.w+i*2)*4,p10=p00+4,p01=(size_t(j*2+1)*t.w+i*2)*4,p11=p01+4,o=(size_t(j)*nw+i)*4;
-   for(unsigned c=0;c<4;c++)n[o+c]=uint8_t((unsigned(t.pixels[p00+c])+t.pixels[p10+c]+t.pixels[p01+c]+t.pixels[p11+c]+2)>>2);}
-  t.pixels=std::move(n);t.w=nw;t.h=nh;}
- if(t.w==tw&&t.h==th)return t;
- Bytes out(size_t(tw)*th*4);double sx=double(t.w)/double(tw),sy=double(t.h)/double(th);
- for(unsigned y=0;y<th;y++){double y0=y*sy,y1=(y+1)*sy;unsigned iy0=unsigned(std::floor(y0)),iy1=std::min(t.h,unsigned(std::ceil(y1)));
-  for(unsigned x=0;x<tw;x++){double x0=x*sx,x1=(x+1)*sx;unsigned ix0=unsigned(std::floor(x0)),ix1=std::min(t.w,unsigned(std::ceil(x1)));
-   double acc[4]={0,0,0,0},wsum=0;
-   for(unsigned j=iy0;j<iy1;j++){double wy=std::min(y1,double(j+1))-std::max(y0,double(j));if(wy<=0)continue;
-    for(unsigned i=ix0;i<ix1;i++){double wx=std::min(x1,double(i+1))-std::max(x0,double(i));if(wx<=0)continue;
-     double w=wx*wy;wsum+=w;const uint8_t* p=t.pixels.data()+(size_t(j)*t.w+i)*4;
-     for(int c=0;c<4;c++)acc[c]+=p[c]*w;}}
-   uint8_t* dst=out.data()+(size_t(y)*tw+x)*4;
-   if(wsum>0)for(int c=0;c<4;c++)dst[c]=uint8_t(std::clamp<long>(std::lround(acc[c]/wsum),0,255));}}
- return Texture{tw,th,std::move(out)};}
 // Rows in the other order. model.bin keeps textures with rows bottom to top, for the converter's meshes (whose UVs it
 // flips, 1 - v); a texture put on one of the game's own meshes (its UVs untouched) needs the PC rows back.
-inline void flipRows(Texture& t){size_t row=size_t(t.w)*4;if(!row||t.pixels.size()!=row*t.h)return;for(unsigned i=0,j=t.h?t.h-1:0;i<j;i++,j--)std::swap_ranges(t.pixels.begin()+long(i*row),t.pixels.begin()+long((i+1)*row),t.pixels.begin()+long(j*row));}
+inline void flipRows(Texture& t){if(!t.w||!t.h||t.pixels.size()!=textureBytes(t.w,t.h,t.mips))return;
+ size_t offset=0;unsigned w=t.w,h=t.h;
+ for(unsigned level=0;level<t.mips;level++){
+  const size_t row=size_t(w)*4;
+  for(unsigned i=0;i<h/2;i++)std::swap_ranges(t.pixels.data()+offset+i*row,t.pixels.data()+offset+(i+1)*row,t.pixels.data()+offset+(h-1-i)*row);
+  offset+=row*h;w=std::max(w/2,1u);h=std::max(h/2,1u);
+ }
+}
 // ---------------------------------------------------------------- bones
 // Source bones (the model's skeleton) to the bones of the renderer it goes on. Each bone the weights use is matched by
 //  1. its exact name, when that name is on one target bone;
@@ -124,6 +125,11 @@ inline void remap(Skin& s,const std::vector<int>& map){
   float sum=0;for(int k=0;k<n;k++)sum+=slot[k].first;
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
+std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
+std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
+Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role,unsigned limit=1024);
+std::optional<Texture> packBlockDds(const Bytes& b);
+void buildTextureMips(Texture& texture,bool roleLinear);
 
 // Identity of an original Mesh asset, readable without CPU vertex data:
 // asset name, vertex count (shared+0x74), submesh count (shared+0xc0), bindpose count (shared+0xe0).
@@ -139,32 +145,9 @@ inline bool matches(const Fingerprint& t,const Fingerprint& f){return t.vertices
 // combos: only for version 1 files, whose combinations are the only valid assignments.
 using Assignment=std::map<std::string,int>;
 struct Variants {std::vector<std::pair<std::string,std::vector<int>>> vars;Assignment defaults;std::vector<Assignment> combos;};
-// When a draw is drawn: either tuple-based (vars + allow / deny) or compact DNF clauses (each clause maps var -> allowed
-// values; matches iff ANY clause has every listed var in its value set). Empty vars & clauses: always drawn.
-struct When {
- std::vector<std::string> vars;
- std::set<std::vector<int>> allow;
- bool negate=false;
- std::vector<std::map<std::string,std::vector<int>>> clauses;
-};
-inline bool drawn(const When& w,const Assignment& a){
- if(!w.clauses.empty()){
-  for(const auto& cl:w.clauses){
-   bool ok=true;
-   for(const auto& kv:cl){
-    auto it=a.find(kv.first);
-    if(it==a.end()||std::find(kv.second.begin(),kv.second.end(),it->second)==kv.second.end()){ok=false;break;}
-   }
-   if(ok)return true;
-  }
-  return false;
- }
- if(w.vars.empty())return true;
- std::vector<int> t;t.reserve(w.vars.size());
- for(auto& n:w.vars){auto it=a.find(n);if(it==a.end())return false;t.push_back(it->second);}
- bool hit=w.allow.count(t)>0;
- return w.negate?!hit:hit;
-}
+// When a draw is drawn: the variables it depends on and the value tuples it is drawn for. No variables: always.
+struct When {std::vector<std::string> vars;std::set<std::vector<int>> allow;};
+inline bool drawn(const When& w,const Assignment& a){if(w.vars.empty())return true;std::vector<int> t;for(auto& n:w.vars){auto it=a.find(n);if(it==a.end())return false;t.push_back(it->second);}return w.allow.count(t)>0;}
 inline int integer(const std::string& s){require(!s.empty()&&s.size()<11&&s.find_first_not_of("-0123456789")==s.npos&&s.find('-',1)==s.npos&&s!="-","整数无效："+s);return std::stoi(s);}
 // The values in effect: the chosen ones where the variable has that value, else where it starts. A version 1 model
 // knows only its listed combinations: any other assignment is its default one.

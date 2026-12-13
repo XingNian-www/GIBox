@@ -57,23 +57,11 @@ public final class ModernEntry extends XposedModule {
                 Activity activity = (Activity) chain.getThisObject();
                 if (Control.supported(activity.getPackageName())) {
                     Loader.install(activity, apk, log);
-                    InGameKeyboard.onActivityResumed(activity);
+                    GameInput.install(activity);
                 }
                 return result;
             });
-            Method pause = Activity.class.getDeclaredMethod("onPause");
-            hook(pause).intercept(chain -> {
-                Activity activity = (Activity) chain.getThisObject();
-                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityPaused(activity);
-                return chain.proceed();
-            });
-            Method destroy = Activity.class.getDeclaredMethod("onDestroy");
-            hook(destroy).intercept(chain -> {
-                Activity activity = (Activity) chain.getThisObject();
-                if (Control.supported(activity.getPackageName())) InGameKeyboard.onActivityDestroyed(activity);
-                return chain.proceed();
-            });
-            step("hooks installed (Instrumentation.callApplicationOnCreate, Activity.onResume/onPause/onDestroy); module APK " + apk, null);
+            step("hooks installed (Instrumentation.callApplicationOnCreate, Activity.onResume); module APK " + apk, null);
         } catch (Throwable e) { step("hooks not installed", e); }
     }
 

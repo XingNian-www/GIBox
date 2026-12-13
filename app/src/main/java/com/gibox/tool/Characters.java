@@ -170,7 +170,7 @@ public final class Characters {
     /** Not a character (1.0.3): a texture-only mod for NPCs and monsters, whose meshes the game side finds anywhere in the
      *  scene by the index-buffer hashes its rules name (texture_diag.hpp kScene). Listed last in the picker. */
     public static final int LOADING = 2;
-    public static final Avatar LOADING_AVATAR = new Avatar(LOADING,"加载图片","","loading loadingscreen background 加载 背景 图片");
+    public static final Avatar LOADING_AVATAR = new Avatar(LOADING,"其他","","loading loadingscreen background profile door skiff 加载 背景 图片 头像 名片 天空门 浪船");
     public static boolean isLoading(int id){return id==LOADING;}
     public static final int SCENE = 1;
     public static final Avatar SCENE_AVATAR = new Avatar(SCENE, "场景 MOD", "", "npc monster monsters enemy enemies weapon sword bow glider flycloak 怪物 敌人 武器 风之翼 滑翔 场景");
@@ -225,10 +225,10 @@ public final class Characters {
     public static Guess guess(File modRoot, File ini, String importedAs, List<ModLibrary.Character> library) throws Exception {
         Map<String, Integer> counts = new HashMap<>();
         count(importedAs == null ? "" : importedAs, 3, counts); count(modRoot.getName(), 3, counts); count(ini.getName().replaceFirst("(?i)\\.ini$", ""), 3, counts);
-        for (MigotoIni.Section section : MigotoIni.mod(ModConfig.source(ini)).sections.values()) {
-            count(section.local, 1, counts);
-            for (MigotoIni.Line l : section.lines) if (MigotoIni.lower(l.key).equals("filename"))
-                count(new File(l.val.replace('\\', '/').replace("\"", "")).getName().replaceFirst("\\.[A-Za-z0-9]+$", ""), 1, counts);
+        for (String l : new String(Files.readAllBytes(ini.toPath()), StandardCharsets.UTF_8).split("\\r?\\n")) {
+            String t = l.trim();
+            if (t.startsWith("[") && t.endsWith("]")) count(t.substring(1, t.length() - 1), 1, counts);
+            else if (t.toLowerCase(Locale.ROOT).startsWith("filename")) { int eq = t.indexOf('='); if (eq > 0) count(new File(t.substring(eq + 1).trim().replace('\\', '/').replace("\"", "")).getName().replaceFirst("\\.[A-Za-z0-9]+$", ""), 1, counts); }
         }
         Map<Integer, Set<String>> recorded = new HashMap<>();
         if (library != null) for (ModLibrary.Character c : library) for (String seg : c.root.split("/")) if (seg.toLowerCase(Locale.ROOT).startsWith("avatar")) recorded.computeIfAbsent(c.id, k -> new LinkedHashSet<>()).addAll(ModLibrary.tokens(seg));

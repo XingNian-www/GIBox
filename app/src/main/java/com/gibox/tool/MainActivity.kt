@@ -78,6 +78,7 @@ open class PageActivity : ComponentActivity() {
                                         }
                                         ModManagementScreen(state) { zip.launch(zipTypes) }
                                     }
+                                    Screen.ExternalLibraries -> ExternalLibrariesScreen(state)
                                     Screen.Log -> LogScreen(state)
                                     Screen.Manual -> ManualScreen(state)
                                     is Screen.Character -> CharacterScreen(state, screen.id, resumed)

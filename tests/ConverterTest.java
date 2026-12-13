@@ -128,26 +128,6 @@ public final class ConverterTest {
   // One vertex's weights: a bone listed twice is added up, the largest comes first, the sum is 1.
   {float[] w={.1f,.4f,.2f,0};int[] ids={7,3,7,9};ByteBuffer o=b(32);ModelConverter.tidy(w,ids,o);
    ok(Math.abs(o.getFloat(0)-4/7f)<1e-6&&o.getInt(16)==3&&Math.abs(o.getFloat(4)-3/7f)<1e-6&&o.getInt(20)==7&&o.getFloat(8)==0&&o.getInt(24)==0,"weights tidied");}
-  // The opt-in animation fallback keeps the supported association ratios and still rejects malformed data.
-  {ModelConverter.ExtraBoneFallback fallback=new ModelConverter.ExtraBoneFallback();float[] w={1,.25f,.75f,0};int[] ids={119,2,4,0};fallback.apply(w,ids,114,"Blend.buf",1641);ByteBuffer out=b(32);ModelConverter.cleanWeights(w,ids,114);ModelConverter.tidy(w,ids,out);
-   ok(out.getFloat(0)==.75f&&out.getInt(16)==4&&out.getFloat(4)==.25f&&out.getInt(20)==2&&fallback.vertices==1&&fallback.associations==1,"experimental fallback preserves the relative supported associations");
-   for(float invalid:new float[]{-1,Float.NaN,Float.POSITIVE_INFINITY}){boolean refused=false;try{fallback.apply(new float[]{1,invalid,0,0},new int[]{0,119,0,0},114,"Blend.buf",1);}catch(IllegalArgumentException ex){refused=true;}ok(refused,"fallback still rejects malformed weights");}
-   boolean refused=false;try{fallback.apply(new float[]{1,1,0,0},new int[]{-1,119,0,0},114,"Blend.buf",1);}catch(IllegalArgumentException ex){refused=true;}ok(refused,"fallback must not hide negative indices");}
-  // A named skeleton can have a smaller palette than the source export.
-  {float[] w={.9626414f,.03720447f,1.5373579e-4f,4.3690116e-7f};int[] ids={0,4,11,31};
-   ok(ModelConverter.cleanWeights(w,ids,12)==1&&ids[3]==0&&w[3]==0,"Nicole Bang vertex 0: clear dangling slot");
-   ByteBuffer skin=b(32);ModelConverter.tidy(w,ids,skin);
-   ok(Math.abs(skin.getFloat(0)+skin.getFloat(4)+skin.getFloat(8)-1)<1e-6,"normalize retained weights");
-   float[] small={1,1.02e-5f,1.02e-5f,0};
-   ok(ModelConverter.cleanWeights(small,new int[]{0,11,31,0},12)==1&&small[1]>0&&small[2]==0,"keep small valid weights");
-   for(float[] invalidWeights:new float[][]{{1,0,1e-5f,1e-5f},{0,0,1e-10f,0}}){boolean failed=false;
-    try{ModelConverter.cleanWeights(invalidWeights,new int[]{0,1,31,32},12);}catch(IllegalArgumentException ex){failed=true;}
-    ok(failed,"missing weight limit applies to total fraction");}
-   ok(ModelConverter.drawCount(14604,5622,20172)==5568,"trim stale triangle count at EOF");
-   ok(ModelConverter.drawCount(3,-1,12)==9&&ModelConverter.drawCount(3,6,12)==6,"unchanged auto and explicit draws");
-   for(int[] a:new int[][]{{-1,3,3},{3,3,3},{0,6,3},{0,300,299},{0,301,300},{0,12000,11880},{0,2147483646,3}}){boolean failed=false;
-    try{ModelConverter.drawCount(a[0],a[1],a[2]);}catch(IllegalArgumentException ex){failed=true;}
-    ok(failed,"reject invalid or substantially oversized index range");}}
   // Lumine's Body contains 20 vertices with a fourth, tiny weight on index 114. Test the actual vertex-7891 values,
   // then both conversion paths: named skeleton index validation and synthetic minimum-bone count calculation.
   {float[] w={.5608007311820984f,.3355036675930023f,.1036955714225769f,5.960464477539063e-8f};int[] ids={1,0,2,114};ByteBuffer out=b(32);
@@ -184,9 +164,29 @@ public final class ConverterTest {
   put(src,"mod.ini",nested);outputs.addAll(ModelConverter.convert(src,bones,new File(root,"nested"),10000107,"",false,dds->rgba,new StringBuilder()));
   // Official GIMI shape: a hash-level auto draw and per-part IB resources.
   String resourceDefs=ini.substring(ini.indexOf("[ResourcePosition]"));
-  String inherited="[TextureOverrideHeroPosition]\nvb0 = ResourcePosition\n[TextureOverrideHeroBlend]\nvb1 = ResourceBlend\n[TextureOverrideHeroTexcoord]\nvb1 = ResourceTexcoord\n[TextureOverrideHeroIB]\nhash = aabbccdd\nhandling = skip\ndrawindexed = auto\n[TextureOverrideHeroBodyA]\nhash = aabbccdd\nmatch_first_index = 9000\nib = ResourceIndex\nps-t0 = ResourceDiffuse\n"+resourceDefs;
+  String inherited="[TextureOverrideHeroPosition]\nhash = 1f7f0600\nvb0 = ResourcePosition\n"
+    +"[TextureOverrideHeroBlend]\nhash = e70695e0\nvb1 = ResourceBlend\nhandling = skip\ndraw = 3, 0\n"
+    +"[TextureOverrideHeroTexcoord]\nvb1 = ResourceTexcoord\n"
+    +"[TextureOverrideHeroIB]\nhash = aabbccdd\nhandling = skip\ndrawindexed = auto\n"
+    +"[TextureOverrideHeroBodyA]\nhash = aabbccdd\nmatch_first_index = 9000\nmatch_index_count = 1200\n"
+    +"match_vulkan_skin = sb0.0:72b1a301,sb0.1:21911ac3\nib = ResourceIndex\nps-t0 = ResourceDiffuse\n"+resourceDefs;
   put(src,"mod.ini",inherited);File inheritedOut=new File(root,"inherited");outputs.addAll(ModelConverter.convert(src,bones,inheritedOut,10000107,"",false,dds->rgba,new StringBuilder()));
   ok(Fixtures.number(Fixtures.part(inheritedOut,0),"indices")==6,"auto uses all split IB indices, not match_first_index offset");
+  List<Object> source=Json.arr(Fixtures.part(inheritedOut,0).get("sourceDraws"),"sourceDraws",1,1);
+  Map<String,Object> original=Json.obj(source.get(0),"source draw");
+  ok(source.size()==1&&"aabbccdd".equals(original.get("ib"))&&Fixtures.number(original,"slot")==0&&
+     Fixtures.number(original,"first")==9000&&Fixtures.number(original,"count")==1200,"preserve the original INI draw conditions: "+source);
+  File iniOnly=new File(root,"indexed_ini");
+  ModelConverter.Options vulkan=new ModelConverter.Options();
+  vulkan.indexedVulkan=true;
+  ModelConverter.convert(src,null,iniOnly,10000107,vulkan,dds->rgba,new StringBuilder());
+  Map<String,Object> indexed=Fixtures.part(iniOnly,0);
+  ok(!indexed.containsKey("skeleton")&&!indexed.containsKey("target")&&indexed.get("sourceDraws").equals(source)&&
+     Fixtures.number(Json.obj(Fixtures.draws(iniOnly,0,new HashMap<>()).get(0),"draw"),"sourceSlot")==0,
+     "export INI rules and the MOD's own palette with no skeleton or mesh database");
+  Map<String,Object> skin=Json.obj(indexed.get("sourceSkin"),"source skin");
+  ok("1f7f0600".equals(skin.get("position"))&&"e70695e0".equals(skin.get("blend"))&&
+     "sb0.0:72b1a301,sb0.1:21911ac3".equals(skin.get("vulkan")),"preserve GIMI stream hashes and the verified Vulkan signature");
   // Shenhe Frost Flower: the default $vision=1 has no active geometry override. Enumerate the enabled state before
   // rejecting the mod, preserve its initial switch, and distinguish original-model mode from an intentional hide.
   {File guarded=new File(root,"guarded");guarded.mkdirs();for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Index.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(guarded,f).toPath());
@@ -256,7 +256,7 @@ public final class ConverterTest {
   Object previousTarget=Fixtures.part(dest,0).get("target");ModelConverter.Options recovered=new ModelConverter.Options().variants(true).replace(true).names(Collections.singletonList("citlali"));StringBuilder recoveredLog=new StringBuilder();
   ModelConverter.convert(src,null,dest,10000107,recovered,dds->rgba,recoveredLog);
   ok(recovered.reusedSkeleton&&Fixtures.part(dest,0).get("skeleton")!=null&&Objects.equals(Fixtures.part(dest,0).get("target"),previousTarget)&&new File(dest,"learned.json").isFile()&&new File(dest,"bonemap-Part0.tsv").isFile()&&recoveredLog.toString().contains("骨骼复用"),"missing library: preserve the existing complete palette and identity across alias changes: "+recoveredLog);
-  byte[] savedBlob=Files.readAllBytes(new File(dest,"model.bin").toPath());byte[] damaged=savedBlob.clone();damaged[0]^=1;put(dest,"model.bin",damaged);bad=false;try{ModelConverter.previousBones(dest,10000107);}catch(IllegalArgumentException ex){bad=ex.getMessage().contains("校验失败");}ok(bad,"corrupt source data cannot prove a reusable skeleton");put(dest,"model.bin",savedBlob);
+  byte[] savedBlob=Files.readAllBytes(new File(dest,"model.bin").toPath());byte[] damaged=savedBlob.clone();damaged[0]^=1;put(dest,"model.bin",damaged);bad=false;try{ModelConverter.previousBones(dest,10000107,null);}catch(IllegalArgumentException ex){bad=ex.getMessage().contains("校验失败");}ok(bad,"corrupt source data cannot prove a reusable skeleton");put(dest,"model.bin",savedBlob);
   // Converted again for another character (here: without the skeleton library), what was learned for the old one goes.
   File swapped=new File(root,"swapped");ModelConverter.convert(src,bones,swapped,10000107,new ModelConverter.Options(),dds->rgba,new StringBuilder());put(swapped,"learned.json","{}");put(swapped,"bonemap-Part0.tsv","x");
   ModelConverter.convert(src,null,swapped,10000046,new ModelConverter.Options().replace(true).names(Collections.singletonList("hutao")),dds->rgba,new StringBuilder());ok(!new File(swapped,"learned.json").exists()&&!new File(swapped,"bonemap-Part0.tsv").exists()&&ModelManifest.read(swapped).id==10000046,"another character: runtime files dropped");
@@ -274,7 +274,7 @@ public final class ConverterTest {
   put(named,"learned.json","{\"format\":\"gibox-learned\",\"version\":1,\"id\":10000107,\"targets\":{}}");ok(ModelManifest.read(named).character()==10000107,"learned character ID");
   Process np2=new ProcessBuilder(args[0],named.getAbsolutePath()).inheritIO().start();ok(np2.waitFor()==0,"native loader reads the by-name model");
   // model.json is checked when the app reads it, too.
-  put(named,"model.json",new String(Files.readAllBytes(new File(named,"model.json").toPath()),StandardCharsets.UTF_8).replace("\"version\": 2","\"version\": 5"));bad=false;try{ModelManifest.read(named);}catch(IllegalArgumentException e){bad=e.getMessage().contains("版本");}ok(bad,"newer format refused");
+  put(named,"model.json",new String(Files.readAllBytes(new File(named,"model.json").toPath()),StandardCharsets.UTF_8).replace("\"version\": 2","\"version\": 7"));bad=false;try{ModelManifest.read(named);}catch(IllegalArgumentException e){bad=e.getMessage().contains("版本");}ok(bad,"newer format refused");
   // Our JSON: strict like the native reader, exact float round trip.
   for(String j:new String[]{"{\"a\":1,\"a\":2}","[01]","[1,]","{\"a\":1} x","[\"\u0001\"]","[1e999]"}){bad=false;try{Json.parse(j);}catch(IllegalArgumentException e){bad=true;}ok(bad,"JSON accepted: "+j);}
   Object third=((List<?>)Json.parse(Json.write(Arrays.<Object>asList(1f/3,-2.5e-7f)))).get(0);ok(Json.finite(third,"f")==1f/3,"float round trip");

@@ -1,7 +1,38 @@
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
 // AGP 9 compiles Kotlin itself (built-in Kotlin); only the Compose compiler plugin is applied.
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+abstract class PackageGimiLibraries @Inject constructor(private val processes: ExecOperations) : DefaultTask() {
+    @get:InputFile abstract val script: RegularFileProperty
+    @get:InputFile abstract val textBackend: RegularFileProperty
+    @get:InputFile abstract val publicTextureAliases: RegularFileProperty
+    @get:InputDirectory abstract val upstream: DirectoryProperty
+    @get:Input abstract val glslang: Property<String>
+    @get:Input abstract val spirvVal: Property<String>
+    @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction fun pack() {
+        processes.exec {
+            commandLine("python3", script.get().asFile.absolutePath, "--output", outputDirectory.get().asFile.absolutePath)
+            environment("GIBOX_GLSLANG", glslang.get())
+            environment("GIBOX_SPIRV_VAL", spirvVal.get())
+        }
+    }
+}
+
+val packageGimiLibraries = tasks.register<PackageGimiLibraries>("packageGimiLibraries") {
+    script.set(rootProject.layout.projectDirectory.file("tools/package_gimi_libraries.py"))
+    textBackend.set(rootProject.layout.projectDirectory.file("tools/shaders/gimi_text.hlsl"))
+    publicTextureAliases.set(rootProject.layout.projectDirectory.file("tools/public_texture_aliases.json"))
+    upstream.set(rootProject.layout.projectDirectory.dir("third_party/gimi-libraries"))
+    glslang.set(providers.environmentVariable("GIBOX_GLSLANG").orElse(""))
+    spirvVal.set(providers.environmentVariable("GIBOX_SPIRV_VAL").orElse(""))
+    outputDirectory.set(layout.buildDirectory.dir("generated/gimiAssets"))
 }
 
 android {
@@ -21,7 +52,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
-                targets += "gibox"
+                targets += listOf("gibox", "gibox_shader")
                 arguments += "-DANDROID_STL=c++_static"
                 cppFlags += "-std=c++17"
             }
@@ -30,7 +61,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+            version = "3.31.6"
         }
     }
     buildFeatures { compose = true }
@@ -68,6 +99,10 @@ android {
             matchingFallbacks += "release"
         }
     }
+}
+
+androidComponents.onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(packageGimiLibraries, PackageGimiLibraries::outputDirectory)
 }
 
 dependencies {
