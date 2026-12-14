@@ -1,0 +1,553 @@
+#version 450
+// Offline GPU ASTC 4x4 / 6x6 LDR block encoder for GIBox model conversion.
+// Produces 100% Khronos ASTC spec compliant 128-bit blocks (void-extent, 4x4x3b, 4x4x2b, 5x5x2b)
+// with exact in-shader quality verification matching astc.cpp::qualityAccepts.
+// Blocks that exceed per-block error/alpha bounds are appended to `rejected[]` for fast CPU astcenc fixup.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcPixels {
+    uint pixels[]; // packed RGBA8 (R in LSB)
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer DstBlocks {
+    uvec4 blocks[]; // 128-bit ASTC blocks, row-major
+};
+
+layout(set = 0, binding = 2, std430) buffer RejectBuffer {
+    uint rejectedCount;
+    uint totalColorErrorLo;
+    uint totalColorErrorHi;
+    uint maxRejectCap;
+    uint rejected[]; // packed (by << 16) | bx
+};
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint blocksX;
+    uint blocksY;
+    uint blockSize;   // 4 or 6
+    uint isSrgb;      // 1 = LDR_SRGB, 0 = LDR linear
+    uint exactAlpha;  // 1 = Color (exact alpha round-trip), 0 = Ui (alpha tolerance <= 5)
+    uint maxAlphaErr; // 0 for Color, 5 for Ui
+};
+
+uvec4 unpackRgba(uint p) {
+    return uvec4(p & 255u, (p >> 8) & 255u, (p >> 16) & 255u, (p >> 24) & 255u);
+}
+
+// ASTC exact LDR color channel interpolation (Khronos ASTC spec).
+// Linear LDR: c0 = (e0 << 8) | e0; sRGB LDR: c0 = (e0 << 8) | 0x80; decoded8 = ((c0*(64-w) + c1*w + 32) >> 6) >> 8.
+uint astcInterp(uint e0, uint e1, uint w, uint srgb) {
+    uint lo = (srgb != 0u) ? 0x80u : e0;
+    uint hi = (srgb != 0u) ? 0x80u : e1;
+    uint c0 = (e0 << 8) | lo;
+    uint c1 = (e1 << 8) | hi;
+    uint c = (c0 * (64u - w) + c1 * w + 32u) >> 6;
+    return c >> 8;
+}
+
+// Exact ASTC unquantized weights in [0..64].
+uint unquant2(uint q) {
+    // {0, 21, 43, 64}
+    return (q == 0u) ? 0u : (q == 1u) ? 21u : (q == 2u) ? 43u : 64u;
+}
+uint unquant3(uint q) {
+    // {0, 9, 18, 27, 37, 46, 55, 64}
+    return (q * 9u) + ((q >= 4u) ? 1u : 0u);
+}
+
+// ASTC bilinear infill for 6x6 block from gx x gy weight grid (gx=gy=4 or 5).
+// Exact Khronos ASTC infill formula:
+//   ds = (1024 + (blockSize / 2)) / (blockSize - 1) = (1024 + 3) / 5 = 205
+//   cs = ds * x; gs = (cs * (gx - 1) + 32) >> 6
+//   js = gs >> 4; fs = gs & 15
+//   w = (w00*p00 + w10*p10 + w01*p01 + w11*p11 + 8) >> 4
+uint infill6x6(uint x, uint y, uint gdim, uint gw[25]) {
+    uint ds = 205u;
+    uint gs = (ds * x * (gdim - 1u) + 32u) >> 6;
+    uint gt = (ds * y * (gdim - 1u) + 32u) >> 6;
+    uint js = gs >> 4;
+    uint fs = gs & 15u;
+    uint jt = gt >> 4;
+    uint ft = gt & 15u;
+    uint p11 = (fs * ft + 8u) >> 4;
+    uint p10 = fs - p11;
+    uint p01 = ft - p11;
+    uint p00 = 16u - fs - ft + p11;
+    uint idx = jt * gdim + js;
+    uint w00 = gw[idx];
+    uint w10 = (js + 1u < gdim) ? gw[idx + 1u] : 0u;
+    uint w01 = (jt + 1u < gdim) ? gw[idx + gdim] : 0u;
+    uint w11 = (js + 1u < gdim && jt + 1u < gdim) ? gw[idx + gdim + 1u] : 0u;
+    return (w00 * p00 + w10 * p10 + w01 * p01 + w11 * p11 + 8u) >> 4;
+}
+
+void writeBits(inout uvec4 blk, uint bitPos, uint val, uint count) {
+    uint word = bitPos >> 5;
+    uint off = bitPos & 31u;
+    blk[word] |= (val << off);
+    if (off + count > 32u) {
+        blk[word + 1u] |= (val >> (32u - off));
+    }
+}
+
+void writeRevBits(inout uvec4 blk, uint revPos, uint val, uint count) {
+    // revPos counts from bit 127 downwards (LSB of val goes to bit 127 - revPos).
+    for (uint i = 0u; i < count; ++i) {
+        if (((val >> i) & 1u) != 0u) {
+            uint bitPos = 127u - (revPos + i);
+            blk[bitPos >> 5] |= (1u << (bitPos & 31u));
+        }
+    }
+}
+
+void addErrorAtomic(uint err) {
+    if (err == 0u) return;
+    uint prev = atomicAdd(totalColorErrorLo, err);
+    if (prev + err < prev) {
+        atomicAdd(totalColorErrorHi, 1u);
+    }
+}
+
+void rejectBlock(uint bx, uint by) {
+    uint idx = atomicAdd(rejectedCount, 1u);
+    if (idx < maxRejectCap) {
+        rejected[idx] = (by << 16) | bx;
+    }
+}
+
+// Compute principal axis endpoints (RGBA) using 4-step power iteration on block covariance,
+// followed by min/max projection onto the principal axis.
+void computeEndpoints(in vec4 texels[36], uint count, bool useAlpha, out uvec4 e0, out uvec4 e1) {
+    vec4 mean = vec4(0.0);
+    vec4 mn = vec4(255.0);
+    vec4 mx = vec4(0.0);
+    for (uint i = 0u; i < count; ++i) {
+        vec4 p = texels[i];
+        mean += p;
+        mn = min(mn, p);
+        mx = max(mx, p);
+    }
+    mean /= float(count);
+
+    // Covariance matrix (3x3 for RGB, or 4x4 for RGBA).
+    vec4 axis = mx - mn;
+    if (!useAlpha) axis.a = 0.0;
+    float len = length(axis);
+    if (len < 1e-4) {
+        e0 = uvec4(clamp(round(mn), 0.0, 255.0));
+        e1 = uvec4(clamp(round(mx), 0.0, 255.0));
+        return;
+    }
+    axis /= len;
+
+    // 4 power iterations on covariance * axis.
+    for (int iter = 0; iter < 4; ++iter) {
+        vec4 nextAxis = vec4(0.0);
+        for (uint i = 0u; i < count; ++i) {
+            vec4 d = texels[i] - mean;
+            if (!useAlpha) d.a = 0.0;
+            nextAxis += d * dot(d, axis);
+        }
+        float nlen = length(nextAxis);
+        if (nlen > 1e-5) {
+            axis = nextAxis / nlen;
+        }
+    }
+
+    float minProj = 1e30;
+    float maxProj = -1e30;
+    for (uint i = 0u; i < count; ++i) {
+        vec4 d = texels[i] - mean;
+        if (!useAlpha) d.a = 0.0;
+        float pr = dot(d, axis);
+        minProj = min(minProj, pr);
+        maxProj = max(maxProj, pr);
+    }
+
+    vec4 p0 = clamp(mean + axis * minProj, mn, mx);
+    vec4 p1 = clamp(mean + axis * maxProj, mn, mx);
+    if (!useAlpha) {
+        p0.a = mn.a;
+        p1.a = mx.a;
+    }
+    e0 = uvec4(clamp(round(p0), 0.0, 255.0));
+    e1 = uvec4(clamp(round(p1), 0.0, 255.0));
+
+    // Enforce ASTC non-blue-contraction condition: e1.r + e1.g + e1.b >= e0.r + e0.g + e0.b.
+    if (e1.r + e1.g + e1.b < e0.r + e0.g + e0.b) {
+        uvec4 tmp = e0;
+        e0 = e1;
+        e1 = tmp;
+    }
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= blocksX || by >= blocksY) return;
+
+    uint x0 = bx * blockSize;
+    uint y0 = by * blockSize;
+    uint validW = min(blockSize, width - x0);
+    uint validH = min(blockSize, height - y0);
+
+    vec4 texels[36];
+    uvec4 texelsU[36];
+    uvec4 firstPix = uvec4(0u);
+    bool allSame = true;
+    uint minA = 255u;
+    uint maxA = 0u;
+    uint count = 0u;
+
+    for (uint y = 0u; y < blockSize; ++y) {
+        uint sy = y0 + min(y, validH - 1u);
+        for (uint x = 0u; x < blockSize; ++x) {
+            uint sx = x0 + min(x, validW - 1u);
+            uvec4 c = unpackRgba(pixels[sy * width + sx]);
+            uint idx = y * blockSize + x;
+            texelsU[idx] = c;
+            texels[idx] = vec4(c);
+            if (x < validW && y < validH) {
+                if (count == 0u) {
+                    firstPix = c;
+                } else if (any(notEqual(c, firstPix))) {
+                    allSame = false;
+                }
+                minA = min(minA, c.a);
+                maxA = max(maxA, c.a);
+                count++;
+            }
+        }
+    }
+
+    uint blockIdx = by * blocksX + bx;
+
+    // Case 0: Constant-color Void-Extent LDR block (100% lossless).
+    if (allSame) {
+        uvec4 blk;
+        blk.x = 0xFFFFFDFCu;
+        blk.y = 0xFFFFFFFFu;
+        blk.z = (firstPix.r * 257u) | ((firstPix.g * 257u) << 16);
+        blk.w = (firstPix.b * 257u) | ((firstPix.a * 257u) << 16);
+        blocks[blockIdx] = blk;
+        return;
+    }
+
+    // Gather valid texels into compact array for PCA (for full interior blocks, count == blockSize*blockSize).
+    vec4 validTexels[36];
+    uint vc = 0u;
+    for (uint y = 0u; y < validH; ++y) {
+        for (uint x = 0u; x < validW; ++x) {
+            validTexels[vc++] = texels[y * blockSize + x];
+        }
+    }
+
+    bool opaque = (minA == 255u && maxA == 255u);
+    bool varyAlpha = (minA != maxA);
+    uvec4 e0, e1;
+    computeEndpoints(validTexels, vc, varyAlpha, e0, e1);
+    if (!varyAlpha) {
+        e0.a = minA;
+        e1.a = minA;
+    }
+
+    // Helper vector for projection onto endpoint segment.
+    vec4 seg = vec4(e1) - vec4(e0);
+    if (!varyAlpha) seg.a = 0.0;
+    float segLen2 = dot(seg, seg);
+    float invSegLen2 = (segLen2 > 1e-5) ? (1.0 / segLen2) : 0.0;
+
+    // Ideal continuous weight [0..1] per texel.
+    float idealW[36];
+    for (uint i = 0u; i < blockSize * blockSize; ++i) {
+        vec4 d = texels[i] - vec4(e0);
+        if (!varyAlpha) d.a = 0.0;
+        idealW[i] = clamp(dot(d, seg) * invSegLen2, 0.0, 1.0);
+    }
+
+    // Refine endpoints once by least-squares against ideal weights (helps gradients & edges significantly).
+    if (segLen2 > 1e-5) {
+        float sumW = 0.0, sumW2 = 0.0, sum1mW2 = 0.0, sumW1mW = 0.0;
+        vec4 sumP0 = vec4(0.0), sumP1 = vec4(0.0);
+        for (uint y = 0u; y < validH; ++y) {
+            for (uint x = 0u; x < validW; ++x) {
+                uint idx = y * blockSize + x;
+                float w = idealW[idx];
+                float omw = 1.0 - w;
+                vec4 p = texels[idx];
+                sumW += w;
+                sumW2 += w * w;
+                sum1mW2 += omw * omw;
+                sumW1mW += w * omw;
+                sumP0 += p * omw;
+                sumP1 += p * w;
+            }
+        }
+        float det = sum1mW2 * sumW2 - sumW1mW * sumW1mW;
+        if (abs(det) > 1e-3) {
+            float invDet = 1.0 / det;
+            vec4 ne0 = clamp((sumP0 * sumW2 - sumP1 * sumW1mW) * invDet, 0.0, 255.0);
+            vec4 ne1 = clamp((sumP1 * sum1mW2 - sumP0 * sumW1mW) * invDet, 0.0, 255.0);
+            uvec4 qe0 = uvec4(round(ne0));
+            uvec4 qe1 = uvec4(round(ne1));
+            if (!varyAlpha) {
+                qe0.a = minA;
+                qe1.a = minA;
+            }
+            if (qe1.r + qe1.g + qe1.b < qe0.r + qe0.g + qe0.b) {
+                uvec4 tmp = qe0; qe0 = qe1; qe1 = tmp;
+            }
+            e0 = qe0;
+            e1 = qe1;
+            seg = vec4(e1) - vec4(e0);
+            if (!varyAlpha) seg.a = 0.0;
+            segLen2 = dot(seg, seg);
+            invSegLen2 = (segLen2 > 1e-5) ? (1.0 / segLen2) : 0.0;
+            for (uint i = 0u; i < blockSize * blockSize; ++i) {
+                vec4 d = texels[i] - vec4(e0);
+                if (!varyAlpha) d.a = 0.0;
+                idealW[i] = clamp(dot(d, seg) * invSegLen2, 0.0, 1.0);
+            }
+        }
+    }
+
+    uvec4 blk = uvec4(0u);
+    uint blockSse = 0u;
+    bool blockRejected = false;
+
+    if (blockSize == 4u) {
+        if (opaque) {
+            // 4x4 weight grid, 3-bit weights (0..7), CEM=8 (LDR_RGB_DIRECT), block_mode=0x053.
+            uint qW[16];
+            for (uint i = 0u; i < 16u; ++i) {
+                qW[i] = uint(clamp(round(idealW[i] * 7.0), 0.0, 7.0));
+            }
+            for (uint y = 0u; y < validH; ++y) {
+                for (uint x = 0u; x < validW; ++x) {
+                    uint idx = y * 4u + x;
+                    uint w = unquant3(qW[idx]);
+                    uvec4 src = texelsU[idx];
+                    uint dr = astcInterp(e0.r, e1.r, w, isSrgb);
+                    uint dg = astcInterp(e0.g, e1.g, w, isSrgb);
+                    uint db = astcInterp(e0.b, e1.b, w, isSrgb);
+                    int er = int(src.r) - int(dr);
+                    int eg = int(src.g) - int(dg);
+                    int eb = int(src.b) - int(db);
+                    if (abs(er) > 64 || abs(eg) > 64 || abs(eb) > 64) blockRejected = true;
+                    blockSse += uint(er * er + eg * eg + eb * eb);
+                }
+            }
+            writeBits(blk, 0u, 0x053u, 11u);
+            writeBits(blk, 11u, 0u, 2u);
+            writeBits(blk, 13u, 8u, 4u);
+            writeBits(blk, 17u, e0.r, 8u);
+            writeBits(blk, 25u, e1.r, 8u);
+            writeBits(blk, 33u, e0.g, 8u);
+            writeBits(blk, 41u, e1.g, 8u);
+            writeBits(blk, 49u, e0.b, 8u);
+            writeBits(blk, 57u, e1.b, 8u);
+            for (uint i = 0u; i < 16u; ++i) {
+                writeRevBits(blk, i * 3u, qW[i], 3u);
+            }
+        } else {
+            // 4x4 weight grid, 2-bit weights (0..3), CEM=12 (LDR_RGBA_DIRECT), block_mode=0x042.
+            uint qW[16];
+            for (uint i = 0u; i < 16u; ++i) {
+                qW[i] = uint(clamp(round(idealW[i] * 3.0), 0.0, 3.0));
+            }
+            for (uint y = 0u; y < validH; ++y) {
+                for (uint x = 0u; x < validW; ++x) {
+                    uint idx = y * 4u + x;
+                    uint w = unquant2(qW[idx]);
+                    uvec4 src = texelsU[idx];
+                    uint dr = astcInterp(e0.r, e1.r, w, isSrgb);
+                    uint dg = astcInterp(e0.g, e1.g, w, isSrgb);
+                    uint db = astcInterp(e0.b, e1.b, w, isSrgb);
+                    uint da = astcInterp(e0.a, e1.a, w, 0u); // alpha is always linear in ASTC
+                    int er = int(src.r) - int(dr);
+                    int eg = int(src.g) - int(dg);
+                    int eb = int(src.b) - int(db);
+                    int ea = int(src.a) - int(da);
+                    if (abs(ea) > int(maxAlphaErr)) blockRejected = true;
+                    if (abs(er) > 64 || abs(eg) > 64 || abs(eb) > 64) blockRejected = true;
+                    blockSse += uint(er * er + eg * eg + eb * eb);
+                }
+            }
+            writeBits(blk, 0u, 0x042u, 11u);
+            writeBits(blk, 11u, 0u, 2u);
+            writeBits(blk, 13u, 12u, 4u);
+            writeBits(blk, 17u, e0.r, 8u);
+            writeBits(blk, 25u, e1.r, 8u);
+            writeBits(blk, 33u, e0.g, 8u);
+            writeBits(blk, 41u, e1.g, 8u);
+            writeBits(blk, 49u, e0.b, 8u);
+            writeBits(blk, 57u, e1.b, 8u);
+            writeBits(blk, 65u, e0.a, 8u);
+            writeBits(blk, 73u, e1.a, 8u);
+            for (uint i = 0u; i < 16u; ++i) {
+                writeRevBits(blk, i * 2u, qW[i], 2u);
+            }
+        }
+    } else {
+        // 6x6 block.
+        if (opaque) {
+            // Try BOTH 5x5x2-bit (0x0E2) and 4x4x3-bit (0x053) and pick the lower-SSE mode!
+            // Candidate A: 5x5 grid, 2-bit weights (0..3).
+            uint qW5[25];
+            uint uW5[25];
+            for (uint gy = 0u; gy < 5u; ++gy) {
+                float fy = float(gy) * 1.25; // maps 0..4 -> 0..5
+                uint yA = uint(floor(fy));
+                uint yB = min(yA + 1u, 5u);
+                float ty = fy - float(yA);
+                for (uint gx = 0u; gx < 5u; ++gx) {
+                    float fx = float(gx) * 1.25;
+                    uint xA = uint(floor(fx));
+                    uint xB = min(xA + 1u, 5u);
+                    float tx = fx - float(xA);
+                    float w00 = idealW[yA * 6u + xA];
+                    float w10 = idealW[yA * 6u + xB];
+                    float w01 = idealW[yB * 6u + xA];
+                    float w11 = idealW[yB * 6u + xB];
+                    float w = mix(mix(w00, w10, tx), mix(w01, w11, tx), ty);
+                    uint q = uint(clamp(round(w * 3.0), 0.0, 3.0));
+                    qW5[gy * 5u + gx] = q;
+                    uW5[gy * 5u + gx] = unquant2(q);
+                }
+            }
+            uint sse5 = 0u;
+            bool rej5 = false;
+            for (uint y = 0u; y < validH; ++y) {
+                for (uint x = 0u; x < validW; ++x) {
+                    uint w = infill6x6(x, y, 5u, uW5);
+                    uvec4 src = texelsU[y * 6u + x];
+                    int er = int(src.r) - int(astcInterp(e0.r, e1.r, w, isSrgb));
+                    int eg = int(src.g) - int(astcInterp(e0.g, e1.g, w, isSrgb));
+                    int eb = int(src.b) - int(astcInterp(e0.b, e1.b, w, isSrgb));
+                    if (abs(er) > 64 || abs(eg) > 64 || abs(eb) > 64) rej5 = true;
+                    sse5 += uint(er * er + eg * eg + eb * eb);
+                }
+            }
+
+            // Candidate B: 4x4 grid, 3-bit weights (0..7).
+            uint qW4[25];
+            uint uW4[25];
+            for (uint gy = 0u; gy < 4u; ++gy) {
+                float fy = float(gy) * (5.0 / 3.0);
+                uint yA = uint(floor(fy));
+                uint yB = min(yA + 1u, 5u);
+                float ty = fy - float(yA);
+                for (uint gx = 0u; gx < 4u; ++gx) {
+                    float fx = float(gx) * (5.0 / 3.0);
+                    uint xA = uint(floor(fx));
+                    uint xB = min(xA + 1u, 5u);
+                    float tx = fx - float(xA);
+                    float w00 = idealW[yA * 6u + xA];
+                    float w10 = idealW[yA * 6u + xB];
+                    float w01 = idealW[yB * 6u + xA];
+                    float w11 = idealW[yB * 6u + xB];
+                    float w = mix(mix(w00, w10, tx), mix(w01, w11, tx), ty);
+                    uint q = uint(clamp(round(w * 7.0), 0.0, 7.0));
+                    qW4[gy * 4u + gx] = q;
+                    uW4[gy * 4u + gx] = unquant3(q);
+                }
+            }
+            uint sse4 = 0u;
+            bool rej4 = false;
+            for (uint y = 0u; y < validH; ++y) {
+                for (uint x = 0u; x < validW; ++x) {
+                    uint w = infill6x6(x, y, 4u, uW4);
+                    uvec4 src = texelsU[y * 6u + x];
+                    int er = int(src.r) - int(astcInterp(e0.r, e1.r, w, isSrgb));
+                    int eg = int(src.g) - int(astcInterp(e0.g, e1.g, w, isSrgb));
+                    int eb = int(src.b) - int(astcInterp(e0.b, e1.b, w, isSrgb));
+                    if (abs(er) > 64 || abs(eg) > 64 || abs(eb) > 64) rej4 = true;
+                    sse4 += uint(er * er + eg * eg + eb * eb);
+                }
+            }
+
+            bool pick5 = (!rej5 && rej4) || ((rej5 == rej4) && sse5 <= sse4);
+            blockSse = pick5 ? sse5 : sse4;
+            blockRejected = pick5 ? rej5 : rej4;
+            writeBits(blk, 0u, pick5 ? 0x0E2u : 0x053u, 11u);
+            writeBits(blk, 11u, 0u, 2u);
+            writeBits(blk, 13u, 8u, 4u);
+            writeBits(blk, 17u, e0.r, 8u);
+            writeBits(blk, 25u, e1.r, 8u);
+            writeBits(blk, 33u, e0.g, 8u);
+            writeBits(blk, 41u, e1.g, 8u);
+            writeBits(blk, 49u, e0.b, 8u);
+            writeBits(blk, 57u, e1.b, 8u);
+            if (pick5) {
+                for (uint i = 0u; i < 25u; ++i) writeRevBits(blk, i * 2u, qW5[i], 2u);
+            } else {
+                for (uint i = 0u; i < 16u; ++i) writeRevBits(blk, i * 3u, qW4[i], 3u);
+            }
+        } else {
+            // 6x6 non-opaque: 4x4 weight grid, 2-bit weights (0..3), CEM=12 (LDR_RGBA_DIRECT), block_mode=0x042.
+            uint qW4[25];
+            uint uW4[25];
+            for (uint gy = 0u; gy < 4u; ++gy) {
+                float fy = float(gy) * (5.0 / 3.0);
+                uint yA = uint(floor(fy));
+                uint yB = min(yA + 1u, 5u);
+                float ty = fy - float(yA);
+                for (uint gx = 0u; gx < 4u; ++gx) {
+                    float fx = float(gx) * (5.0 / 3.0);
+                    uint xA = uint(floor(fx));
+                    uint xB = min(xA + 1u, 5u);
+                    float tx = fx - float(xA);
+                    float w00 = idealW[yA * 6u + xA];
+                    float w10 = idealW[yA * 6u + xB];
+                    float w01 = idealW[yB * 6u + xA];
+                    float w11 = idealW[yB * 6u + xB];
+                    float w = mix(mix(w00, w10, tx), mix(w01, w11, tx), ty);
+                    uint q = uint(clamp(round(w * 3.0), 0.0, 3.0));
+                    qW4[gy * 4u + gx] = q;
+                    uW4[gy * 4u + gx] = unquant2(q);
+                }
+            }
+            for (uint y = 0u; y < validH; ++y) {
+                for (uint x = 0u; x < validW; ++x) {
+                    uint w = infill6x6(x, y, 4u, uW4);
+                    uvec4 src = texelsU[y * 6u + x];
+                    int er = int(src.r) - int(astcInterp(e0.r, e1.r, w, isSrgb));
+                    int eg = int(src.g) - int(astcInterp(e0.g, e1.g, w, isSrgb));
+                    int eb = int(src.b) - int(astcInterp(e0.b, e1.b, w, isSrgb));
+                    int ea = int(src.a) - int(astcInterp(e0.a, e1.a, w, 0u));
+                    if (abs(ea) > int(maxAlphaErr)) blockRejected = true;
+                    if (abs(er) > 64 || abs(eg) > 64 || abs(eb) > 64) blockRejected = true;
+                    blockSse += uint(er * er + eg * eg + eb * eb);
+                }
+            }
+            writeBits(blk, 0u, 0x042u, 11u);
+            writeBits(blk, 11u, 0u, 2u);
+            writeBits(blk, 13u, 12u, 4u);
+            writeBits(blk, 17u, e0.r, 8u);
+            writeBits(blk, 25u, e1.r, 8u);
+            writeBits(blk, 33u, e0.g, 8u);
+            writeBits(blk, 41u, e1.g, 8u);
+            writeBits(blk, 49u, e0.b, 8u);
+            writeBits(blk, 57u, e1.b, 8u);
+            writeBits(blk, 65u, e0.a, 8u);
+            writeBits(blk, 73u, e1.a, 8u);
+            for (uint i = 0u; i < 16u; ++i) writeRevBits(blk, i * 2u, qW4[i], 2u);
+        }
+    }
+
+    // Per-block RMSE guard: if a single block's RMSE exceeds ~12 (SSE > count * 3 * 144),
+    // send it to CPU astcenc for multi-partition encoding so sharp edges stay crisp.
+    if (blockSse > vc * 3u * 144u) {
+        blockRejected = true;
+    }
+
+    blocks[blockIdx] = blk;
+    if (blockRejected) {
+        rejectBlock(bx, by);
+    } else {
+        addErrorAtomic(blockSse);
+    }
+}
