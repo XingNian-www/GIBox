@@ -1,8 +1,12 @@
 #include "core.hpp"
 #include "loading_images.hpp"
 #include <astcenc.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
+#include <thread>
+#include <vector>
 
 namespace ms {
 namespace {
@@ -88,10 +92,25 @@ std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,b
  const auto profile=rgba.linear(roleLinear)?ASTCENC_PRF_LDR:ASTCENC_PRF_LDR_SRGB;
  const auto effort=use==TextureUse::Normal?ASTCENC_PRE_MEDIUM:ASTCENC_PRE_FAST;
  if(astcenc_config_init(profile,block,block,1,effort,0,&config)!=ASTCENC_SUCCESS)return rgba;
- astcenc_context* context=nullptr;
- if(astcenc_context_alloc(&config,1,&context,nullptr)!=ASTCENC_SUCCESS)return rgba;
- const std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> owner(context,astcenc_context_free);
+ const unsigned hw=std::thread::hardware_concurrency();
+ const unsigned mtThreads=width*height>=256u*256u?std::clamp(hw?hw:2u,1u,4u):1u;
+ astcenc_context* mtContext=nullptr;
+ if(astcenc_context_alloc(&config,mtThreads,&mtContext,nullptr)!=ASTCENC_SUCCESS)return rgba;
+ const std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> mtOwner(mtContext,astcenc_context_free);
+ std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> stOwner(nullptr,astcenc_context_free);
  constexpr astcenc_swizzle swizzle{ASTCENC_SWZ_R,ASTCENC_SWZ_G,ASTCENC_SWZ_B,ASTCENC_SWZ_A};
+ auto runParallel=[&](unsigned threads,auto&& task){
+  if(threads<=1)return task(0u);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> workers;
+  workers.reserve(threads-1);
+  for(unsigned t=1;t<threads;++t){
+   workers.emplace_back([&,t]{if(!task(t))ok.store(false,std::memory_order_relaxed);});
+  }
+  if(!task(0u))ok.store(false,std::memory_order_relaxed);
+  for(auto& worker:workers)worker.join();
+  return ok.load(std::memory_order_relaxed);
+ };
  size_t rawOffset=0,encodedOffset=0;
  unsigned w=width,h=height;
  for(unsigned mip=0;mip<mips;mip++){
@@ -100,14 +119,28 @@ std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,b
   void* slice=rgba.pixels.data()+rawOffset;
   astcenc_image image{w,h,1,ASTCENC_TYPE_U8,&slice};
   auto* destination=compressed.pixels.data()+encodedOffset;
-  if(astcenc_compress_image(context,&image,&swizzle,destination,encodedBytes,0)!=ASTCENC_SUCCESS||
-     astcenc_compress_reset(context)!=ASTCENC_SUCCESS)return rgba;
+  const bool useMt=mtThreads>1&&w*h>=256u*256u;
+  astcenc_context* context=mtContext;
+  unsigned threads=mtThreads;
+  if(!useMt&&mtThreads>1){
+   if(!stOwner){
+    astcenc_context* single=nullptr;
+    if(astcenc_context_alloc(&config,1,&single,nullptr)!=ASTCENC_SUCCESS)return rgba;
+    stOwner.reset(single);
+   }
+   context=stOwner.get();
+   threads=1;
+  }
+  if(!runParallel(threads,[&](unsigned t){
+       return astcenc_compress_image(context,&image,&swizzle,destination,encodedBytes,t)==ASTCENC_SUCCESS;
+     })||astcenc_compress_reset(context)!=ASTCENC_SUCCESS)return rgba;
   {
    Bytes checked(rawBytes);
    void* output=checked.data();
    astcenc_image decoded{w,h,1,ASTCENC_TYPE_U8,&output};
-   if(astcenc_decompress_image(context,destination,encodedBytes,&decoded,&swizzle,0)!=ASTCENC_SUCCESS||
-      astcenc_decompress_reset(context)!=ASTCENC_SUCCESS||
+   if(!runParallel(threads,[&](unsigned t){
+        return astcenc_decompress_image(context,destination,encodedBytes,&decoded,&swizzle,t)==ASTCENC_SUCCESS;
+      })||astcenc_decompress_reset(context)!=ASTCENC_SUCCESS||
       !qualityAccepts(static_cast<const uint8_t*>(slice),checked,use))return rgba;
   }
   rawOffset+=rawBytes;encodedOffset+=encodedBytes;w=std::max(1u,w/2);h=std::max(1u,h/2);

@@ -610,13 +610,14 @@ public final class ModelConverter {
     // Resource selection, command lists and nested guards keep their full dependency groups.
     private static boolean isolatedRanges(Section section){
         if(!lower(section.name).startsWith("textureoverride"))return false;
-        boolean guarded=false,ib=false,draw=false;
+        boolean guarded=false,hadElse=false,ib=false,draw=false;
         for(String raw:section.lines){
             String line=lower(raw.trim());
-            if(line.equals("endif")){if(!guarded)return false;guarded=false;continue;}
-            if(line.matches("if\\s+\\$[a-z_][a-z0-9_]*\\s*==\\s*[01]")){
+            if(line.equals("endif")){if(!guarded)return false;guarded=false;hadElse=false;continue;}
+            if(line.equals("else")){if(!guarded||hadElse)return false;hadElse=true;continue;}
+            if(line.matches("if\\s+\\$[a-z_][a-z0-9_]*\\s*(?:==|!=)\\s*-?[0-9]+")){
                 if(guarded||!ib)return false;
-                guarded=true;continue;
+                guarded=true;hadElse=false;continue;
             }
             String[] a=kv(line);if(a==null||a[1].contains("$"))return false;
             if(a[0].equals("drawindexed")){
@@ -624,7 +625,8 @@ public final class ModelConverter {
                 draw=true;
             }else if(guarded||draw)return false;
             else if(a[0].equals("ib")){if(ib||!lower(a[1]).startsWith("resource"))return false;ib=true;}
-            else if(!a[0].equals("hash")&&!a[0].equals("match_first_index"))return false;
+            else if(!a[0].equals("hash")&&!a[0].equals("match_first_index")&&!a[0].equals("match_priority")
+                    &&!a[0].equals("handling")&&!a[0].matches("ps-t[0-9]+")&&!a[0].matches("vb[0-9]+"))return false;
         }
         return draw&&!guarded;
     }
@@ -2834,11 +2836,14 @@ public final class ModelConverter {
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
         // the variables it depends on.
         List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
-        List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars,allowSparse&&condVars.size()>16&&driven==null&&!componentReplay&&ini.geometrySelector==null)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
-        boolean sparse=allowSparse&&driven==null&&!componentReplay&&ini.geometrySelector==null&&named.size()==1&&independentDrawSwitches(ini,condVars);
+        boolean sparse=allowSparse&&driven==null&&!componentReplay&&ini.geometrySelector==null
+            &&independentDrawSwitches(ini,condVars)&&groupVars(ini,condVars,false).size()==1;
+        boolean trySplit=!sparse&&allowSparse&&condVars.size()>1&&driven==null&&!componentReplay&&ini.geometrySelector==null;
+        List<List<String>> named=new ArrayList<>();
         if(sparse){
-            named.clear();
             for(String v:condVars)named.add(Collections.singletonList(v));
+        }else{
+            for(List<Integer> gr:groupVars(ini,condVars,trySplit)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
         }
         Map<Map<String,Integer>,String> sigCache=new HashMap<>();final Map<String,String> fmap=map;final List<Bones> fbones=bones;
         Sig sigOf0=a->{String x=sigCache.get(a);if(x==null){x=signature(ini,src,fbones,fmap,a,o.fallback);sigCache.put(new LinkedHashMap<>(a),x);}return x;};
@@ -2907,7 +2912,7 @@ public final class ModelConverter {
                 Group gate=new Group(null,"replacement");
                 for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
                 if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
-            catch(Entangled e){if(sparse||(allowSparse&&condVars.size()>16)){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
+            catch(Entangled e){if(sparse||trySplit){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
                 check(sig[0].startsWith("replace\n"),"初始款式关闭替换，且其关联款式无法分组；不能把关闭状态转换成空模型");
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}

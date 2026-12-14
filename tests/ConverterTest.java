@@ -344,6 +344,22 @@ public final class ConverterTest {
    Characters.Guess cg=Characters.guess(g,new File(g,"mod.ini"),"Something",null);ok(cg.recommended.isEmpty(),"no name says who");
    Characters.hashEvidence(cg,dh.characters(ModelConverter.overrideHashes(g,new File(g,"mod.ini"))));ok(cg.recommends(10000148)&&cg.recommended.size()==1&&cg.evidence.contains("hash 8c11d133"),"hash says Alyosha: "+cg.evidence);
    File spelled=new File(root,"AloyshaStripdown");spelled.mkdirs();put(spelled,"Aloysha.ini","[TextureOverrideAloyshaBodyA]\nhash = 1\n");ok(Characters.guess(spelled,new File(spelled,"Aloysha.ini"),null,null).recommends(10000148),"the Aloysha spelling");}
+  {File pruneDir=new File(root,"prune_ranges");pruneDir.mkdirs();
+   StringBuilder pi=new StringBuilder("[Constants]\n");
+   for(int i=0;i<12;i++)pi.append("global $t").append(i).append(" = 0\n");
+   for(int i=0;i<12;i++)pi.append("[KeyT").append(i).append("]\nkey = ").append((char)('a'+i)).append("\ntype = cycle\n$t").append(i).append(" = 0,1\n");
+   pi.append("[TextureOverrideBody]\nhash = aaaa0001\nmatch_first_index = 0\nib = ResourceIndex\nps-t0 = ResourceA\n");
+   for(int i=0;i<12;i++){
+    if(i%2==0)pi.append("if $t").append(i).append(" == 1\n  drawindexed = 3, ").append(i*3).append(", 0\nendif\n");
+    else pi.append("if $t").append(i).append(" != 0\n  drawindexed = 3, ").append(i*3).append(", 0\nelse\n  drawindexed = 3, 0, 0\nendif\n");
+   }
+   pi.append("[ResourceIndex]\nfilename = Index.buf\nformat = R32_UINT\n[ResourceA]\nfilename = a.dds\n");
+   put(pruneDir,"mod.ini",pi.toString());
+   ModelConverter.Ini pIni=new ModelConverter.Ini(pruneDir,new File(pruneDir,"mod.ini"));
+   List<String> vars=new ArrayList<>();for(int i=0;i<12;i++)vars.add("$t"+i);
+   List<List<Integer>> split=ModelConverter.groupVars(pIni,vars,true);
+   ok(split.size()==12,"isolated range switches with ps-t0/else/!= must split into 12 singleton groups: "+split.size());
+  }
   System.out.println("Java converter: PASS (Hood by IB hash on Hat_Off, GIMI namespace textures by role, Alyosha by hash and name, groups that affect each other merged after a check, drawindexed = 0 ignored, variables enumerated per independent group, 3DMigoto === / !== / // / **, weights merged and sorted, variants by condition beyond 32 assignments, unweighted vertices repaired, GIBox model.json + model.bin, shared vb1, nested commands, inherited auto draw, component scopes, explicit overrides, real ambiguity, merged variants, conditional streams, targets, atomic replace keeping runtime files per character, skeleton.json, no-library conversion, strict JSON, binary interoperability)");
  }
 }

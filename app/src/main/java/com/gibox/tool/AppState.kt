@@ -1348,15 +1348,7 @@ class AppState private constructor(private val context: Context) {
         override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
                                flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? {
             if (gameRenderingRecently()) return null
-            val thread = android.os.Process.myTid()
-            val priority = android.os.Process.getThreadPriority(thread)
-            val background = maxOf(priority, android.os.Process.THREAD_PRIORITY_BACKGROUND)
-            if (background != priority) android.os.Process.setThreadPriority(thread, background)
-            return try {
-                NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
-            } finally {
-                if (background != priority) android.os.Process.setThreadPriority(thread, priority)
-            }
+            return NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
         }
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
