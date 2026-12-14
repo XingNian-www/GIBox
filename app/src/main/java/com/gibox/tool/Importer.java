@@ -228,9 +228,11 @@ public final class Importer {
             if (!ModelManifest.exists(d)) continue;
             // An unreadable model.json (damaged, or written by a newer GIBox) shows up as needing a re-conversion.
             int built = 0; boolean broken = false; String lod = "", outfit = "";
-            try { ModelManifest man = ModelManifest.read(d); built = man.character(); lod = man.lodMesh; outfit = man.outfit; } catch (Exception e) { broken = true; }
+            boolean vulkan = false;
+            try { ModelManifest man = ModelManifest.read(d); built = man.character(); lod = man.lodMesh; outfit = man.outfit; vulkan = man.vulkanConversion; } catch (Exception e) { broken = true; }
             Mod m = byName.get(d.getName()); if (m == null) { m = new Mod(); m.name = d.getName(); byName.put(m.name, m); }
             m.model = d; m.converted = true; if (!outfit.isEmpty()) m.outfit = outfit; if (broken) { m.outdated = true; m.reason = "模型文件无法读取"; }
+            if (vulkan) { m.outdated = true; m.reason = "Vulkan 版转换数据"; }
             if (!lod.isEmpty()) { m.outdated = true; m.reason = "转换时骨骼库记录的是低精度模型 " + lod + "，骨骼不匹配"; }
             if (m.source == null) m.id = built;
             else {

@@ -1,6 +1,5 @@
 package com.gibox.tool;
 
-import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -28,16 +27,19 @@ final class OfflineSkeletons {
     private final long modified;
     private final File file;
     private long[] meshAt = new long[1024]; private int[] meshLength = new int[1024]; private int meshCount;
+    private Map<String,List<Integer>> meshShapes; // Built on first scene request; never retain all bind poses.
     private final Map<String, List<String>> byName = new HashMap<>();      // character internal name -> lower-case Avatar_<body>_<weapon>_<name> owners
     private Set<Integer> characters;
     private final Map<String, List<Object[]>> prefabs = new HashMap<>();   // lower-case owner -> [renderer, mesh index]
     private final Map<String, String> owners = new HashMap<>();            // lower-case owner -> as written
 
     private static File cachedFile; private static long cachedStamp; private static OfflineSkeletons cached;
+    private final Set<File> checkedLibraries=new HashSet<>();
+    static synchronized void invalidate(){cachedFile=null;cached=null;}
 
     /** The table in the shared folder, or null when it is not there or cannot be read. */
     static synchronized OfflineSkeletons load(File sharedDir) {
-        File f = new File(sharedDir, FILE);
+        File f = new File(sharedDir, FILE).getAbsoluteFile();
         if (!f.isFile()) return null;
         long stamp = f.lastModified() * 31 + f.length();
         if (f.equals(cachedFile) && stamp == cachedStamp) return cached;
@@ -48,13 +50,32 @@ final class OfflineSkeletons {
 
     /** One line of the file and the byte offset it starts at. */
     private static final class Lines {
-        private final BufferedInputStream in; private final ByteArrayOutputStream buf = new ByteArrayOutputStream(1 << 16); long at, start;
-        Lines(File f) throws Exception { in = new BufferedInputStream(new FileInputStream(f), 1 << 16); }
+        private final FileInputStream in;
+        private final byte[] block=new byte[1<<16];
+        private final ByteArrayOutputStream partial=new ByteArrayOutputStream();
+        private int cursor,limit;
+        long at,start;
+        Lines(File f) throws Exception {in=new FileInputStream(f);}
         String next() throws Exception {
-            buf.reset(); start = at; int c;
-            while ((c = in.read()) >= 0) { at++; if (c == '\n') break; buf.write(c); }
-            if (c < 0 && buf.size() == 0) return null;
-            return new String(buf.toByteArray(), StandardCharsets.UTF_8);
+            start=at;
+            partial.reset();
+            for(;;){
+                if(cursor==limit){
+                    int n=in.read(block);
+                    if(n<0)return partial.size()==0?null:new String(partial.toByteArray(),StandardCharsets.UTF_8);
+                    cursor=0;limit=n;
+                }
+                int first=cursor;
+                while(cursor<limit&&block[cursor]!='\n')cursor++;
+                int count=cursor-first;at+=count;
+                if(cursor<limit){
+                    cursor++;at++;
+                    if(partial.size()==0)return new String(block,first,count,StandardCharsets.UTF_8);
+                    partial.write(block,first,count);
+                    return new String(partial.toByteArray(),StandardCharsets.UTF_8);
+                }
+                partial.write(block,first,count);
+            }
         }
         void close() throws Exception { in.close(); }
     }
@@ -98,11 +119,32 @@ final class OfflineSkeletons {
     /** A mesh record, read from its line in the file. */
     Map<String, Object> mesh(int index) throws Exception {
         Json.check(index >= 0 && index < meshCount, "离线骨骼表的网格序号无效：" + index);
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {return mesh(r,index);}
+    }
+    private Map<String,Object> mesh(RandomAccessFile r,int index)throws Exception {
         byte[] b = new byte[meshLength[index]];
-        try (RandomAccessFile r = new RandomAccessFile(file, "r")) { r.seek(meshAt[index]); r.readFully(b); }
+        r.seek(meshAt[index]);r.readFully(b);
         String line = new String(b, StandardCharsets.UTF_8).trim();
         if (line.endsWith(",")) line = line.substring(0, line.length() - 1);
         return Json.obj(Json.parse(line), "mesh");
+    }
+
+    synchronized Map<Integer,Map<String,Object>> matchingMeshes(Set<String> shapes)throws Exception {
+        Map<Integer,Map<String,Object>> matches=new TreeMap<>();
+        try(RandomAccessFile r=new RandomAccessFile(file,"r")){
+            if(meshShapes==null){
+                Map<String,List<Integer>> index=new HashMap<>();
+                for(int i=0;i<meshCount;i++){
+                    Map<String,Object> record=mesh(r,i);
+                    String shape=record.get("mesh")+"|"+record.get("vertices");
+                    index.computeIfAbsent(shape,k->new ArrayList<>()).add(i);
+                    if(shapes.contains(shape))matches.put(i,record);
+                }
+                meshShapes=index;
+            }else for(String shape:shapes)
+                for(int i:meshShapes.getOrDefault(shape,Collections.emptyList()))matches.put(i,mesh(r,i));
+        }
+        return matches;
     }
 
     boolean has(String owner) { return owner != null && prefabs.containsKey(owner.toLowerCase(Locale.ROOT)); }
@@ -128,12 +170,13 @@ final class OfflineSkeletons {
      * The prefab's renderers as a bone library (skeleton.json, the format the game records) in dir/&lt;prefab&gt;: written
      * when missing or older than the table. Renderers whose mesh lacks a submesh count are written without a target.
      */
-    ModLibrary.Character library(String owner, int id, File dir) throws Exception {
+    synchronized ModLibrary.Character library(String owner, int id, File dir) throws Exception {
         List<Object[]> rs = prefabs.get(owner.toLowerCase(Locale.ROOT));
         Json.check(rs != null, "离线骨骼表里没有 " + owner);
         File out = new File(dir, owner.toLowerCase(Locale.ROOT)), file = new File(out, "skeleton.json");
         String root = "Offline/" + owner + "(Clone)/" + owner;
-        if (!file.isFile() || file.lastModified() < modified) {
+        // Check an existing extracted library once per table, even if its timestamp was preserved.
+        if (!file.isFile() || file.lastModified() < modified || !checkedLibraries.contains(file)) {
             List<Object> renderers = new ArrayList<>(); Set<String> seen = new HashSet<>();
             for (Object[] r : rs) {
                 String name = (String) r[0]; int index = (Integer) r[1];
@@ -150,9 +193,14 @@ final class OfflineSkeletons {
             Json.check(!renderers.isEmpty(), "离线骨骼表里 " + owner + " 没有可用的渲染器");
             Map<String, Object> j = Json.of("format", "gibox-skeleton", "version", 1, "id", id, "root", root, "source", "offline", "build", build, "renderers", renderers);
             Json.check(out.isDirectory() || out.mkdirs(), "无法创建离线骨骼目录：" + out);
-            File tmp = new File(out, "skeleton.json.tmp");
-            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(Json.write(j).getBytes(StandardCharsets.UTF_8)); o.getFD().sync(); }
-            Json.check(tmp.renameTo(file), "无法写入离线骨骼记录：" + file);
+            byte[] bytes=Json.write(j).getBytes(StandardCharsets.UTF_8);
+            if(!file.isFile()||file.length()!=bytes.length||file.lastModified()<modified
+                    ||!Arrays.equals(bytes,java.nio.file.Files.readAllBytes(file.toPath()))){
+                File tmp = new File(out, "skeleton.json.tmp");
+                try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(bytes); o.getFD().sync(); }
+                Json.check(tmp.renameTo(file), "无法写入离线骨骼记录：" + file);
+            }
+            checkedLibraries.add(file);
         }
         return new ModLibrary.Character(id, out, root, "");
     }

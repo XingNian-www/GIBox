@@ -56,6 +56,20 @@ public final class DeviceHashesTest {
   table=DeviceHashes.load(shared);
   ok("pupil".equals(table.renderers(10000135,null).get("36f018fc"))&&"Pupil".equals(table.renderers(10000007,outfit).get("36f018fc")),
       "TPS capture must retain the bundled skin's Pupil mapping");
-  ModelConverter.remove(base);System.out.println("Bundled rig and eye hashes: PASS (playable prefab links, TPS and costume scope, Pupil palette, capture overlays)");
+  table.renderers(10000135,null).clear();ok(!table.renderers(10000135,null).isEmpty(),"caller changed cached renderers");
+  Map<String,Object> first=offline.mesh(0);String key=first.get("mesh")+"|"+first.get("vertices");
+  Map<Integer,Map<String,Object>> selected=offline.matchingMeshes(Collections.singleton(key));
+  ok(selected.get(0).equals(first)&&selected.equals(offline.matchingMeshes(Collections.singleton(key))),"cached scene mesh lookup");
+  File pcDir=new File(base,"pc-only");pcDir.mkdirs();Path pc=new File(pcDir,"pc-hashes.json").toPath();
+  String db=Json.write(Json.of("characters",Collections.singletonList(Json.of("avatar",10000007,"name","Lumine","components",Collections.singletonList(Json.of("ib","AAAAAAAA","indexes",Collections.singletonList(7),"textures",Collections.singletonList(Collections.singletonList(Arrays.asList("Diffuse","12345678")))))))));
+  Files.write(pc,db.getBytes(java.nio.charset.StandardCharsets.UTF_8));DeviceHashes.observe("first");
+  DeviceHashes.pcTextures(pcDir).get("12345678").get(0)[0]="changed";
+  ok(Arrays.equals(DeviceHashes.pcTextures(pcDir).get("12345678").get(0),new String[]{"aaaaaaaa","7","diffuse"}),"caller changed cached texture");
+  ok(DeviceHashes.load(pcDir).pcOutfits("aaaaaaaa").contains("Lumine"),"missing PC outfit");
+  java.nio.file.attribute.FileTime before=Files.getLastModifiedTime(pc);
+  Files.write(pc,db.replace("AAAAAAAA","BBBBBBBB").getBytes(java.nio.charset.StandardCharsets.UTF_8));Files.setLastModifiedTime(pc,before);
+  DeviceHashes.observe("next");
+  ok("bbbbbbbb".equals(DeviceHashes.pcTextures(pcDir).get("12345678").get(0)[0]),"stale same-time database");
+  ModelConverter.remove(base);System.out.println("Bundled rig and eye hashes: PASS (playable prefab links, TPS and costume scope, Pupil palette, capture overlays, indexed lookups)");
  }
 }

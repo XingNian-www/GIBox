@@ -216,9 +216,63 @@ class AppState private constructor(private val context: Context) {
         val packages = Control.GAMES.filter { packageInfo(it) != null || Control.shared(it).isDirectory }.ifEmpty { listOf(pkg) }
         return Control.configureShared(context.filesDir, packages, pkg).also { sharedModels = it }
     }
-    private fun convertShared(job: () -> Importer.Result): Pair<Importer.Result, List<String>> {
+    fun clearConversionCache() {
+        if (busy != null) return
+        prompt = Prompt("清理转换缓存", "只清理贴图缓存和智能编译记录，不删除 MOD、已转换模型或游戏设置。下次智能编译将重新生成结果。",
+            confirm = "清理", dismiss = "取消", onConfirm = {
+                work("清理转换缓存", "正在清理…", { _ ->
+                    var bytes = 0L
+                    val root = context.cacheDir.canonicalFile
+                    for (name in listOf("decoded-textures", "conversion-index")) {
+                        val dir = File(root, name)
+                        if (!dir.exists()) continue
+                        check(dir.canonicalFile == dir && dir.isDirectory)
+                        for (entry in checkNotNull(dir.listFiles())) {
+                            if (!entry.isFile || entry.canonicalFile != entry) continue
+                            val size = entry.length()
+                            if (entry.delete()) bytes += size
+                        }
+                    }
+                    bytes
+                }) { bytes -> notifyUser("已释放 ${bytes / 1024} KiB 转换缓存") }
+            })
+    }
+
+    // APK installs may keep the same public version code. Never reuse an older converter's output.
+    private fun conversionIndex(use3dm: Boolean, resolution: String): ConversionIndex {
+        val apk = File(context.applicationInfo.sourceDir)
+        val revision = "${apk.absolutePath}:${apk.lastModified()}:${apk.length()}"
+        return ConversionIndex(File(context.cacheDir, "conversion-index"), boneRoot, revision, use3dm, resolution)
+    }
+
+    private data class Compiled(val result: Importer.Result, val notes: List<String>)
+
+    /** Null means every published copy was verified. Publication and receipts share the model lock. */
+    private fun compileMod(index: ConversionIndex, use3dm: Boolean, resolution: String, id: Int,
+                           log: StringBuilder, candidate: String? = null, force: Boolean = false,
+                           source: () -> File): Compiled? {
         val shared = sharedModels ?: configureShared()
-        return shared.convert { val result = job(); Pair(result, shared.publish(result.model)) }
+        return shared.convert {
+            val timer = ConversionTimer(log)
+            val folder = source()
+            val ticket = index.inspect(folder, id, log)
+            if (!force && candidate != null && ticket != null && ticket.matches(shared.outputs(candidate))) {
+                timer.mark("校验并复用")
+                return@convert null
+            }
+            timer.mark("检查输入")
+            val textures = TextureCache(File(context.cacheDir, "decoded-textures"), decoder, force)
+            val result = Importer.convert(folder, id, modelsRoot, boneRoot, textures, log, use3dm, resolution)
+            timer.mark("转换")
+            log.append(textures.stats()).append('\n')
+            val notes = shared.publish(result.model)
+            timer.mark("分发")
+            if (notes.isEmpty()) {
+                ticket?.save(result.model, log)
+                timer.mark("记录校验值")
+            }
+            Compiled(result, notes)
+        }
     }
 
     // ---------------------------------------------------------------- navigation
@@ -849,25 +903,23 @@ class AppState private constructor(private val context: Context) {
         val activity = host.get() ?: return
         if (activity.page != pick || activity.isFinishing) return
         activity.finishConfirmedPick()
-        convertJob { log, use3dm, texRes ->
-            AppLog.info(game, LOGGER, "import ${pick.importedAs} → Mods/$name，角色 ${Characters.nameOf(id)}（$id），分辨率 $texRes")
-            Importer.convert(Importer.commit(pending, modsRoot, name), id, modelsRoot, boneRoot, decoder, log, use3dm, texRes)
+        convertJob(id) {
+            AppLog.info(game, LOGGER, "import ${pick.importedAs} → Mods/$name，角色 ${Characters.nameOf(id)}（$id）")
+            Importer.commit(pending, modsRoot, name)
         }
     }
-    /** Re-conversion of an imported mod, for `id`. */
+    /** A single explicit conversion always rebuilds its model. */
     fun convert(source: File, id: Int) {
-        convertJob { log, use3dm, texRes ->
-            AppLog.info(game, LOGGER, "convert ${source.name} → ${Characters.nameOf(id)}（$id），分辨率 $texRes")
-            Importer.convert(source, id, modelsRoot, boneRoot, decoder, log, use3dm, texRes)
-        }
+        convertJob(id) { source }
     }
-    private fun convertJob(job: (StringBuilder, Boolean, String) -> Importer.Result) {
+    private fun convertJob(id: Int, source: () -> File) {
         val use3dm = !experiment("skip3dmConversion")
         val texRes = textureResolution()
         work("转换", "正在转换...", { log ->
-            convertShared {
-                try { job(log, use3dm, texRes).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
-                catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
+            try {
+                checkNotNull(compileMod(conversionIndex(use3dm, texRes), use3dm, texRes, id, log, source = source))
+            } finally {
+                AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
             }
         }) { (r, others) ->
             val model = r.model.name
@@ -884,35 +936,66 @@ class AppState private constructor(private val context: Context) {
             }
         }
     }
-    /** Debug: every converted mod converted again from its Mods folder, for the character it has (as 重新转换 on its
-     *  page), one after another; which mods are on is not changed. A failure is listed and the rest go on. */
+    private fun canReconvert(mod: Importer.Mod) = mod.source != null && mod.converted && mod.id != 0
+    val reconvertCount get() = mods.count(::canReconvert)
+
+    /** Rebuild local sources with the current converter without changing enabled mods. */
     fun reconvertAll() {
-        val list = mods.filter { it.source != null && it.converted && it.id != 0 }
-        if (list.isEmpty()) { prompt = Prompt("一键重新转换", "没有可重新转换的 MOD。"); return }
-        prompt = Prompt(
-            title = "一键重新转换", text = "按角色重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
-            onConfirm = {
-                val use3dm = !experiment("skip3dmConversion")
-                val texRes = textureResolution()
-                AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes")
-                work("重新转换", "正在转换...", { _ ->
-                    val failed = ArrayList<String>()
-                    list.forEach { mod ->
-                        val name = label(mod.name)
-                        val log = StringBuilder()
-                        try {
-                            val (_, notes) = convertShared { Importer.convert(mod.source, mod.id, modelsRoot, boneRoot, decoder, log, use3dm, texRes) }
-                            AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
-                            for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
-                        } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
+        if (busy != null || !libraryReady) return
+        if (!storage) { needStorage(); return }
+        val list = mods.filter(::canReconvert)
+        val skipped = mods.size - list.size
+        val skipHint = if (skipped == 0) "" else "\n跳过 $skipped 个未转换、缺少源文件或未指定目标的 MOD。"
+        if (list.isEmpty()) {
+            prompt = Prompt("一键重新编译", "没有可以重新编译的 MOD。$skipHint")
+            return
+        }
+        val client = game
+        fun start(force: Boolean) {
+            if (busy != null || !libraryReady || client != game) return
+            val use3dm = !experiment("skip3dmConversion")
+            val texRes = textureResolution()
+            AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，强制 $force")
+            work("重新编译", "正在准备 ${list.size} 个 MOD…", { _ ->
+                val started = System.nanoTime()
+                val index = conversionIndex(use3dm, texRes)
+                val failed = ArrayList<String>()
+                val distribution = ArrayList<String>()
+                var reused = 0
+                list.forEachIndexed { position, mod ->
+                    val name = label(mod.name)
+                    scope.launch { busy = "正在处理 ${position + 1}/${list.size}\n$name" }
+                    val log = StringBuilder()
+                    try {
+                        val compiled = compileMod(index, use3dm, texRes, mod.id, log,
+                            mod.name.takeUnless { mod.outdated }, force) { mod.source }
+                        if (compiled == null) reused++
+                        else if (compiled.notes.isNotEmpty()) distribution.add("$name：${compiled.notes.joinToString("；")}")
+                    } catch (e: Exception) {
+                        AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e")
+                        failed.add("$name：${e.message ?: e}")
+                    } finally {
+                        AppLog.debug(game, "converter", "conversion-log ${mod.name}\n" + log.toString().trim())
                     }
-                    failed
-                }) { failed ->
-                    refresh()
-                    AppLog.info(game, LOGGER, "reconvert-done 成功 ${list.size - failed.size}，失败 ${failed.size}")
-                    prompt = Prompt("重新转换完成", "成功 ${list.size - failed.size} 个" + if (failed.isEmpty()) "。" else "，失败 ${failed.size} 个：\n" + failed.joinToString("\n"))
                 }
-            },
+                val elapsed = (System.nanoTime() - started) / 1_000_000
+                val summary = "编译成功 ${list.size - failed.size - reused} 个，复用 $reused 个，失败 ${failed.size} 个，跳过 $skipped 个。耗时 $elapsed 毫秒。"
+                AppLog.info(game, LOGGER, "reconvert-done $summary 分发异常 ${distribution.size} 个")
+                buildString {
+                    append(summary)
+                    if (failed.isNotEmpty()) append("\n\n编译失败\n" + failed.joinToString("\n"))
+                    if (distribution.isNotEmpty()) append("\n\n已编译，但部分客户端分发失败\n" + distribution.joinToString("\n"))
+                }
+            }) { report ->
+                refresh()
+                prompt = Prompt("重新编译完成", report)
+            }
+        }
+        prompt = Prompt(
+            title = "一键重新编译",
+            text = "全部分类共 ${list.size} 个 MOD（含已停用），保留角色和启用状态。$skipHint\n\n智能编译会校验源文件、设置、骨骼库和转换产物，只重建有变化或无法验证的 MOD。\n强制全部会重新生成模型，不读取已有贴图缓存。\n\n请保持应用在前台。",
+            confirm = "智能编译", onConfirm = { start(false) }, dismiss = "取消",
+            neutral = "强制全部", onNeutral = { start(true) },
         )
     }
     /** Characters with a skeleton: in the table made from the game's files, or recorded by the game on this device. */
@@ -984,7 +1067,7 @@ class AppState private constructor(private val context: Context) {
             val shared = sharedModels ?: configureShared()
             shared.convert {
                 val opt = ModelConverter.Options().mapping(mapping).variants(variants).textureResolution(texRes)
-                val out = listOf(ModelConverter.convert(File(src), File(bones), dest, id, opt, decoder, log))
+                val out = listOf(ModelConverter.convert(File(src), File(bones), dest, id, opt, TextureCache(File(context.cacheDir, "decoded-textures"), decoder, false), log))
                 Pair(out, out.flatMap { shared.publish(it) })
             }
         }) { (out, failures) ->
@@ -1106,7 +1189,7 @@ class AppState private constructor(private val context: Context) {
     })
 
     // ---------------------------------------------------------------- background work, errors
-    private val decoder: ModelConverter.TextureDecoder = ModelConverter.SizedTextureDecoder { image, maxSide ->
+    private val decoder = ModelConverter.SizedTextureDecoder { image, maxSide ->
         NativeBridge.decodeTexture(image, maxSide)
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {

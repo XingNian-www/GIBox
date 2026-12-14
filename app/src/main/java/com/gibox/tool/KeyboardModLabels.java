@@ -1,0 +1,77 @@
+package com.gibox.tool;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Display names only. Model directories remain the keys for selection and input. */
+final class KeyboardModLabels {
+    private final Map<String,String> titles = new HashMap<>();
+    private final Map<String,String> details = new HashMap<>();
+    private final Map<String,List<String>> groups = new LinkedHashMap<>();
+
+    void add(String name, ModelManifest model, String alias) {
+        String detail = KeyboardPanel.shortName(alias == null || alias.trim().isEmpty() ? name : alias.trim());
+        String character = characterName(model, name);
+        String title = character == null ? detail : character;
+        details.put(name, detail);
+        groups.computeIfAbsent(title, ignored -> new ArrayList<>()).add(name);
+    }
+
+    void finish() {
+        for (Map.Entry<String,List<String>> group : groups.entrySet()) {
+            List<String> ids = group.getValue();
+            Collections.sort(ids);
+            for (int i = 0; i < ids.size(); i++) {
+                String id = ids.get(i);
+                String title = group.getKey();
+                if (ids.size() > 1) {
+                    title += " " + (i < 20 ? String.valueOf((char)(0x2460 + i)) : "(" + (i + 1) + ")");
+                } else {
+                    details.remove(id);
+                }
+                titles.put(id, title);
+            }
+        }
+    }
+
+    String title(String id) { return titles.getOrDefault(id, id); }
+    String status(String id) {
+        if (id.isEmpty()) return "";
+        return details.containsKey(id) ? title(id) + " · " + details.get(id) : "当前 · " + title(id);
+    }
+    boolean sameAs(KeyboardModLabels other) {
+        return titles.equals(other.titles) && details.equals(other.details);
+    }
+
+    private static String characterName(ModelManifest model, String name) {
+        if (model != null && model.character() != 0) {
+            Characters.Avatar found = Characters.byId(model.character());
+            return found == null ? null : found.name;
+        }
+        if (model != null && !model.names.isEmpty()) {
+            String resolved = uniqueMatch(model.names, "");
+            if (resolved != null) return resolved;
+        }
+        Map<String,Integer> tokens = new HashMap<>();
+        Characters.count(name, 1, tokens);
+        return uniqueMatch(tokens.keySet(), name);
+    }
+
+    private static String uniqueMatch(java.util.Collection<String> tokens, String name) {
+        String found = null;
+        for (Characters.Avatar avatar : Characters.all()) {
+            boolean match = avatar.name.length() > 1 && name.contains(avatar.name);
+            for (String alias : avatar.aliases) {
+                if ((name.isEmpty() || alias.length() >= 3) && tokens.contains(alias)) { match = true; break; }
+            }
+            if (!match) continue;
+            if (found != null) return null;
+            found = avatar.name;
+        }
+        return found;
+    }
+}

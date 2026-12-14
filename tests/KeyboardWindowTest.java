@@ -46,7 +46,143 @@ public final class KeyboardWindowTest {
     static void check(boolean ok){if(!ok)throw new AssertionError();}
     static Field field(String name)throws Exception{Field f=InGameKeyboard.class.getDeclaredField(name);f.setAccessible(true);return f;}
     static void drain(){Runnable r;while((r=Handler.queue.poll())!=null)r.run();}
+    static void selectionTrial() {
+        class Settings extends org.json.JSONObject {
+            boolean on = true;
+            String[] names = {"Nicole", "Odette", "Nicole", ""};
+            public boolean optBoolean(String key, boolean fallback) { return "enabled".equals(key) && on; }
+            public org.json.JSONArray optJSONArray(String key) {
+                if (!"selected".equals(key) || names == null) return null;
+                return new org.json.JSONArray() {
+                    public int length() { return names.length; }
+                    public String optString(int i) { return names[i]; }
+                };
+            }
+        }
+        Settings ctl = new Settings();
+        check(Control.activeMods(ctl).size() == 2);
+        ctl.names = new String[]{"Odette"};
+        check(Control.activeMods(ctl).equals(java.util.Collections.singleton("Odette")));
+        ctl.on = false;
+        check(Control.activeMods(ctl).isEmpty());
+        ctl.on = true;
+        ctl.names = new String[0];
+        check(Control.activeMods(ctl).isEmpty());
+        ctl.names = null;
+        check(Control.activeMods(ctl).isEmpty());
+        System.out.println("Overlay active selection and master switch: PASS");
+    }
+    static void pagingTrial(int width, int capacity) {
+        Host host = new Host();
+        KeyboardPanel.State state = new KeyboardPanel.State();
+        state.select("test");
+        KeyBinds.KeySet set = new KeyBinds.KeySet();
+        KeyBinds.Entry entry = new KeyBinds.Entry();
+        set.entries.add(entry);
+        java.util.List<String> expected = new java.util.ArrayList<>(), actual = new java.util.ArrayList<>();
+        for (int i=0; i<50; i++) {
+            String code = String.valueOf((char)('A'+i%25));
+            int mods = i<25 ? KeyBinds.MOD_CTRL : KeyBinds.MOD_ALT;
+            expected.add(code+mods);
+            entry.binds.add(new KeyBinds.KeyChord(code,mods,0,false,""));
+        }
+        entry.backBinds.add(entry.binds.get(0));
+        entry.binds.add(new KeyBinds.KeyChord("LBUTTON",0,0,true,""));
+        int count = (50+capacity-1)/capacity;
+        for (int page=0; page<count; page++) {
+            KeyboardPanel ui = new KeyboardPanel(host,state,width,new KeyboardSurface.Opacity(),()->{},()->{},()->{});
+            ui.finish("",set,null,(code,mods)->actual.add(code+mods));
+            check(ui.pages.getChildCount()==count+1 && ui.keys.getChildCount()==3);
+            for(int i=0;i<capacity;i++) {
+                ViewGroup row = (ViewGroup)ui.keys.getChildAt(i/(capacity/3));
+                check(row.getChildAt(i%(capacity/3)).performClick()==(page*capacity+i<50));
+                check(state.page==page);
+            }
+            if(page+1<count) ui.pages.getChildAt(page+1).performClick();
+        }
+        check(expected.equals(actual));
+        state.select("other"); check(state.page==0);
+        System.out.println("50 unique keyboard chords, width "+width+", pages "+count+": PASS");
+    }
+    static void characterTrial() {
+        ModelManifest nicole = new ModelManifest(); nicole.id = 10000131;
+        ModelManifest odette = new ModelManifest(); odette.learnedId = 10000150;
+        KeyboardModLabels single = new KeyboardModLabels();
+        single.add("Odette-file", nicole, null);
+        single.add("second", odette, null);
+        single.add("unmapped", null, "自定义");
+        single.finish();
+        check(single.title("Odette-file").equals("尼可"));
+        check(single.title("second").equals("奥黛塔"));
+        check(single.title("unmapped").equals("自定义"));
+        KeyboardModLabels many = new KeyboardModLabels();
+        many.add("Z", nicole, "礼服");
+        many.add("Nicole-Bunny-GIBox-fixed", null, null);
+        many.add("monsoon-OdetteModToggle-GIBox-fixed", null, null);
+        many.finish();
+        check(many.title("Nicole-Bunny-GIBox-fixed").equals("尼可 ①"));
+        check(many.status("Z").equals("尼可 ② · 礼服"));
+        check(many.title("monsoon-OdetteModToggle-GIBox-fixed").equals("奥黛塔"));
+        KeyboardPanel.State state = new KeyboardPanel.State();
+        KeyboardPanel ui = new KeyboardPanel(new Host(),state,392,new KeyboardSurface.Opacity(),()->{},()->{},()->{});
+        for(String id : new String[]{"Nicole-Bunny-GIBox-fixed", "Z"}) ui.chip(many.title(id),false,()->state.select(id));
+        ui.strip.getChildAt(1).performClick(); check(state.target.equals("Z"));
+        ui.strip.getChildAt(0).performClick(); check(state.target.equals("Nicole-Bunny-GIBox-fixed"));
+        System.out.println("Character resolution, numbering and independent targeting: PASS");
+    }
+    static void panelTrial(){
+        characterTrial();
+        pagingTrial(392,15);
+        pagingTrial(320,12);
+        pagingTrial(301,9);
+        selectionTrial();
+        Host host = new Host();
+        KeyboardPanel.State s = new KeyboardPanel.State();
+        s.select("example");
+        check(s.width(host, 800)==392 && s.width(host, 320)==301);
+        check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("RIGHT",KeyBinds.MOD_SHIFT,0,false,"" )).equals("Shift + →"));
+        check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("UP",KeyBinds.MOD_CTRL,0,false,"" )).equals("Ctrl + ↑"));
+        check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("+",0,0,false,"" )).equals("+"));
+        check(KeyboardPanel.columns(10,392)==5 && KeyboardPanel.columns(10,301)==3);
+        check(KeyboardPanel.shortName("Nicole-Bunny-GIBox-fixed").equals("Nicole-Bunny"));
+        check(KeyboardPanel.shortName("Nicole-Bunny").equals("Nicole-Bunny"));
+        int[] callbacks = new int[3];
+        KeyboardPanel ui = new KeyboardPanel(host,s,392,new KeyboardSurface.Opacity(),
+            () -> callbacks[0]++, () -> callbacks[1]++, () -> callbacks[2]++);
+        KeyBinds.KeySet set = new KeyBinds.KeySet();
+        KeyBinds.Entry entry = new KeyBinds.Entry();
+        entry.section = "KeyArbitrary";
+        entry.binds.add(new KeyBinds.KeyChord("UP",KeyBinds.MOD_CTRL,0,false,""));
+        entry.backBinds.add(new KeyBinds.KeyChord("RIGHT",KeyBinds.MOD_SHIFT,0,false,""));
+        set.entries.add(entry);
+        java.util.List<String> sent = new java.util.ArrayList<>();
+        ui.finish("",set,null,(code,mods) -> sent.add(code+mods));
+        ViewGroup row = (ViewGroup) ui.keys.getChildAt(0);
+        row.getChildAt(0).performClick();
+        row.getChildAt(1).performClick();
+        check(sent.equals(java.util.Arrays.asList("UP"+KeyBinds.MOD_CTRL,"RIGHT"+KeyBinds.MOD_SHIFT)));
+        ui.header.getChildAt(2).performClick();
+        check(s.mode==1 && callbacks[0]==1 && s.width(host,800)==504);
+        ui.header.getChildAt(4).performClick();
+        check(s.settings);
+        ui = new KeyboardPanel(host,s,504,new KeyboardSurface.Opacity(),
+            () -> callbacks[0]++, () -> callbacks[1]++, () -> callbacks[2]++);
+        ui.tools.getChildAt(0).performClick(); ui.header.getChildAt(5).performClick();
+        check(callbacks[1]==1 && callbacks[2]==1);
+        java.util.List<String> events = new java.util.ArrayList<>();
+        ui.finish("", new KeyBinds.KeySet(), null,(code,mods) -> events.add(code+mods));
+        ((ViewGroup)ui.keys.getChildAt(0)).getChildAt(0).performClick();
+        ((ViewGroup)ui.keys.getChildAt(2)).getChildAt(0).performClick();
+        check(events.equals(java.util.Collections.singletonList("Q"+KeyBinds.MOD_CTRL)));
+        ui.header.getChildAt(3).performClick();
+        check(s.mode==2 && s.width(host,800)==316);
+        s.y=86; s.select("example"); check(s.y==86);
+        s.select("next"); check(s.held==0 && s.y==0);
+        check(KeyboardPanel.fit(new View(host),316,320,300,8)==266);
+        System.out.println("Keyboard panel controls, modifiers and bounds: PASS");
+    }
     public static void main(String[] args)throws Exception{
+        panelTrial();
         App app=new App();InGameKeyboard.register(app);InGameKeyboard.register(app);
         Object kb=field("INSTANCE").get(null);
         ExecutorService worker=(ExecutorService)field("worker").get(kb);

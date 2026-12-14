@@ -30,6 +30,16 @@ public final class SharedModsTest {
   ok(text(global,"status.json").equals("global status")&&text(global,"hash-map.json").equals("global hashes")&&text(global,"logic-persist/A.json").equals("local persist"),"runtime outputs overwritten");
   put(target,"learned.json","global new");shared.publish(source);ok(text(target,"learned.json").equals("global new"),"same conversion lost local mapping");
   put(source,"model.json","{\"generation\":\"two\"}");put(source,"model.bin","payload-two");ok(shared.publish(source).isEmpty(),"distribution failed");ok(text(target,"model.bin").equals("payload-two")&&!new File(target,"learned.json").exists(),"new conversion retained incompatible mapping");
+  File cache=new File(files,"converted/A");
+  ok(shared.outputs("A").equals(Arrays.asList(cache,source,target)),"snapshot order");
+  byte[] bytes=new byte[262145];File large=new File(source,"logic/data.bin");Files.write(large.toPath(),bytes);
+  ok(shared.publish(source).isEmpty(),"large payload publish");
+  Path cached=new File(cache,"logic/data.bin").toPath(),remote=new File(target,"logic/data.bin").toPath();
+  ok(!Files.isSameFile(large.toPath(),cached)&&!Files.isSameFile(cached,remote),"mutable file linked across destinations");
+  Path previous=new File(base,"previous").toPath();Files.createLink(previous,cached);
+  ok(shared.publish(source).isEmpty()&&Files.isSameFile(previous,cached),"unchanged local payload was copied again");
+  bytes[bytes.length-1]=17;Files.write(large.toPath(),bytes);
+  ok(shared.publish(source).isEmpty()&&!Files.isSameFile(previous,cached)&&Arrays.equals(bytes,Files.readAllBytes(remote))&&Files.readAllBytes(previous)[bytes.length-1]==0,"same-length changed payload or final partial block lost");
   File bad=new File(base,"blocked");Files.write(bad.toPath(),new byte[]{1});Map<String,File> badRoots=new LinkedHashMap<>(roots);badRoots.put("blocked",bad);
   SharedMods partial=new SharedMods(files,badRoots);List<String> failures=partial.publish(source);ok(failures.size()==1&&failures.get(0).contains("blocked")&&text(target,"model.bin").equals("payload-two"),"distribution failure lost a valid client payload");
   Path link=new File(source,"external-link").toPath();Files.createSymbolicLink(link,bad.toPath());boolean refused=false;try{shared.publish(source);}catch(IllegalArgumentException expected){refused=true;}finally{Files.delete(link);}ok(refused&&text(new File(files,"converted/A"),"model.bin").equals("payload-two"),"failed snapshot replaced canonical payload");

@@ -66,6 +66,7 @@ public final class ModelManifest {
 
     public static boolean exists(File dir) { return new File(dir, "model.json").isFile() || TextureMod.is(dir) || LoadingImages.is(dir); }
 
+    public boolean vulkanConversion;
     public static ModelManifest read(File dir) throws Exception {
         if (LoadingImages.is(dir)) return LoadingImages.summary(dir);
         if (TextureMod.is(dir)) return readTextureMod(dir);
@@ -73,6 +74,7 @@ public final class ModelManifest {
         Json.check("gibox-model".equals(m.get("format")), "不是 GIBox 模型：" + dir.getName());
         long version = Json.integer(m.get("version"), "version", 1, 1000000); Json.check(version >= 1 && version <= 4, "模型格式版本 " + version + " 不支持（新版 GIBox 转换的？）：" + dir.getName());
         ModelManifest r = new ModelManifest(); r.version = (int) version;
+        r.vulkanConversion = m.containsKey("gpuTextureVersion");
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
         Map<String, Object> c = Json.obj(m.get("character"), "character");
         r.id = (int) Json.integer(c.get("id"), "character.id", 0, 10001999); Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");

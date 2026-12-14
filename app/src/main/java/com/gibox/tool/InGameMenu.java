@@ -180,6 +180,10 @@ final class InGameMenu {
                 Map<String,Object> result=code==null ? session.frame(click,null,NativeBridge::menu2d)
                     : session.press(code,mods,NativeBridge::menu2d);
                 if(closed)return;
+                if (!Control.activeMods(Control.load(pkg)).contains(name)) {
+                    main.post(this::close);
+                    return;
+                }
                 try{session.publish(result);}catch(Exception err){android.util.Log.e("GIBox","形变参数写入失败",err);}
                 for(Object item:Json.arr(result.get("keys"),"keys",0,8192)){
                     Map<String,Object> key=Json.obj(item,"key");
@@ -195,7 +199,7 @@ final class InGameMenu {
                     boolean manual=click==null && code==null;
                     // A selection can also close the menu in the same Present.
                     final Map<String,Integer> finalChanges=session.accept(result,click!=null);
-                    if(!closed&&!finalChanges.isEmpty())Control.setVariables(pkg,name,finalChanges);
+                    if(!closed&&!finalChanges.isEmpty())Control.overlayVariables(pkg,name,finalChanges);
                     main.post(()->{
                         if(closed)return;
                         busy=false;
@@ -223,7 +227,7 @@ final class InGameMenu {
                     c.drawBitmap(load(session.texture(key)),null,rects.get(i),p);
                 }
                 updates=session.accept(result,click!=null);
-                if(!closed&&!updates.isEmpty())Control.setVariables(pkg,name,updates);
+                if(!closed&&!updates.isEmpty())Control.overlayVariables(pkg,name,updates);
             }
             final Bitmap frame=picture;final boolean canLeft=left,canRight=right;final Map<String,Integer> changed=updates;
             main.post(()->{

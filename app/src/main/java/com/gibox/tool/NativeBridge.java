@@ -7,14 +7,18 @@ public final class NativeBridge {
     public static synchronized void loadModule(String absoluteLibrary) {
         if (!loaded) { System.load(absoluteLibrary); loaded=true; }
     }
-    public static synchronized byte[] decodeTexture(byte[] image) {
+    private static synchronized void ensureLoaded() {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+    }
+    public static byte[] decodeTexture(byte[] image) {
         return decodeTexture(image, 2048);
     }
-    public static synchronized byte[] decodeTexture(byte[] image, int maxSide) {
+    public static byte[] decodeTexture(byte[] image, int maxSide) {
         int limit = Math.max(64, Math.min(4096, maxSide));
         if (image.length >= 8 && image[0] == (byte)137 && image[1] == 80 && image[2] == 78 && image[3] == 71
             && image[4] == 13 && image[5] == 10 && image[6] == 26 && image[7] == 10) return decodePng(image, limit);
-        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        // Decoder state is local to each JNI call; only serialize loading the library.
+        ensureLoaded();
         return decodeDdsSized(image, limit);
     }
     static byte[] decodePng(byte[] source) { return decodePng(source, 4096); }

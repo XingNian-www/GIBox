@@ -17,19 +17,12 @@ final class SceneModels {
         OfflineSkeletons table=OfflineSkeletons.load(shared);
         Json.check(table!=null,"内置骨骼表尚未安装，请稍后重新导入");
         Set<String> hs=new TreeSet<>();for(String h:wanted)hs.add(h.toLowerCase(Locale.ROOT));
-        Map<String,Map<String,Object>> found=new TreeMap<>();
-        for(String filename:new String[]{"device-hashes.json","hash-map.json"}) {
-            File file=new File(shared,filename);if(!file.isFile())continue;
-            Map<String,Object> map=Json.obj(Json.read(file,64L<<20),filename);
-            for(Object raw:Json.arr(map.get("meshes"),"meshes",0,262144)) {
-                Map<String,Object> m=Json.obj(raw,"mesh");String h=String.valueOf(m.get("ib")).toLowerCase(Locale.ROOT);
-                if(hs.contains(h))found.put(h,m);
-            }
-        }
+        Map<String,DeviceHashes.SceneMesh> found=new TreeMap<>();
+        DeviceHashes hashes=DeviceHashes.load(shared);
+        for(String h:hs){DeviceHashes.SceneMesh m=hashes.sceneMesh(h);if(m!=null)found.put(h,m);}
         Json.check(!found.isEmpty(),"规则的索引缓冲 hash 不在内置表中，请先采集目标网格或补充对应游戏版本的数据");
-        Set<String> shapes=new HashSet<>();for(Map<String,Object> e:found.values())shapes.add(shape(e));
-        Map<Integer,Map<String,Object>> rigs=new TreeMap<>();
-        for(int i=0;i<table.meshCount();i++){Map<String,Object> r=table.mesh(i);if(shapes.contains(shape(r)))rigs.put(i,r);}
+        Set<String> shapes=new HashSet<>();for(DeviceHashes.SceneMesh e:found.values())shapes.add(e.mesh+"|"+e.vertices);
+        Map<Integer,Map<String,Object>> rigs=table.matchingMeshes(shapes);
         Map<Integer,Set<String>> owners=new HashMap<>();
         for(Map.Entry<String,List<Object[]>> p:table.prefabRecords().entrySet())for(Object[] ref:p.getValue()) {
             int i=(Integer)ref[1];Map<String,Object> r=rigs.get(i);if(r==null)continue;
@@ -37,29 +30,29 @@ final class SceneModels {
             if(weapon(String.valueOf(r.get("mesh"))))owners.computeIfAbsent(i,k->new TreeSet<>()).add("@renderer:"+(String)ref[0]);
         }
         Selection out=new Selection();Map<String,String> aliases=new HashMap<>();
-        for(Map.Entry<String,Map<String,Object>> entry:found.entrySet()) {
-            Map<String,Object> hash=entry.getValue();Map<String,Object> chosen=null;Set<String> allowed=new TreeSet<>();
-            List<Object> subs=Json.arr(hash.get("submeshes"),"submeshes",1,64);
+        for(Map.Entry<String,DeviceHashes.SceneMesh> entry:found.entrySet()) {
+            DeviceHashes.SceneMesh hash=entry.getValue();Map<String,Object> chosen=null;Set<String> allowed=new TreeSet<>();
+            int subs=hash.submeshes;Json.check(subs>=1&&subs<=64,"submeshes 数量越界");
             for(Map.Entry<Integer,Map<String,Object>> candidate:rigs.entrySet()) {
-                Map<String,Object> r=candidate.getValue();if(!shape(r).equals(shape(hash))||!owners.containsKey(candidate.getKey()))continue;
-                if(r.get("submeshes") instanceof Number&&((Number)r.get("submeshes")).intValue()!=subs.size())continue;
+                Map<String,Object> r=candidate.getValue();if(!shape(r).equals(hash.mesh+"|"+hash.vertices)||!owners.containsKey(candidate.getKey()))continue;
+                if(r.get("submeshes") instanceof Number&&((Number)r.get("submeshes")).intValue()!=subs)continue;
                 if(chosen!=null)Json.check(chosen.get("bones").equals(r.get("bones"))&&chosen.get("parents").equals(r.get("parents"))&&chosen.get("bindposes").equals(r.get("bindposes")),"hash "+entry.getKey()+" 对应多套不同骨骼，无法自动选择目标");
                 chosen=r;allowed.addAll(owners.get(candidate.getKey()));
             }
             if(chosen==null) {
-                if(!weapon(String.valueOf(hash.get("mesh"))))continue;
+                if(!weapon(String.valueOf(hash.mesh)))continue;
                 String alias="Scene"+out.renderers.size();
-                Map<String,Object> target=Json.of("renderer",hash.get("renderer"),"mesh",hash.get("mesh"),"vertices",hash.get("vertices"),"submeshes",subs.size(),"bones",0);
+                Map<String,Object> target=Json.of("renderer",hash.renderer,"mesh",hash.mesh,"vertices",hash.vertices,"submeshes",subs,"bones",0);
                 List<Object> identity=new ArrayList<>();for(int k=0;k<16;k++)identity.add(k%5==0?1:0);
                 out.renderers.add(Json.of("name",alias,"target",target,"bones",Arrays.asList("__rigid__"),"parents",Arrays.asList(-1),"bindposes",identity));
-                out.targets.add(Json.of("target",target,"owners",Arrays.asList("@renderer:"+hash.get("renderer"))));out.hashes.put(entry.getKey(),alias);
+                out.targets.add(Json.of("target",target,"owners",Arrays.asList("@renderer:"+hash.renderer)));out.hashes.put(entry.getKey(),alias);
                 continue;
             }
-            String sig=shape(chosen)+"|"+subs.size()+"|"+Json.write(chosen.get("bones"))+Json.write(chosen.get("parents"))+Json.write(chosen.get("bindposes"));
+            String sig=shape(chosen)+"|"+subs+"|"+Json.write(chosen.get("bones"))+Json.write(chosen.get("parents"))+Json.write(chosen.get("bindposes"));
             String alias=aliases.get(sig);
             if(alias==null) {
                 alias="Scene"+out.renderers.size();aliases.put(sig,alias);
-                Map<String,Object> target=Json.of("renderer",chosen.get("name"),"mesh",chosen.get("mesh"),"vertices",chosen.get("vertices"),"submeshes",subs.size(),"bones",((List<?>)chosen.get("bones")).size());
+                Map<String,Object> target=Json.of("renderer",chosen.get("name"),"mesh",chosen.get("mesh"),"vertices",chosen.get("vertices"),"submeshes",subs,"bones",((List<?>)chosen.get("bones")).size());
                 out.renderers.add(Json.of("name",alias,"target",target,"bones",chosen.get("bones"),"parents",chosen.get("parents"),"bindposes",chosen.get("bindposes")));
                 out.targets.add(Json.of("target",target,"owners",new ArrayList<>(allowed)));
             } else {

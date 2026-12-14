@@ -1,25 +1,17 @@
 package com.gibox.tool;
 
 import android.app.Activity;
-import android.graphics.Color;
 import android.graphics.PixelFormat;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.HorizontalScrollView;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
 import java.lang.ref.WeakReference;
@@ -30,14 +22,12 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -91,14 +81,12 @@ final class InGameKeyboard {
 
     private static final class LoadedMod {
         final String name;
-        final boolean enabled;
         final Variants variants;
         final KeyBinds.KeySet keySet;
         final boolean hasMenu;
-        LoadedMod(String name, boolean enabled, Variants variants, KeyBinds.KeySet keySet, boolean hasMenu) {
+        LoadedMod(String name, Variants variants, KeyBinds.KeySet keySet, boolean hasMenu) {
             this.hasMenu = hasMenu;
             this.name = name;
-            this.enabled = enabled;
             this.variants = variants;
             this.keySet = keySet;
         }
@@ -113,14 +101,13 @@ final class InGameKeyboard {
     private boolean enabledByControl;
     private boolean logicCore;
     private boolean expanded;
-    private int mode; // 0=Smart, 1=PC Keyboard, 2=Numpad
-    private int heldMods;
-    private boolean showFnRow;
+    private final KeyboardPanel.State panel = new KeyboardPanel.State();
     private final KeyboardSurface.Opacity opacity = new KeyboardSurface.Opacity();
-    private String feedback = "点亮键帽即可实时切换游戏内款式";
+    private String feedback = "点击按键切换款式 · 拖动左上角移动键盘";
     private String preferredMod = "";
     private int activeModIndex;
 
+    private KeyboardModLabels modLabels = new KeyboardModLabels();
     private List<LoadedMod> loadedMods = Collections.emptyList();
     private final Map<String, Map<String, Integer>> currentVarsByMod = new HashMap<>();
     private final Map<String, Map<String, Integer>> sessionRawByMod = new HashMap<>();
@@ -221,23 +208,17 @@ final class InGameKeyboard {
         if (!resumed || targetPkg == null || targetPkg.isEmpty()) return;
         final int session = generation;
         final boolean scan = expanded;
-        final String preferred = preferredMod;
         worker.execute(new Runnable() {
             @Override public void run() {
                 try {
                     File control = new File(Control.shared(targetPkg), "control.json");
                     JSONObject ctl = new JSONObject(new String(java.nio.file.Files.readAllBytes(control.toPath()), java.nio.charset.StandardCharsets.UTF_8));
                     final boolean wantOn = ctl.optBoolean("inGameKeyboard", false);
-                    final JSONArray selectedNames = ctl.optJSONArray("selected");
+                    final Set<String> selected = Control.activeMods(ctl);
                     main.post(() -> {
                         if (session != generation || !resumed) return;
                         enabledByControl = wantOn;
-                        if (menu != null) {
-                            boolean selectedNow = false;
-                            if (selectedNames != null) for (int i=0; i<selectedNames.length(); i++)
-                                if (menu.name.equals(selectedNames.optString(i))) selectedNow = true;
-                            if (!selectedNow) menu.close();
-                        }
+                        if (menu != null && !selected.contains(menu.name)) menu.close();
                         if (!wantOn) {
                             expanded = false;
                             detachLocked(hostRef.get());
@@ -247,27 +228,18 @@ final class InGameKeyboard {
                     // A missing/broken MOD must never prevent the launcher from appearing.
                     if (!wantOn || !scan) return;
                     final boolean lc = ctl.optJSONObject("experiments") != null && ctl.optJSONObject("experiments").optBoolean("logicCore", false);
-                    Set<String> selected = new LinkedHashSet<>();
-                    JSONArray selArr = ctl.optJSONArray("selected");
-                    if (selArr != null) {
-                        for (int i = 0; i < selArr.length(); i++) {
-                            String n = selArr.optString(i);
-                            if (n != null && !n.isEmpty()) selected.add(n);
-                        }
-                    }
                     JSONObject varsObj = ctl.optJSONObject("variables");
                     File modelsDir = Control.models(targetPkg);
                     File[] dirs = modelsDir.listFiles();
                     if (dirs != null) Arrays.sort(dirs);
+                    final KeyboardModLabels labels = new KeyboardModLabels();
                     final List<LoadedMod> enabledList = new ArrayList<>();
-                    final List<LoadedMod> otherList = new ArrayList<>();
                     final Map<String, Map<String, Integer>> varsMap = new HashMap<>();
                     if (dirs != null) {
                         for (File d : dirs) {
                             if (!d.isDirectory() || d.getName().startsWith(".") || !ModelManifest.exists(d)) continue;
                             String name = d.getName();
-                            boolean isEn = selected.contains(name);
-                            if (!isEn && !name.equals(preferred)) continue;
+                            if (!selected.contains(name)) continue;
                             KeyBinds.KeySet ks = KeyBinds.load(d, null);
                             if (ks == null) ks = new KeyBinds.KeySet();
                             if (!ks.hasKeyboardKeys() && !new File(d, "menu2d/menu.json").isFile()) continue;
@@ -285,51 +257,39 @@ final class InGameKeyboard {
                                 }
                             }
                             varsMap.put(name, cur);
-                            LoadedMod lm = new LoadedMod(name, isEn, variants, ks, new File(d, "menu2d/menu.json").isFile());
-                            if (isEn) enabledList.add(lm); else otherList.add(lm);
-                        }
-                        if (enabledList.isEmpty() && otherList.isEmpty()) {
-                            for (File d : dirs) {
-                                if (!d.isDirectory() || d.getName().startsWith(".") || !ModelManifest.exists(d)) continue;
-                                KeyBinds.KeySet ks = KeyBinds.load(d, null);
-                                if (ks == null) ks = new KeyBinds.KeySet();
-                                if (!ks.hasKeyboardKeys() && !new File(d, "menu2d/menu.json").isFile()) continue;
-                                ModelManifest man = null;
-                                try { man = ModelManifest.read(d); } catch (Throwable ignored) {}
-                                Variants variants = man != null ? Variants.fromManifest(man) : null;
-                                Map<String, Integer> cur = new LinkedHashMap<>();
-                                if (variants != null) cur.putAll(variants.defaults);
-                                varsMap.put(d.getName(), cur);
-                                otherList.add(new LoadedMod(d.getName(), false, variants, ks, new File(d, "menu2d/menu.json").isFile()));
-                                if (otherList.size() >= 8) break;
-                            }
+                            labels.add(name, man, null);
+                            enabledList.add(new LoadedMod(name, variants, ks, new File(d, "menu2d/menu.json").isFile()));
                         }
                     }
+                    labels.finish();
                     String hintModel = "";
                     try {
                         Control.Status st = Control.status(targetPkg);
                         if (st.loaded && st.model != null && !st.model.isEmpty()) hintModel = st.model;
                     } catch (Throwable ignored) {}
-                    final List<LoadedMod> merged = new ArrayList<>(enabledList.size() + otherList.size());
-                    merged.addAll(enabledList);
-                    merged.addAll(otherList);
                     final String activeHint = hintModel;
                     main.post(new Runnable() {
                         @Override public void run() {
                             if (session != generation || !resumed || !enabledByControl || !expanded) return;
-                            boolean wasEmpty = loadedMods.isEmpty();
+                            String previous = activeMod() == null ? "" : activeMod().name;
+                            boolean changed = !modLabels.sameAs(labels);
+                            modLabels = labels;
                             logicCore = lc;
-                            loadedMods = merged;
+                            loadedMods = enabledList;
                             currentVarsByMod.clear();
                             currentVarsByMod.putAll(varsMap);
-                            String pick = (preferredMod != null && !preferredMod.isEmpty()) ? preferredMod : activeHint;
-                            if (pick != null && !pick.isEmpty()) {
-                                for (int i = 0; i < loadedMods.size(); i++) {
-                                    if (loadedMods.get(i).name.equals(pick)) { activeModIndex = i; break; }
-                                }
+                            sessionRawByMod.keySet().retainAll(varsMap.keySet());
+                            cycleIndicesByMod.keySet().retainAll(varsMap.keySet());
+                            activeHoldsByMod.keySet().retainAll(varsMap.keySet());
+                            if (!varsMap.containsKey(preferredMod)) preferredMod = "";
+                            String pick = preferredMod.isEmpty() ? activeHint : preferredMod;
+                            activeModIndex = 0;
+                            for (int i = 0; i < loadedMods.size(); i++) {
+                                if (loadedMods.get(i).name.equals(pick)) { activeModIndex = i; break; }
                             }
-                            if (activeModIndex >= loadedMods.size()) activeModIndex = 0;
-                            if (reloadModels || wasEmpty != loadedMods.isEmpty()) rebuildView();
+                            String next = activeMod() == null ? "" : activeMod().name;
+                            if (changed || !previous.equals(next)) feedback = modLabels.status(next);
+                            if (reloadModels || changed || !previous.equals(next)) rebuildView();
                         }
                     });
                 } catch (Throwable e) {
@@ -357,7 +317,7 @@ final class InGameKeyboard {
 
         // Deliver the original chord even when its variables are not model variants, or a
         // condition depends on an INI-only value unavailable to the Java approximation.
-        if (m.enabled && m.hasMenu && !m.keySet.match(code, mods).isEmpty()) {
+        if (m.hasMenu && !m.keySet.match(code, mods).isEmpty()) {
             if (menu != null && menu.name.equals(m.name)) menu.press(code, mods);
             else openMenu(hostRef.get(), m, code, mods);
         }
@@ -369,7 +329,7 @@ final class InGameKeyboard {
         sRaw.clear();
         sRaw.putAll(res.rawState);
         curVars.putAll(res.modelUpdates);
-        feedback = res.summary;
+        feedback = KeyboardPanel.keyTitle(new KeyBinds.KeyChord(code, mods, 0, false, ""));
         if (res.handled()) {
             final String targetPkg = pkg;
             final String modelName = m.name;
@@ -383,10 +343,10 @@ final class InGameKeyboard {
                             for (int i = 0; i < actions.size(); i++) {
                                 KeyBinds.LogicAction act = actions.get(i);
                                 Map<String, Integer> vw = (i == actions.size() - 1) ? updates : Collections.<String, Integer>emptyMap();
-                                Control.keyInputWithVariables(targetPkg, modelName, act.file, act.section, act.back, act.select, act.hold, vw);
+                                Control.overlayKey(targetPkg, modelName, act, vw);
                             }
                         } else if (!updates.isEmpty()) {
-                            Control.setVariables(targetPkg, modelName, updates);
+                            Control.overlayVariables(targetPkg, modelName, updates);
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -401,7 +361,6 @@ final class InGameKeyboard {
             menu.close();
             if (same) { rebuildView(); return; }
         }
-        if (!mod.enabled) { feedback = "请先启用此 MOD"; rebuildView(); return; }
         openMenu(act, mod, null, 0);
         rebuildView();
     }
@@ -509,8 +468,9 @@ final class InGameKeyboard {
         panelX = clamp(panelX, 0, Math.max(0, sw - dp(act, 120f)));
         panelY = clamp(panelY, dp(act, 8f), Math.max(dp(act, 8f), sh - dp(act, 120f)));
 
-        View content = expanded ? buildPanelView(act, sw) : buildBubbleView(act);
-        int width = expanded ? Math.min(dp(act, 470f), Math.round(sw * 0.94f)) : dp(act, 46f);
+        int width = expanded ? panel.width(act, sw) : dp(act, 46f);
+        View content = expanded ? buildPanelView(act, width) : buildBubbleView(act);
+        if (expanded) panelY = KeyboardPanel.fit(content, width, sh, panelY, dp(act, 8));
         panelX = clamp(panelX, 0, Math.max(0, sw - width));
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
             width,
@@ -559,24 +519,9 @@ final class InGameKeyboard {
 
     private static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-    private GradientDrawable roundedBg(Activity act, int fill, int stroke, float radiusDp, float strokeDp) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        d.setCornerRadius(dp(act, radiusDp));
-        if (stroke != Color.TRANSPARENT) d.setStroke(dp(act, strokeDp), stroke);
-        return d;
-    }
-
     private View buildBubbleView(final Activity act) {
         final int size = dp(act, 46f);
-        TextView tv = new TextView(act);
-        tv.setText("\u2328");
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        tv.setGravity(Gravity.CENTER);
-        tv.setBackground(roundedBg(act, Color.argb(215, 24, 28, 38), Color.argb(200, 99, 179, 237), 23f, 1.5f));
-
-
+        TextView tv = KeyboardPanel.bubble(act);
         final float[] down = new float[2];
         final int[] start = new int[2];
         final boolean[] moved = new boolean[1];
@@ -605,6 +550,7 @@ final class InGameKeyboard {
                     return true;
                 } else if (action == MotionEvent.ACTION_UP) {
                     if (!moved[0]) {
+                        loadedMods = Collections.emptyList();
                         expanded = true;
                         syncControlAsync(true);
                         rebuildView();
@@ -622,272 +568,28 @@ final class InGameKeyboard {
         return tv;
     }
 
-    private View buildPanelView(final Activity act, int screenW) {
-        final int accent = Color.rgb(96, 178, 255);
-        final int accentFill = Color.argb(72, 96, 178, 255);
-        final int cardBg = Color.argb(232, 18, 22, 30);
-        final int keyBg = Color.argb(215, 36, 42, 56);
-        final int borderMuted = Color.argb(120, 148, 163, 184);
-
-        LinearLayout root = new LinearLayout(act);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackground(roundedBg(act, cardBg, Color.argb(160, 96, 178, 255), 14f, 1f));
-        root.setPadding(dp(act, 8f), dp(act, 6f), dp(act, 8f), dp(act, 8f));
-
-        // 1) Header bar
-        LinearLayout header = new LinearLayout(act);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(act, 2f), dp(act, 2f), dp(act, 2f), dp(act, 4f));
-
-        TextView titleTv = new TextView(act);
-        titleTv.setText("\u22ee \u865a\u62df\u952e\u76d8");
-        titleTv.setTextColor(Color.WHITE);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        titleTv.setTypeface(null, Typeface.BOLD);
-        titleTv.setPadding(dp(act, 4f), dp(act, 2f), dp(act, 6f), dp(act, 2f));
-        header.addView(titleTv);
-        attachDrag(act, header);
-
-        String[] modeLabels = {"智能", "键盘", "小键盘"};
-        for (int m = 0; m < modeLabels.length; m++) {
-            final int targetMode = m;
-            header.addView(pillButton(act, modeLabels[m], mode == m, accent, accentFill, keyBg, borderMuted, 0, new View.OnClickListener() {
-                @Override public void onClick(View v) { mode = targetMode; rebuildView(); }
-            }));
-        }
-
-        header.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
-
-        header.addView(pillButton(act, "刷", false, accent, accentFill, keyBg, borderMuted, 0, new View.OnClickListener() {
-            @Override public void onClick(View v) { feedback = "已刷新启用 MOD 列表"; syncControlAsync(true); }
-        }));
-        header.addView(pillButton(act, "—", false, accent, accentFill, keyBg, borderMuted, 0, new View.OnClickListener() {
-            @Override public void onClick(View v) { expanded = false; rebuildView(); }
-        }));
-        root.addView(header);
-        opacity.addSlider(root, act);
-
-        // 2) Active MOD strip
-        if (!loadedMods.isEmpty()) {
-            HorizontalScrollView hsv = new HorizontalScrollView(act);
-            hsv.setHorizontalScrollBarEnabled(false);
-            LinearLayout modRow = new LinearLayout(act);
-            modRow.setOrientation(LinearLayout.HORIZONTAL);
-            final LoadedMod target = activeMod();
-            if (target != null && target.hasMenu) modRow.addView(pillButton(act, "2D 菜单", true, accent, accentFill, keyBg, borderMuted, 0,
-                v -> toggleMenu(act, target)));
-            for (int i = 0; i < loadedMods.size(); i++) {
-                final int idx = i;
-                final LoadedMod lm = loadedMods.get(i);
-                String txt = lm.enabled ? lm.name : (lm.name + "(未启)");
-                modRow.addView(pillButton(act, txt, idx == activeModIndex, accent, accentFill, keyBg, borderMuted, 14, new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        if (menu != null && !menu.name.equals(lm.name)) menu.close();
-                        activeModIndex = idx;
-                        preferredMod = lm.name;
-                        heldMods = 0;
-                        feedback = "已切换目标：" + lm.name;
-                        rebuildView();
-                    }
-                }));
-            }
-            hsv.addView(modRow);
-            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.bottomMargin = dp(act, 4f);
-            root.addView(hsv, hlp);
-        }
-
-        // 3) Status feedback line
+    private View buildPanelView(Activity act, int width) {
         LoadedMod active = activeMod();
-        TextView statusTv = new TextView(act);
-        statusTv.setText(active == null ? "当前没有带 PC 按键的 MOD（请先导入或启用 MOD）" : feedback);
-        statusTv.setTextColor(Color.rgb(186, 230, 253));
-        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        statusTv.setMaxLines(1);
-        statusTv.setEllipsize(TextUtils.TruncateAt.END);
-        statusTv.setBackground(roundedBg(act, Color.argb(60, 56, 189, 248), Color.TRANSPARENT, 6f, 0f));
-        statusTv.setPadding(dp(act, 8f), dp(act, 4f), dp(act, 8f), dp(act, 4f));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.bottomMargin = dp(act, 6f);
-        root.addView(statusTv, slp);
-
-        if (active == null) return root;
-
-        KeyBinds.KeySet keySet = active.keySet;
-        Set<String> boundForMods = keySet.boundKeysForMods(heldMods);
-        int usedMods = keySet.usedModifierMask();
-
-        if (mode == 0) {
-            List<KeyBinds.SmartButton> buttons = keySet.smartButtons();
-            Map<String, Integer> rawState = KeyBinds.buildRawState(keySet, currentVarsByMod.get(active.name), sessionRawByMod.get(active.name));
-            Map<String, Integer> cycles = cycleIndicesByMod.get(active.name);
-            Set<String> holds = activeHoldsByMod.get(active.name);
-            int cols = screenW >= dp(act, 600f) ? 4 : 3;
-            LinearLayout grid = new LinearLayout(act);
-            grid.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout rowLayout = null;
-            for (int i = 0; i < buttons.size(); i++) {
-                final KeyBinds.SmartButton btn = buttons.get(i);
-                if (i % cols == 0) {
-                    rowLayout = new LinearLayout(act);
-                    rowLayout.setOrientation(LinearLayout.HORIZONTAL);
-                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    rlp.bottomMargin = dp(act, 4f);
-                    grid.addView(rowLayout, rlp);
-                }
-                String step = "";
-                String secLow = btn.primary.stateKey();
-                if ("cycle".equals(btn.primary.type) && !btn.primary.presets.isEmpty()) {
-                    Integer rem = cycles != null ? cycles.get(secLow) : null;
-                    int idx = KeyBinds.currentCycleIndex(btn.primary, rawState, keySet.defaults, rem);
-                    if (idx >= 0) step = " " + (idx + 1) + "/" + btn.primary.presets.size();
-                } else if ("hold".equals(btn.primary.type)) {
-                    if (holds != null && holds.contains(secLow)) step = " [按住]";
-                }
-                LinearLayout cell = new LinearLayout(act);
-                cell.setOrientation(LinearLayout.VERTICAL);
-                cell.setBackground(roundedBg(act, keyBg, Color.argb(150, 96, 178, 255), 8f, 1f));
-                cell.setPadding(dp(act, 6f), dp(act, 5f), dp(act, 6f), dp(act, 5f));
-                cell.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { fireKey(btn.chord.key, btn.chord.reqMods); }
-                });
-
-                TextView topTv = new TextView(act);
-                topTv.setText(btn.chord.label() + step);
-                topTv.setTextColor(accent);
-                topTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                topTv.setTypeface(null, Typeface.BOLD);
-                topTv.setMaxLines(1);
-                topTv.setEllipsize(TextUtils.TruncateAt.END);
-                cell.addView(topTv);
-
-                TextView botTv = new TextView(act);
-                botTv.setText(btn.label);
-                botTv.setTextColor(Color.WHITE);
-                botTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                botTv.setMaxLines(1);
-                botTv.setEllipsize(TextUtils.TruncateAt.END);
-                cell.addView(botTv);
-
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (i % cols != cols - 1) clp.rightMargin = dp(act, 4f);
-                rowLayout.addView(cell, clp);
-            }
-            int rem = buttons.size() % cols;
-            if (rem != 0 && rowLayout != null) {
-                for (int k = 0; k < cols - rem; k++) rowLayout.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
-            }
-            ScrollView scroll = new ScrollView(act);
-            scroll.setVerticalScrollBarEnabled(true);
-            scroll.addView(grid);
-            LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                buttons.size() > cols * 3 ? dp(act, 185f) : ViewGroup.LayoutParams.WRAP_CONTENT);
-            root.addView(scroll, sclp);
-        } else if (mode == 1) {
-            root.addView(buildModRow(act, usedMods, true, accent, accentFill, keyBg, borderMuted));
-            if (showFnRow) root.addView(buildKeyRow(act, KeyBinds.ROW_FN, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-            root.addView(buildKeyRow(act, KeyBinds.ROW_NUM, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-            root.addView(buildKeyRow(act, KeyBinds.ROW_TOP, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-            root.addView(buildKeyRow(act, KeyBinds.ROW_MID, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-            root.addView(buildKeyRow(act, KeyBinds.ROW_BOT, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-            root.addView(buildKeyRow(act, KeyBinds.ROW_NAV, boundForMods, accent, accentFill, keyBg, borderMuted, false));
-        } else {
-            root.addView(buildModRow(act, usedMods, false, accent, accentFill, keyBg, borderMuted));
-            for (String[] row : KeyBinds.ROWS_NUMPAD) {
-                root.addView(buildKeyRow(act, row, boundForMods, accent, accentFill, keyBg, borderMuted, true));
-            }
-        }
-        return root;
-    }
-
-    private LinearLayout buildModRow(final Activity act, int usedMods, boolean showFnToggle, int accent, int accentFill, int keyBg, int borderMuted) {
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        int[] bits = {KeyBinds.MOD_CTRL, KeyBinds.MOD_ALT, KeyBinds.MOD_SHIFT};
-        String[] labels = {"CTRL", "ALT", "SHIFT"};
-        for (int i = 0; i < bits.length; i++) {
-            final int bit = bits[i];
-            boolean latched = (heldMods & bit) != 0;
-            boolean used = (usedMods & bit) != 0;
-            TextView tv = new TextView(act);
-            tv.setText(used && !latched ? (labels[i] + " •") : labels[i]);
-            tv.setGravity(Gravity.CENTER);
-            tv.setTextColor(latched ? Color.BLACK : (used ? accent : Color.WHITE));
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            tv.setTypeface(null, Typeface.BOLD);
-            tv.setBackground(roundedBg(act, latched ? accent : (used ? accentFill : keyBg), (latched || used) ? accent : borderMuted, 6f, 1f));
-            tv.setPadding(dp(act, 4f), dp(act, 5f), dp(act, 4f), dp(act, 5f));
-            tv.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { heldMods ^= bit; rebuildView(); }
+        panel.select(active == null ? "" : active.name);
+        KeyboardPanel ui = new KeyboardPanel(act, panel, width, opacity, this::rebuildView,
+            () -> { feedback = "刷新 MOD 列表"; syncControlAsync(true); },
+            () -> { expanded = false; rebuildView(); });
+        attachDrag(act, ui.header);
+        if (active != null && active.hasMenu) ui.action("2D 菜单", () -> toggleMenu(act, active));
+        for (int i = 0; i < loadedMods.size(); i++) {
+            final int index = i;
+            LoadedMod mod = loadedMods.get(i);
+            ui.chip(modLabels.title(mod.name), index == activeModIndex, () -> {
+                if (menu != null && !menu.name.equals(mod.name)) menu.close();
+                activeModIndex = index;
+                preferredMod = mod.name;
+                feedback = modLabels.status(mod.name);
+                rebuildView();
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = dp(act, 4f);
-            row.addView(tv, lp);
         }
-        if (showFnToggle) {
-            TextView fnTv = new TextView(act);
-            fnTv.setText("F1-12");
-            fnTv.setGravity(Gravity.CENTER);
-            fnTv.setTextColor(showFnRow ? accent : Color.LTGRAY);
-            fnTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            fnTv.setBackground(roundedBg(act, showFnRow ? accentFill : keyBg, showFnRow ? accent : borderMuted, 6f, 1f));
-            fnTv.setPadding(dp(act, 8f), dp(act, 5f), dp(act, 8f), dp(act, 5f));
-            fnTv.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { showFnRow = !showFnRow; rebuildView(); }
-            });
-            row.addView(fnTv);
-        }
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(act, 4f);
-        row.setLayoutParams(rlp);
-        return row;
-    }
-
-    private LinearLayout buildKeyRow(final Activity act, String[] keys, Set<String> bound, int accent, int accentFill, int keyBg, int borderMuted, boolean tall) {
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < keys.length; i++) {
-            final String code = keys[i];
-            boolean hit = bound.contains(code);
-            TextView tv = new TextView(act);
-            tv.setText(KeyBinds.KeyChord.prettyKey(code).replace("NUM ", "N"));
-            tv.setGravity(Gravity.CENTER);
-            tv.setMaxLines(1);
-            tv.setTextColor(hit ? accent : Color.argb(200, 226, 232, 240));
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, (code.length() > 3 && !tall) ? 9f : 11f);
-            tv.setTypeface(null, hit ? Typeface.BOLD : Typeface.NORMAL);
-            tv.setBackground(roundedBg(act, hit ? accentFill : keyBg, hit ? accent : borderMuted, 6f, 1f));
-            tv.setPadding(dp(act, 1f), dp(act, tall ? 8f : 6f), dp(act, 1f), dp(act, tall ? 8f : 6f));
-            tv.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { fireKey(code, heldMods); }
-            });
-            float w = "SPACE".equals(code) ? 1.8f : ((code.length() > 3 && !tall) ? 1.25f : 1f);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w);
-            if (i < keys.length - 1) lp.rightMargin = dp(act, 3f);
-            row.addView(tv, lp);
-        }
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = dp(act, 3f);
-        row.setLayoutParams(rlp);
-        return row;
-    }
-
-    private TextView pillButton(Activity act, String text, boolean active, int accent, int accentFill, int idleBg, int border, int maxChars, View.OnClickListener click) {
-        String shown = (maxChars > 0 && text.length() > maxChars) ? (text.substring(0, maxChars - 1) + "…") : text;
-        TextView tv = new TextView(act);
-        tv.setText(shown);
-        tv.setGravity(Gravity.CENTER);
-        tv.setTextColor(active ? accent : Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        tv.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
-        tv.setBackground(roundedBg(act, active ? accentFill : idleBg, active ? accent : border, 7f, 1f));
-        tv.setPadding(dp(act, 7f), dp(act, 4f), dp(act, 7f), dp(act, 4f));
-        tv.setOnClickListener(click);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(act, 4f);
-        tv.setLayoutParams(lp);
-        return tv;
+        String name = panel.target;
+        return ui.finish(feedback, active == null ? null : active.keySet,
+            activeHoldsByMod.get(name), this::fireKey);
     }
 
     private void attachDrag(final Activity act, View handle) {
@@ -907,8 +609,8 @@ final class InGameKeyboard {
                     DisplayMetrics dm = act.getResources().getDisplayMetrics();
                     int dx = Math.round(ev.getRawX() - down[0]);
                     int dy = Math.round(ev.getRawY() - down[1]);
-                    lp.x = clamp(start[0] + dx, 0, Math.max(0, dm.widthPixels - dp(act, 80f)));
-                    lp.y = clamp(start[1] + dy, dp(act, 8f), Math.max(dp(act, 8f), dm.heightPixels - dp(act, 80f)));
+                    lp.x = clamp(start[0] + dx, 0, Math.max(0, dm.widthPixels - lp.width));
+                    lp.y = clamp(start[1] + dy, dp(act, 8f), Math.max(dp(act, 8f), dm.heightPixels - rootView.getHeight() - dp(act, 8f)));
                     panelX = lp.x; panelY = lp.y;
                     try { wm.updateViewLayout(rootView, lp); } catch (Throwable ignored) {}
                     return true;

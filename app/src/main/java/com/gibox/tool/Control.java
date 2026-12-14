@@ -73,6 +73,16 @@ public final class Control {
         if (a != null) for (int i = 0; i < a.length(); i++) { String n = a.optString(i); if (n.equals(from)) { n = to; hit = true; } out.put(n); }
         if (hit) { j.put("selected", out); save(pkg, j); }
     }
+    static java.util.Set<String> activeMods(JSONObject control) {
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        if (!control.optBoolean("enabled", false)) return names;
+        JSONArray a = control.optJSONArray("selected");
+        if (a != null) for (int i = 0; i < a.length(); i++) {
+            String name = a.optString(i);
+            if (name != null && !name.isEmpty()) names.add(name);
+        }
+        return names;
+    }
     public static boolean selected(String pkg, String model) {
         JSONArray a = load(pkg).optJSONArray("selected"); if (a != null) for (int i = 0; i < a.length(); i++) if (model.equals(a.optString(i))) return true; return false;
     }
@@ -160,9 +170,16 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
         JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); m.put(var, value); all.put(model, m); j.put("variables", all); save(pkg, j);
     }
+    static synchronized void overlayVariables(String pkg, String model, java.util.Map<String,Integer> values) throws Exception {
+        JSONObject j = load(pkg);
+        if (activeMods(j).contains(model)) saveVariables(pkg, model, values, j);
+    }
     /** Several variables of one model in one write (显示替换 can change more than one). */
     public static synchronized void setVariables(String pkg, String model, java.util.Map<String, Integer> values) throws Exception {
-        JSONObject j = load(pkg); JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
+        saveVariables(pkg, model, values, load(pkg));
+    }
+    private static void saveVariables(String pkg, String model, java.util.Map<String,Integer> values, JSONObject j) throws Exception {
+        JSONObject all = j.optJSONObject("variables"); if (all == null) all = new JSONObject();
         JSONObject m = all.optJSONObject(model); if (m == null) m = new JSONObject(); for (java.util.Map.Entry<String, Integer> e : values.entrySet()) m.put(e.getKey(), (int) e.getValue()); all.put(model, m); j.put("variables", all); save(pkg, j);
     }
     /** A press of a model's [Key] (model.json logic.keys), read by the runtime from control.json "keys": numbered from
@@ -174,7 +191,14 @@ public final class Control {
         keyInputWithVariables(pkg,model,file,section,back,select,hold,java.util.Collections.emptyMap());
     }
     public static synchronized void keyInputWithVariables(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values) throws Exception {
-        JSONObject j = load(pkg); long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
+        saveKey(pkg, model, file, section, back, select, hold, values, load(pkg));
+    }
+    static synchronized void overlayKey(String pkg, String model, KeyBinds.LogicAction act, java.util.Map<String,Integer> values) throws Exception {
+        JSONObject j = load(pkg);
+        if (activeMods(j).contains(model)) saveKey(pkg, model, act.file, act.section, act.back, act.select, act.hold, values, j);
+    }
+    private static void saveKey(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values, JSONObject j) throws Exception {
+        long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);

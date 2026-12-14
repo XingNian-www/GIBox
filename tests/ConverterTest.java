@@ -26,6 +26,24 @@ public final class ConverterTest {
   ok("Body".equals(p0.get("renderer"))&&Fixtures.number(p0,"bones")==1&&Json.obj(p0.get("skeleton"),"skeleton").get("bones").equals(Collections.singletonList("BoneA"))&&Json.integer(Json.arr(Json.obj(p0.get("skeleton"),"skeleton").get("parents"),"parents",1,1).get(0),"parent",-1,0)==-1,"renderer and skeleton (with parents)");
   for(File out:outputs){Map<String,Object> p=Fixtures.part(out,0);ok(Fixtures.number(p,"vertices")==3&&Fixtures.number(p,"indices")==6,"vertices shared by both variants, two index ranges");ok(Fixtures.data(out,0,"uv").getFloat(4)==.25f,"V flip");
    ok(Fixtures.data(out,0,"weights").getFloat(0)==1,"normalized weights");ok(Fixtures.view(out,Json.obj(Fixtures.material(out,"Material0").get("main"),"main").get("data")).getInt(0)==0x090a0b0c,"row flip");}
+  // At exactly 4096 combinations, independent draws must not require 4096 full evaluations.
+  {File switches=new File(root,"switches"),out=new File(root,"sparse");switches.mkdir();
+   for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(switches,f).toPath());
+   ByteBuffer ix=b(13*12);for(int i=0;i<13;i++)ix.putInt(0).putInt(1).putInt(2);put(switches,"Index.buf",ix.array());
+   StringBuilder defs=new StringBuilder("[Constants]\n"),draw=new StringBuilder("drawindexed = 3, 0, 0\n");
+   Map<String,Integer> all=new HashMap<>();
+   for(int i=0;i<12;i++){
+    defs.append("global persist $v"+i+" = 0\n");all.put("$v"+i,1);
+    draw.append("if $v"+i+" == 1\ndrawindexed = 3, "+(3*i+3)+", 0\nendif\n");
+   }
+   String config=defs+ini.substring(ini.indexOf("[TextureOverridePosition]"),ini.indexOf("if $variant"))+draw+ini.substring(ini.indexOf("[ResourcePosition]"));
+   put(switches,"mod.ini",config);StringBuilder trace=new StringBuilder();
+   ModelConverter.convert(switches,bones,out,10000107,"",true,dds->rgba,trace);
+   ok(trace.toString().contains("共 13 次求值")&&ModelManifest.read(out).vars.size()==12,"sparse switches: "+trace);
+   ok(Fixtures.draws(out,0,all).size()==13,"all independent draws available");
+   put(switches,"mod.ini",config.replace("if $v0 == 1","if $v0 == 1\nps-t0 = ResourceDiffuse"));
+   ok(!ModelConverter.independentDrawSwitches(new ModelConverter.Ini(switches,null),new ArrayList<>(all.keySet())),"conditional bindings require full analysis");
+  }
   // 64 assignments (more than the old limit of 32): each draw keeps only the variables it depends on; a variable an if
   // reads without changing any draw ($g), and one only key sections read ($active), are not offered.
   {File many=new File(root,"many");many.mkdirs();for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Index.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(many,f).toPath());
