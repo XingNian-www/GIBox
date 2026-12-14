@@ -241,6 +241,10 @@ public final class Control {
 
         @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices); }
     }
+    static Status keyboardStatus(String pkg) {
+        long age = System.currentTimeMillis() - new File(shared(pkg), "status.json").lastModified();
+        return age >= 0 && age < 15000 ? status(pkg) : new Status();
+    }
     public static Status status(String pkg) {
         Status st = new Status();
         JSONObject j = new JSONObject();

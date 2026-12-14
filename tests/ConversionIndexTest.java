@@ -22,6 +22,9 @@ public final class ConversionIndexTest {
         ConversionIndex.Ticket auto = index.inspect(source,0,log);
         auto.save(output,log);
         ok(index.inspect(source,0,log).matches(outputs),"automatic package without id");
+        // UI categorization metadata (.gibox-targets.json) must not invalidate conversion receipts.
+        Files.write(new File(source,ModTargets.FILE).toPath(),"{\"version\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        ok(index.inspect(source,0,log).matches(outputs),"targets metadata ignored");
         ModLibrary.setOverride(source,"id","0");
         ok(!index.inspect(source,0,log).matches(outputs),"explicit zero must differ from no override");
         ModLibrary.setOverride(source,"id",null);

@@ -145,7 +145,7 @@ inline std::vector<Hash> ibHashes(const uint8_t* p,size_t n){std::vector<Hash> o
 
 // One index upload: where it came from, its hashes and enough of its content to compare by hand.
 struct Blob {uint64_t seq=0,buffer=0,offset=0;uint32_t bytes=0;std::string via;std::vector<Hash> hashes;std::vector<uint16_t> head16;uint32_t max16=0,max32=0;};
-struct Stats {uint64_t uploads=0,bytes=0,copies=0,mappedBinds=0,notMapped=0,outOfRange=0,tooLarge=0,dropped=0,resolved=0,wrapped=0,indexedDraws=0,drawProbeUploads=0;bool installed=false;std::string error;};
+struct Stats {uint64_t uploads=0,bytes=0,copies=0,mappedBinds=0,indexRefresh=0,indexOffset=0,indexTrim=0,notMapped=0,outOfRange=0,tooLarge=0,dropped=0,resolved=0,wrapped=0,indexedDraws=0,drawProbeUploads=0;bool installed=false;std::string error;};
 struct Copy {uint64_t srcOffset=0,dstOffset=0,size=0;};   // VkBufferCopy
 struct Draw {
  uint64_t upload=0,buffer=0,uploadOffset=0,bindOffset=0;
@@ -462,6 +462,10 @@ private:
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0,writer=0,skinWriteEpoch=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
+  bool copiedIndex=false;
+  uint64_t indexMap=0,indexStart=0;
+  std::vector<uint64_t> checkedIndexOffsets;
+  uint32_t indexCrc=0,indexChecks=0;
   std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false,ordinary=false;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
@@ -625,6 +629,22 @@ private:
   if(at==mappedMemory.end())return false;
   const auto first=buffer.memoryOffset+range.offset;
   return first<at->second.end&&at->second.first<first+range.size;
+ }
+ bool hasOverlappingSkinBuffer(uint64_t memory,uint64_t offset,uint64_t size)const{
+  const auto found=bindingsByMemory.find(memory);
+  if(found==bindingsByMemory.end()||!size)return false;
+  const uint64_t end=size==UINT64_MAX||size>UINT64_MAX-offset?UINT64_MAX:offset+size;
+  const auto& aliases=found->second;
+  const uint64_t start=offset>aliases.widest?offset-aliases.widest:0;
+  for(auto it=aliases.offsets.lower_bound(start);it!=aliases.offsets.end()&&it->first<end;++it){
+   const auto buf=buffers.find(it->second);
+   if(buf==buffers.end()||!buf->second.bound||buf->second.memory!=memory)continue;
+   if(!(buf->second.usage&0xa0u))continue; // vertex (0x80) or storage (0x20)
+   const uint64_t bufStart=buf->second.memoryOffset;
+   const uint64_t bufEnd=buf->second.size>UINT64_MAX-bufStart?UINT64_MAX:bufStart+buf->second.size;
+   if(bufStart<end&&offset<bufEnd)return true;
+  }
+  return false;
  }
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
@@ -1019,7 +1039,20 @@ private:
     if(pcIndexBytes32.count(n))indexWidthHashes<uint32_t,uint16_t>(p,size_t(n),2,alternate);
     for(const auto& h:alternate)keep(h);
    }
-   if(match.count){if(ready&&(!hotReload||matched))++st.drawProbeUploads;if(dst.matches.size()<16)dst.matches.push_back(match);}
+   if(match.count){
+    if(ready&&(!hotReload||matched))++st.drawProbeUploads;
+    // Hot reload retains unknown uploads too. Keep an active rule ahead of speculative entries.
+    if(dst.matches.size()<16)dst.matches.push_back(match);
+    else if(hotReload&&matched){
+     const auto unused=std::find_if(dst.matches.begin(),dst.matches.end(),[&](const Upload& old){
+      for(size_t i=0;i<old.count;i++)if(probes.count(old.hashes[i].value))return false;
+      return true;
+     });
+     if(unused!=dst.matches.end())*unused=match;
+     else if(dst.matches.size()<256)dst.matches.push_back(match);
+     else ++st.dropped;
+    }
+   }
   }
   if(probeOnly.load(std::memory_order_relaxed))return;
   if(out.size()>=maxQueue){st.dropped++;return;}
@@ -1696,6 +1729,16 @@ public:
  std::atomic<uint64_t> skinDispatches{0};
  std::atomic<uint64_t> skinCrossDraws{0};
  std::atomic<uint64_t> skinHostEpoch{1};
+ std::atomic<uint64_t> skinSubmitSerial{0};
+ std::atomic<uint64_t> skinHostCompletedSerial{0};
+ void noteSkinHostCompleted(uint64_t serial){
+  auto prev=skinHostCompletedSerial.load(std::memory_order_acquire);
+  while(serial>prev&&!skinHostCompletedSerial.compare_exchange_weak(prev,serial,std::memory_order_acq_rel,std::memory_order_acquire)){}
+ }
+ bool touchesSkinMemory(uint64_t memory,uint64_t offset,uint64_t size){
+  std::lock_guard<std::mutex> l(m);
+  return hasOverlappingSkinBuffer(memory,offset,size);
+ }
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
@@ -1890,18 +1933,21 @@ public:
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
   if(b->second.bound){b->second.matches.clear();b->second.captured=false;}
-  b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;b->second.writer=0;
+  b->second.copiedIndex=false;b->second.indexMap=0;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;b->second.writer=0;
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
-  skinHostEpoch.fetch_add(1,std::memory_order_release);
+  if(hasOverlappingSkinBuffer(memory,offset,size)){skinHostEpoch.fetch_add(1,std::memory_order_release);}
   auto& span=mappedMemory[memory];
   span.first=std::min(span.first,offset);
   span.end=std::max(span.end,size>UINT64_MAX-offset?UINT64_MAX:offset+size);
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
- void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);skinHostEpoch.fetch_add(1,std::memory_order_release);}
+ void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);
+  maps.erase(memory);
+  if(hasOverlappingSkinBuffer(memory,0,UINT64_MAX)){skinHostEpoch.fetch_add(1,std::memory_order_release);}
+ }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);
@@ -1916,7 +1962,7 @@ public:
     if(const auto* p=host(s->second,r.srcOffset,r.size))d->second.skinCrc=crc32c(0,p,size_t(r.size));}
   }
   if(!(d->second.usage&indexUsage))return;
-  d->second.captured=true;
+  d->second.captured=true;d->second.copiedIndex=true;
    for(uint32_t i=0;i<count;i++){const Copy& r=regions[i];st.copies++;
     auto& matches=d->second.matches;
     if(r.dstOffset>d->second.size||r.size>d->second.size-r.dstOffset){st.outOfRange++;continue;}
@@ -1930,7 +1976,54 @@ public:
   if(command&&probing())drawBindings.erase(command);
   if(b==buffers.end()||!b->second.bound||!(b->second.usage&indexUsage)||offset>=b->second.size)return;
   auto& dst=b->second;
-  if(!dst.captured){
+  if(hotReload&&!dst.copiedIndex){
+   // Bindings can precede the first host write. A mapped allocation can be reused without a copy.
+   const uint64_t start=dst.captured?std::min(offset,dst.indexStart):offset;
+   const auto n=dst.size-start;
+   uint64_t version=0;
+   if(n>maxBlob){if(!dst.captured)++st.tooLarge;}
+   else if(const auto* p=host(dst,start,n,&version)){
+    bool reload=!dst.captured||version!=dst.indexMap||start!=dst.indexStart;
+    // Bound repeated CRC work on persistent buffers; a remap is always checked immediately.
+    if(!reload&&n<=(1u<<20)&&(n<=256||(++dst.indexChecks%64)==1))
+     reload=crc32c(0,p,size_t(n))!=dst.indexCrc;
+    if(reload){
+     if(dst.captured)++st.indexRefresh;
+     dst.matches.clear();dst.captured=true;dst.indexMap=version;dst.indexStart=start;dst.indexChecks=0;dst.checkedIndexOffsets.clear();
+     ++st.mappedBinds;add(p,n,buffer,dst,start,"mapped index binding");
+     dst.indexCrc=dst.matches.empty()?0:dst.matches.front().dataHash;
+    }
+    // Only admit alternate ranges with an exact registered IB hash. Never infer by character or size.
+    if(dst.checkedIndexOffsets.size()<16&&dst.matches.size()<16&&(indexType==0||indexType==1)&&!iniSkinRules.empty()){
+     const auto width=indexType==0?2u:4u;
+     const auto span=dst.size-offset;
+     const auto known=std::any_of(dst.matches.begin(),dst.matches.end(),[&](const Upload& u){
+      if(offset<u.offset||offset>=u.offset+u.bytes)return false;
+      for(size_t i=0;i<u.count;i++)if((u.hashes[i].widths&(width==2?1:2))&&iniSkinRules.count(u.hashes[i].value))return true;
+      return false;
+     });
+     auto& checked=dst.checkedIndexOffsets;
+     const auto key=(offset-start)*2+unsigned(indexType);
+     if(!known&&span<=(1u<<20)&&std::find(checked.begin(),checked.end(),key)==checked.end()){
+      checked.push_back(key);
+      const auto* first=p+(offset-start);
+      for(uint64_t pad=0;pad<=15&&pad<span;pad+=width){
+       const auto bytes=span-pad;
+       if((!pad&&start==offset)||bytes%(3*width)||(pad&&span%4))continue;
+       const auto candidates=ibHashes(first,size_t(bytes));
+       if(!std::any_of(candidates.begin(),candidates.end(),[&](const Hash& h){
+        const auto form=h.variant>>2;return (!form||form==indexType+1)&&iniSkinRules.count(h.value);
+       }))continue;
+       if(pad)++st.indexTrim;
+       if(offset!=start)++st.indexOffset;
+       add(first,bytes,buffer,dst,offset,"verified mapped index range");
+       if(!dst.matches.empty())std::rotate(dst.matches.begin(),dst.matches.end()-1,dst.matches.end());
+       break;
+      }
+     }
+    }
+   }else if(!dst.captured)++st.notMapped;
+  }else if(!dst.captured){
    dst.captured=true;uint64_t n=dst.size-offset;
    if(n>maxBlob)st.tooLarge++;
    else if(const uint8_t* p=host(dst,offset,n)){st.mappedBinds++;add(p,n,buffer,dst,offset,"mapped memory at its first bind (offset to the buffer's end)");}

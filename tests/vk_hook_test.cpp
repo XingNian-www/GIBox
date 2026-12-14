@@ -793,6 +793,12 @@ static void packedResourceRowsTrial(){
   return selectPackedRows(passRoute,request,variants,selected,mask);
  };
  assert(matches(depth,1,signature("-"))&&samePackedRange(selected.at(0),variants[0]));
+ // Depth/motion passes without vb1 can also draw a sub-range slice of a uniquely converted row.
+ const std::string depthSlice="kind=drawindexed;count=3;start=6;base=0;ib=file:a;position=file:p;blend=file:b;texcoord=-;ps-t0=file:d;|";
+ assert(matches(depth,1,depthSlice)&&selected.at(0).range.start==56&&selected.at(0).range.count==3);
+ assert(matches(depth,5,depthSlice)&&!matches(depth,3,depthSlice));
+ const std::string outOfBoundsSlice="kind=drawindexed;count=9;start=6;base=0;ib=file:a;position=file:p;blend=file:b;texcoord=-;ps-t0=file:d;|";
+ assert(!matches(depth,1,outOfBoundsSlice));
  assert(matches(depth,5,signature("-"))&&!matches(depth,3,signature("-"))&&!matches(depth,7,signature("-")));
  assert(!matches(depth,1,signature("file:unknown")));
  auto changed=signature("-");changed.replace(changed.find("file:p"),6,"file:q");
@@ -809,6 +815,7 @@ static void packedResourceRowsTrial(){
  SkinLogicPass collision;collision.pass=&pass;collision.inputPass=&input;
  indexLogicRows(collision,logic,variants);
  assert(!matches(collision,1,signature("-")));
+ assert(!matches(collision,1,depthSlice));
  assert(matches(collision,7,signature("file:uv2"))&&selected.at(0).range.start==62);
 }
 
@@ -3064,12 +3071,28 @@ static void vertexLayoutTrial(){
  VkPipelineInputAssemblyStateCreateInfo assembly{};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
  VkGraphicsPipelineCreateInfo pipeline{};pipeline.pVertexInputState=&vertex;pipeline.pInputAssemblyState=&assembly;
  auto packed=skinDrawLayout(pipeline,nullptr);
- assert(packed.bindings==3&&packed.attributes.stride==12&&!packed.attributes.packed());
+ assert(packed.bindings==3&&packed.attributes.stride==12&&!packed.attributes.packed(20));
  ms::VulkanSkinPayload mesh;mesh.vertices=2;
  for(unsigned b=0;b<40;b++)mesh.attributes.push_back(uint8_t(b+1));
  auto repacked=packSkinAttributes(mesh,packed.attributes);
  assert(repacked.size()==24&&repacked[0]==1&&repacked[11]==12&&repacked[12]==21&&repacked[23]==32);
- bindings[1].stride=24;
+ // Device capture: locations 4 and 5 alias the third UV pair.
+ std::array<VkVertexInputAttributeDescription,7> captured{{attributes[0],{1,0,VK_FORMAT_R32G32B32_SFLOAT,12},
+  attributes[1],attributes[2],{3,1,VK_FORMAT_R32G32_SFLOAT,12},{4,1,VK_FORMAT_R32G32_SFLOAT,20},{5,1,VK_FORMAT_R32G32_SFLOAT,20}}};
+ vertex.pVertexAttributeDescriptions=captured.data();vertex.vertexAttributeDescriptionCount=captured.size();
+ bindings[1].stride=28;
+ auto triple=skinDrawLayout(pipeline,nullptr);
+ assert(triple.bindings==3&&triple.attributes.packed(28)&&!triple.attributes.packed(20));
+ auto expanded=packSkinAttributes(mesh,triple.attributes);
+ assert(expanded.size()==56&&expanded[19]==20&&expanded[20]==0&&expanded[27]==0&&expanded[28]==21&&expanded[55]==0);
+ ms::PartFile part{};part.geo.n=2;part.geo.positions.resize(24);part.geo.normals.resize(24);part.geo.uvs.resize(16);part.weights.resize(64);
+ part.channels={{".colors",ms::Bytes(8,7)},{".tangents",ms::Bytes(32)},{".uv3",ms::Bytes(16,42)}};
+ part.channels.back().second[8]=99;
+ auto wide=ms::packVulkanSkin(part,{},1,{},true);
+ assert(wide.attributeStride==28&&wide.attributes.size()==56&&wide.attributes[20]==42&&wide.attributes[28+20]==99);
+ assert(packSkinAttributes(wide,triple.attributes)==wide.attributes&&packSkinAttributes(wide,packed.attributes)[12]==7);
+ bindings[1].stride=24;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+ vertex.pVertexAttributeDescriptions=attributes.data();vertex.vertexAttributeDescriptionCount=attributes.size();
  auto padded=skinDrawLayout(pipeline,nullptr);
  assert(padded.bindings==3&&padded.attributes.stride==24&&packSkinAttributes(mesh,padded.attributes)[23]==0);
  bindings[1].stride=8;attributes[1]={2,1,VK_FORMAT_R32G32_SFLOAT,0};vertex.vertexAttributeDescriptionCount=2;
@@ -5082,15 +5105,80 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  dev.trackedSkinHostAccess=true;
  auto epoch=tracker.skinHostEpoch.load();
- submittedCommand(queue,first,true,epoch);
+ const auto oldFence=fake<VkFence>(9540),newFence=fake<VkFence>(9541),unknownFence=fake<VkFence>(9542);
+ noteSkinFenceSubmit(queue,oldFence);
+ const auto skinSerial=noteSkinFenceSubmit(queue,newFence);
+ submittedCommand(queue,first,true,epoch,skinSerial);
  check({{consumer}},true,queue);
+ // Unrelated memory map/unmap and flush must not invalidate a mapped skin output proof.
+ tracker.mapped(9539,0,64,hostOutput.data());
+ tracker.unmapped(9539);
+ assert(tracker.skinHostEpoch.load()==epoch);
+ const auto prevFlush=gpuFlushMappedMemoryRanges.exchange(+[](VkDevice,uint32_t,const VkMappedMemoryRange*){return VK_SUCCESS;});
+ VkMappedMemoryRange unrelatedRange{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,nullptr,fake<VkDeviceMemory>(9539),0,64};
+ assert(skinMappedMemoryAccess<gpuFlushMappedMemoryRanges>(device,1,&unrelatedRange)==VK_SUCCESS);
+ assert(tracker.skinHostEpoch.load()==epoch);
+ check({{consumer}},true,queue);
+ // Older fence completion cannot observe a later skinning submission.
+ const auto prevFenceStatus=gpuGetFenceStatus.exchange(+[](VkDevice,VkFence){return VK_SUCCESS;});
+ const auto prevWaitFences=gpuWaitForFences.exchange(+[](VkDevice,uint32_t,const VkFence*,VkBool32,uint64_t){return VK_SUCCESS;});
+ assert(skinOnGetFenceStatus(device,oldFence)==VK_SUCCESS);
+ assert(skinOnWaitForFences(device,1,&oldFence,VK_TRUE,0)==VK_SUCCESS);
+ check({{consumer}},true,queue);
+ // GPU-only vkCmdWaitEvents / vkCmdWaitEvents2 without HOST_BIT do not mark waitsForHost.
+ const auto prevWaitEvents=gpuCmdWaitEvents.exchange(+[](VkCommandBuffer,uint32_t,const VkEvent*,VkPipelineStageFlags,VkPipelineStageFlags,
+  uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){});
+ const auto prevWaitEvents2=gpuCmdWaitEvents2.exchange(+[](VkCommandBuffer,uint32_t,const VkEvent*,const VkDependencyInfo*){});
+ skinOnCmdWaitEvents(consumer,0,nullptr,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,nullptr,0,nullptr,0,nullptr);
+ assert(!state.commands.at(consumer).second.waitsForHost);
+ VkMemoryBarrier2 gpuBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,nullptr,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,0,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,0};
+ VkDependencyInfo gpuDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO,nullptr,0,1,&gpuBarrier,0,nullptr,0,nullptr};
+ skinOnCmdWaitEvents2<gpuCmdWaitEvents2>(consumer,1,nullptr,&gpuDep);
+ assert(!state.commands.at(consumer).second.waitsForHost);
+ check({{consumer}},true,queue);
+ // HOST_BIT on vkCmdWaitEvents / vkCmdWaitEvents2 still marks waitsForHost and refuses mapped skin output.
+ skinOnCmdWaitEvents(consumer,0,nullptr,VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,nullptr,0,nullptr,0,nullptr);
+ assert(state.commands.at(consumer).second.waitsForHost);
+ check({{consumer}},false,queue);
+ state.commands.at(consumer).second.waitsForHost=false;
+ VkMemoryBarrier2 hostBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,nullptr,VK_PIPELINE_STAGE_2_HOST_BIT,0,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,0};
+ VkDependencyInfo hostDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO,nullptr,0,1,&hostBarrier,0,nullptr,0,nullptr};
+ skinOnCmdWaitEvents2<gpuCmdWaitEvents2>(consumer,1,nullptr,&hostDep);
+ assert(state.commands.at(consumer).second.waitsForHost);
+ check({{consumer}},false,queue);
+ state.commands.at(consumer).second.waitsForHost=false;
+ gpuCmdWaitEvents.store(prevWaitEvents);
+ gpuCmdWaitEvents2.store(prevWaitEvents2);
  VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,nullptr,consumer,1};
- VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,0,nullptr,1,&commandInfo,0,nullptr};
+ VkSemaphoreSubmitInfo waitInfo{};
+ VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,1,&waitInfo,1,&commandInfo,0,nullptr};
+ const auto beforeGpuWait=tracker.skinHostEpoch.load();
+ assert(skinSubmitHostEpoch(1,&submit)==beforeGpuWait);
  resolveSkinSubmit2(queue,1,&submit);
  assert(args[0].instanceCount==0&&args[1].instanceCount==5);
  submit.flags=VK_SUBMIT_PROTECTED_BIT;
  resolveSkinSubmit2(queue,1,&submit);
  assert(args[0].instanceCount==2&&args[1].instanceCount==0);
+ // Waiting on the fence at or after skinSerial invalidates the mapped skin proof.
+ assert(skinOnGetFenceStatus(device,newFence)==VK_SUCCESS);
+ check({{consumer}},false,queue);
+ const auto freshSerial=noteSkinFenceSubmit(queue,newFence);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load(),freshSerial);
+ check({{consumer}},true,queue);
+ // Flushing the mapped skin output memory range itself invalidates the proof.
+ VkMappedMemoryRange skinRange{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,nullptr,fake<VkDeviceMemory>(9530),0,64};
+ assert(skinMappedMemoryAccess<gpuFlushMappedMemoryRanges>(device,1,&skinRange)==VK_SUCCESS);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load(),freshSerial);
+ check({{consumer}},true,queue);
+ // Unknown fence wait conservatively invalidates the proof.
+ assert(skinOnWaitForFences(device,1,&unknownFence,VK_TRUE,0)==VK_SUCCESS);
+ check({{consumer}},false,queue);
+ gpuFlushMappedMemoryRanges.store(prevFlush);
+ gpuGetFenceStatus.store(prevFenceStatus);
+ gpuWaitForFences.store(prevWaitFences);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load(),freshSerial);
+ check({{consumer}},true,queue);
  check({{consumer,true,true}},false,queue);
  state.commands.at(consumer).second.waitsForHost=true;
  check({{consumer}},false,queue);

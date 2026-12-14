@@ -16,7 +16,7 @@ final class ConversionIndex {
     ConversionIndex(File root, File bones, String revision, boolean use3dm, String textureResolution) {
         this.root = root;
         this.bones = bones.getAbsoluteFile();
-        options = "v2:" + revision + ":" + use3dm + ":" + textureResolution;
+        options = "v3:" + revision + ":" + use3dm + ":" + textureResolution;
     }
 
     private final class Hash {
@@ -39,6 +39,11 @@ final class ConversionIndex {
                 if (child.getName().equals("modelswap.txt")) {
                     if (!child.isFile() || !child.canRead() || Files.isSymbolicLink(child.toPath()))
                         throw new IOException("无法验证 MOD 设置");
+                    continue;
+                }
+                if (child.getName().equals(ModTargets.FILE)) {
+                    if (Files.isSymbolicLink(child.toPath()))
+                        throw new IOException("无法验证路径：" + child);
                     continue;
                 }
                 tree(child, content, false, 1);

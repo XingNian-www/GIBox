@@ -605,12 +605,35 @@ public final class ModelConverter {
      * binds vertex streams or of a Resource section go with every section using them. Each group is enumerated on its own
      * with the others at their initial values, so the limit applies per group, not to the whole mod.
      */
-    static List<List<Integer>> groupVars(Ini ini,List<String> names){
+    static List<List<Integer>> groupVars(Ini ini,List<String> names){return groupVars(ini,names,false);}
+    // Only split fixed IB sections whose conditions do nothing except emit literal draws.
+    // Resource selection, command lists and nested guards keep their full dependency groups.
+    private static boolean isolatedRanges(Section section){
+        if(!lower(section.name).startsWith("textureoverride"))return false;
+        boolean guarded=false,ib=false,draw=false;
+        for(String raw:section.lines){
+            String line=lower(raw.trim());
+            if(line.equals("endif")){if(!guarded)return false;guarded=false;continue;}
+            if(line.matches("if\\s+\\$[a-z_][a-z0-9_]*\\s*==\\s*[01]")){
+                if(guarded||!ib)return false;
+                guarded=true;continue;
+            }
+            String[] a=kv(line);if(a==null||a[1].contains("$"))return false;
+            if(a[0].equals("drawindexed")){
+                if(!ib||!a[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*0"))return false;
+                draw=true;
+            }else if(guarded||draw)return false;
+            else if(a[0].equals("ib")){if(ib||!lower(a[1]).startsWith("resource"))return false;ib=true;}
+            else if(!a[0].equals("hash")&&!a[0].equals("match_first_index"))return false;
+        }
+        return draw&&!guarded;
+    }
+    static List<List<Integer>> groupVars(Ini ini,List<String> names,boolean splitRanges){
         int[] up=new int[names.size()];for(int i=0;i<up.length;i++)up[i]=i;
         java.util.function.IntUnaryOperator root=x->{while(up[x]!=x){up[x]=up[up[x]];x=up[x];}return x;};
         java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=names.indexOf(v);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
         Map<String,Set<String>> byHash=new HashMap<>(),resources=new HashMap<>();List<Set<String>> providers=new ArrayList<>();Map<Section,Set<String>> own=new LinkedHashMap<>();
-        for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);join.accept(vs);if(vs.isEmpty())continue;
+        for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);if(!splitRanges||!isolatedRanges(s))join.accept(vs);if(vs.isEmpty())continue;
             String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
             boolean child=false;for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("ib"))child=true;}
             if(!hash.isEmpty()&&!child)byHash.computeIfAbsent(hash,k->new HashSet<>()).addAll(vs);
@@ -625,7 +648,7 @@ public final class ModelConverter {
         for(Map.Entry<Section,Set<String>> e:own.entrySet()){Set<String> both=new HashSet<>(e.getValue());
             for(Set<String> vs:providers)both.addAll(vs);
             for(String l:e.getKey().lines){String low=lower(l);for(Map.Entry<String,Set<String>> r:resources.entrySet())if(low.contains(r.getKey()))both.addAll(r.getValue());}
-            if(!e.getValue().isEmpty()||both.size()>e.getValue().size())join.accept(both);}
+            if(both.size()>e.getValue().size()||!splitRanges||!isolatedRanges(e.getKey()))join.accept(both);}
         Map<Integer,List<Integer>> groups=new LinkedHashMap<>();for(int i=0;i<names.size();i++)groups.computeIfAbsent(root.applyAsInt(i),k->new ArrayList<>()).add(i);
         return new ArrayList<>(groups.values());}
     /**
@@ -2811,7 +2834,7 @@ public final class ModelConverter {
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
         // the variables it depends on.
         List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
-        List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
+        List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars,allowSparse&&condVars.size()>16&&driven==null&&!componentReplay&&ini.geometrySelector==null)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
         boolean sparse=allowSparse&&driven==null&&!componentReplay&&ini.geometrySelector==null&&named.size()==1&&independentDrawSwitches(ini,condVars);
         if(sparse){
             named.clear();
@@ -2824,8 +2847,9 @@ public final class ModelConverter {
         // alone predicts) are merged and checked again; a group too large to enumerate keeps its initial values.
         while(true){
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
-            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr)t*=ini.choices.get(v).size();
-                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
+            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();java.math.BigInteger t=java.math.BigInteger.ONE;
+                for(String v:gr)t=t.multiply(java.math.BigInteger.valueOf(ini.choices.get(v).size()));
+                if(t.compareTo(java.math.BigInteger.valueOf(MAX_ASSIGNMENTS))>0){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(sparse){
@@ -2883,7 +2907,7 @@ public final class ModelConverter {
                 Group gate=new Group(null,"replacement");
                 for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
                 if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
-            catch(Entangled e){if(sparse){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
+            catch(Entangled e){if(sparse||(allowSparse&&condVars.size()>16)){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
                 check(sig[0].startsWith("replace\n"),"初始款式关闭替换，且其关联款式无法分组；不能把关闭状态转换成空模型");
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}
@@ -2914,9 +2938,10 @@ public final class ModelConverter {
             Map<String,Object> manifest=Json.of("format","gibox-model","version",independentLayers?5:2,"name",dest.getName(),"generation",generation,
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
             if(!shown.isEmpty()){
-                List<Object> vars=new ArrayList<>();Map<String,Object> defaults=new LinkedHashMap<>();long product=1;
-                for(String k:var.names){if(!shown.contains(k))continue;List<Integer> values=var.values.get(var.names.indexOf(k));for(int x:values)check(Math.abs(x)<=1000000,"款式变量值过大："+k);vars.add(Json.of("name",k,"values",new ArrayList<Object>(values)));defaults.put(k,ini.vars.get(k));product*=values.size();}
-                check(vars.size()<=16,"款式变量过多");manifest.put("variants",Json.of("vars",vars,"default",defaults));
+                List<Object> vars=new ArrayList<>();Map<String,Object> defaults=new LinkedHashMap<>();java.math.BigInteger product=java.math.BigInteger.ONE;
+                for(String k:var.names){if(!shown.contains(k))continue;List<Integer> values=var.values.get(var.names.indexOf(k));for(int x:values)check(Math.abs(x)<=1000000,"款式变量值过大："+k);vars.add(Json.of("name",k,"values",new ArrayList<Object>(values)));defaults.put(k,ini.vars.get(k));product=product.multiply(java.math.BigInteger.valueOf(values.size()));}
+                check(vars.size()<=ModelManifest.MAX_VARIANT_VARS,"款式变量过多（"+vars.size()+" 个，上限 "+ModelManifest.MAX_VARIANT_VARS+"）");
+                manifest.put("variants",Json.of("vars",vars,"default",defaults));
                 log.append("款式变量：").append(shown).append("，").append(product).append(" 种取值组合（游戏内切换，无需重新转换）\n");}
             // A program that follows the game: every outfit its draws can show is converted, and the logic core picks
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.

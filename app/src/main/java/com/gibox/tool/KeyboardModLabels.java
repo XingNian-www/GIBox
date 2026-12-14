@@ -9,6 +9,7 @@ import java.util.Map;
 
 /** Display names only. Model directories remain the keys for selection and input. */
 final class KeyboardModLabels {
+    private final Map<String,java.util.Set<Integer>> targets = new LinkedHashMap<>();
     private final Map<String,String> titles = new HashMap<>();
     private final Map<String,String> details = new HashMap<>();
     private final Map<String,List<String>> groups = new LinkedHashMap<>();
@@ -16,6 +17,12 @@ final class KeyboardModLabels {
     void add(String name, ModelManifest model, String alias) {
         String detail = KeyboardPanel.shortName(alias == null || alias.trim().isEmpty() ? name : alias.trim());
         String character = characterName(model, name);
+        java.util.Set<Integer> ids = new java.util.LinkedHashSet<>();
+        if (model != null) {
+            ids.addAll(model.avatarTargets);
+            if (model.character() >= 10000000) ids.add(model.character());
+        }
+        targets.put(name, ids);
         String title = character == null ? detail : character;
         details.put(name, detail);
         groups.computeIfAbsent(title, ignored -> new ArrayList<>()).add(name);
@@ -38,10 +45,25 @@ final class KeyboardModLabels {
         }
     }
 
+    // A frame may contain several avatars, effects and UI mods. Never use list order as identity.
+    String match(Control.Status state) {
+        if (!state.loaded) return "";
+        java.util.Set<String> recent = new java.util.LinkedHashSet<>(state.models);
+        recent.add(state.model);
+        recent.retainAll(targets.keySet());
+        if (state.characterId >= 10000000) {
+            List<String> matches = new ArrayList<>();
+            for (String name : targets.keySet()) if (targets.get(name).contains(state.characterId)) matches.add(name);
+            if (matches.size() == 1) return matches.get(0);
+            if (!matches.isEmpty()) recent.retainAll(matches);
+            else recent.removeIf(name -> !targets.get(name).isEmpty());
+        }
+        return recent.size() == 1 ? recent.iterator().next() : "";
+    }
     String title(String id) { return titles.getOrDefault(id, id); }
     String status(String id) {
         if (id.isEmpty()) return "";
-        return details.containsKey(id) ? title(id) + " · " + details.get(id) : "当前 · " + title(id);
+        return details.containsKey(id) ? title(id) + " · " + details.get(id) : "键盘 · " + title(id);
     }
     boolean sameAs(KeyboardModLabels other) {
         return titles.equals(other.titles) && details.equals(other.details);
@@ -51,6 +73,10 @@ final class KeyboardModLabels {
         if (model != null && model.character() != 0) {
             Characters.Avatar found = Characters.byId(model.character());
             return found == null ? null : found.name;
+        }
+        if (model != null && model.avatarTargets.size() == 1) {
+            Characters.Avatar found = Characters.byId(model.avatarTargets.iterator().next());
+            if (found != null) return found.name;
         }
         if (model != null && !model.names.isEmpty()) {
             String resolved = uniqueMatch(model.names, "");

@@ -1128,6 +1128,10 @@ class AppState private constructor(private val context: Context) {
             AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，强制 $force")
             work("重新编译", "正在准备 ${list.size} 个 MOD…", { _ ->
                 val started = System.nanoTime()
+                val prepTextures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
+                val prepLog = StringBuilder()
+                TextureMod.prepareComponents(boneRoot.absoluteFile.parentFile, prepTextures, prepLog)
+                if (prepLog.isNotEmpty()) AppLog.debug(game, "converter", "prepare-components\n" + prepLog.toString().trim())
                 val index = conversionIndex(use3dm, texRes)
                 val failed = ArrayList<String>()
                 val distribution = ArrayList<String>()

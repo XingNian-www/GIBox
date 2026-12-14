@@ -211,6 +211,16 @@ class VirtualKeyboardOverlayService : Service() {
 
     private fun activeMod(): LoadedMod? = loadedMods.getOrNull(activeModIndex)
 
+    private fun selectKeyboard(hint: String) {
+        if (hint.isNotEmpty() && hint != lastHint) preferredMod = null
+        lastHint = hint
+        val pick = preferredMod ?: hint.ifEmpty { activeMod()?.name.orEmpty() }
+        activeModIndex = loadedMods.indexOfFirst { it.name == pick }.coerceAtLeast(0)
+        val name = activeMod()?.name.orEmpty()
+        feedback = if (name.isEmpty() || name == hint) modLabels.status(name) else "手动 · " + modLabels.title(name)
+    }
+
+    private var lastHint = ""
     private var lastSelection: Set<String>? = null
     private val checkSelection = Runnable { if (expanded) reloadModsAsync(true) }
 
@@ -221,8 +231,18 @@ class VirtualKeyboardOverlayService : Service() {
         worker.execute {
             val ctl = Control.load(targetPkg)
             val selected = Control.activeMods(ctl)
+            val status = Control.keyboardStatus(targetPkg)
             if (previous == selected) {
-                mainHandler.post { if (running && expanded && pkg == targetPkg) scheduleSelectionCheck() }
+                mainHandler.post {
+                    if (running && expanded && pkg == targetPkg) {
+                        val hint = modLabels.match(status)
+                        if (hint != lastHint) {
+                            selectKeyboard(hint)
+                            rebuildView()
+                        }
+                        scheduleSelectionCheck()
+                    }
+                }
                 return@execute
             }
             val titles = KeyboardModLabels()
@@ -258,17 +278,14 @@ class VirtualKeyboardOverlayService : Service() {
             }.getOrNull()
             mainHandler.post {
                 if (!running || targetPkg != pkg) return@post
-                val old = activeMod()?.name
                 lastSelection = if (result == null) null else selected
                 loadedMods = result?.first.orEmpty()
                 currentVarsByMod = result?.second ?: HashMap()
                 sessionRawByMod.keys.retainAll(currentVarsByMod.keys)
                 cycleIndicesByMod.keys.retainAll(currentVarsByMod.keys)
                 activeHoldsByMod.keys.retainAll(currentVarsByMod.keys)
-                activeModIndex = loadedMods.indexOfFirst { it.name == preferredMod }.coerceAtLeast(0)
-                preferredMod = activeMod()?.name
-                if (old != preferredMod || !modLabels.sameAs(titles)) feedback = titles.status(preferredMod.orEmpty())
                 modLabels = titles
+                selectKeyboard(titles.match(status))
                 if (expanded) {
                     rebuildView()
                     scheduleSelectionCheck()

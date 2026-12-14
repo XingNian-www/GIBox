@@ -52,6 +52,53 @@ public final class TextureCacheTest {
         check(!Arrays.equals(mips,highCache.decodeMaterial(a,false,1))&&calls.get()==9,"linear flag isolated");
         check(!Arrays.equals(mips,highCache.decodeMaterial(a,true,2))&&calls.get()==10,"color space isolated");
         check(Arrays.equals(highCache.decodeModel(a,true,1),pixels(a))&&calls.get()==11,"model and material decoders isolated");
+        // GPU texture encoding and DDS block packing must also persist across TextureCache instances.
+        AtomicInteger gpuCalls=new AtomicInteger(),packCalls=new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean returnNull=new java.util.concurrent.atomic.AtomicBoolean(false);
+        ModelConverter.TextureDecoder gpuRaw=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] data)throws Exception{return raw.decode(data);}
+            @Override public byte[] packDdsBlocks(byte[] data){
+                packCalls.incrementAndGet();
+                if(returnNull.get())return null;
+                ByteBuffer out=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(4).putInt(4).putInt(1).putInt(0).putInt(9);
+                for(int i=0;i<16;i++)out.put((byte)(data[127]+i));
+                return out.array();
+            }
+            @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                              boolean flip,boolean circle,float aspect,int fit){
+                gpuCalls.incrementAndGet();
+                if(returnNull.get())return null;
+                ByteBuffer out=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(4).putInt(4).putInt(1).putInt(color).putInt(9);
+                out.put((byte)(dds?1:0)).put((byte)(linear?1:0)).put((byte)role).put((byte)(flip?1:0))
+                   .put((byte)(circle?1:0)).put((byte)fit).putShort((short)Float.floatToIntBits(aspect))
+                   .putLong(data[127]);
+                return out.array();
+            }
+        };
+        File gpuDir=new File(root,"gpu-cache");
+        TextureCache gpuCache=new TextureCache(gpuDir,gpuRaw,false);
+        byte[] encoded=gpuCache.encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,0f,-1);
+        check(encoded!=null&&gpuCalls.get()==1,"initial GPU encode");
+        check(Arrays.equals(new TextureCache(gpuDir,gpuRaw,false).encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,-0.0f,-1),encoded)&&gpuCalls.get()==1,"persistent GPU hit");
+        check(!Arrays.equals(gpuCache.encodeGpu(a,true,true,2,GpuTextures.COLOR,false,false,0f,-1),encoded)&&gpuCalls.get()==2,"GPU linear flag isolated");
+        check(!Arrays.equals(gpuCache.encodeGpu(a,true,false,2,GpuTextures.NORMAL,false,false,0f,-1),encoded)&&gpuCalls.get()==3,"GPU role isolated");
+        new TextureCache(gpuDir,gpuRaw,true).encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,0f,-1);
+        check(gpuCalls.get()==4,"force bypasses GPU cache reads");
+        File[] gpuFiles=gpuDir.listFiles((p,n)->n.endsWith(".gpu"));
+        check(gpuFiles!=null&&gpuFiles.length>=1,"gpu cache files created");
+        for(File f:gpuFiles){byte[] bad=Files.readAllBytes(f.toPath());bad[bad.length-1]^=1;Files.write(f.toPath(),bad);}
+        check(Arrays.equals(gpuCache.encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,0f,-1),encoded)&&gpuCalls.get()==5,"corrupted GPU cache rejected");
+        byte[] packed=gpuCache.packDdsBlocks(a);
+        check(packed!=null&&packCalls.get()==1,"initial packDdsBlocks");
+        check(Arrays.equals(new TextureCache(gpuDir,gpuRaw,false).packDdsBlocks(a),packed)&&packCalls.get()==1,"persistent packDdsBlocks hit");
+        returnNull.set(true);
+        check(gpuCache.encodeGpu(b,true,false,2,GpuTextures.COLOR,false,false,0f,-1)==null&&gpuCalls.get()==6,"null GPU encode not cached");
+        check(gpuCache.packDdsBlocks(b)==null&&packCalls.get()==2,"null packDdsBlocks not cached");
+        returnNull.set(false);
+        check(gpuCache.encodeGpu(b,true,false,2,GpuTextures.COLOR,false,false,0f,-1)!=null&&gpuCalls.get()==7,"subsequent GPU encode succeeds after null");
+        check(gpuCache.packDdsBlocks(b)!=null&&packCalls.get()==3,"subsequent packDdsBlocks succeeds after null");
         File fa=new File(root,"a.dds"),fb=new File(root,"b.dds"),fc=new File(root,"huge.dds");
         Files.write(fa.toPath(),a);Files.write(fb.toPath(),b);Files.write(fc.toPath(),dds(3,8192));
         ModelConverter.TextureJob j1=new ModelConverter.TextureJob(fa,true,1024,false);

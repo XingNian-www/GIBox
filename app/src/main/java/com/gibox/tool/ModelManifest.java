@@ -13,6 +13,7 @@ import java.util.Map;
  * character ID the runtime found for a model converted by name.
  */
 public final class ModelManifest {
+    static final int MAX_VARIANT_VARS = 64; // model::maxVars, independent of the per-group enumeration budget
     public int id;
     /** Character ID found in game for a model converted by name (learned.json), else 0. */
     public int learnedId;
@@ -92,13 +93,15 @@ public final class ModelManifest {
     }
     public static boolean exists(File dir) { return new File(dir,BUNDLE).isFile() || new File(dir, "model.json").isFile() || TextureMod.is(dir) || LoadingImages.is(dir) || LoadingImages.Profile.is(dir); }
 
+    // Vulkan resource-only bundles have id=0; their LOD routes still identify avatar targets.
+    final java.util.Set<Integer> avatarTargets = new java.util.LinkedHashSet<>();
     public boolean vulkanConversion;
     public static ModelManifest read(File dir) throws Exception {
         if(new File(dir,BUNDLE).isFile()){
             List<File> parts=bundleParts(dir);
             ModelManifest result=read(parts.get(0));
             result.name=dir.getName();result.id=0;
-            for(int i=1;i<parts.size();i++)read(parts.get(i)); // Check every conversion before offering it in the App.
+            for(int i=1;i<parts.size();i++)result.avatarTargets.addAll(read(parts.get(i)).avatarTargets);
             return result;
         }
         if (LoadingImages.is(dir)) return LoadingImages.summary(dir);
@@ -113,6 +116,13 @@ public final class ModelManifest {
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
         Map<String, Object> c = Json.obj(m.get("character"), "character");
         r.id = (int) Json.integer(c.get("id"), "character.id", 0, 10001999); Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
+        if (r.id >= 10000000) r.avatarTargets.add(r.id);
+        if (c.get("lodTargets") instanceof List) for (Object target : (List<?>) c.get("lodTargets")) {
+            if (!(target instanceof Map)) continue;
+            Object id = ((Map<?,?>) target).get("id");
+            if (id instanceof Number && ((Number)id).longValue() >= 10000000 && ((Number)id).longValue() <= 10001999)
+                r.avatarTargets.add(((Number)id).intValue());
+        }
         if (Characters.isScene(r.id) && !Boolean.TRUE.equals(c.get("gpuScene")) && SceneModels.otherTargets(Json.arr(c.get("targets"), "character.targets", 1, 64))) r.id=Characters.LOADING;
         if (c.get("names") != null) for (Object n : Json.arr(c.get("names"), "character.names", 0, 16)) { String s = Json.str(n, "character.names", 40); Json.check(s.matches("[a-z0-9]{3,40}"), "角色名格式：" + s); r.names.add(s); }
         Json.check(r.id != 0 || !r.names.isEmpty() || Boolean.TRUE.equals(c.get("resourceOnly")), "模型没有角色 ID 也没有角色名");
@@ -121,7 +131,7 @@ public final class ModelManifest {
         Object v = m.get("variants");
         if (v != null) {
             Map<String, Object> vo = Json.obj(v, "variants");
-            for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
+            for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, MAX_VARIANT_VARS)) {
                 Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
                 List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             }
@@ -143,7 +153,7 @@ public final class ModelManifest {
         if (gate != null) {
             Json.check(version >= 3, "replaceWhen 需要模型格式版本 3");
             Map<String, Object> g = Json.obj(gate, "replaceWhen");
-            for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, 16)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
+            for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, MAX_VARIANT_VARS)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
             for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, 4096)) {
                 List<Integer> row = new ArrayList<>(); List<?> a = Json.arr(x, "replaceWhen.allow", r.replaceVars.size(), r.replaceVars.size());
                 for (int i = 0; i < a.size(); i++) { int value = (int) Json.integer(a.get(i), "replaceWhen.allow", -1000000, 1000000); Json.check(r.vars.get(r.replaceVars.get(i)).contains(value), "replaceWhen 取值不在可选值里：" + r.replaceVars.get(i)); row.add(value); }
@@ -249,7 +259,7 @@ public final class ModelManifest {
         r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", 0, 10001999);
         Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
         Map<String, Object> vo = Json.obj(m.get("variants"), "variants"); Map<String, Object> d = Json.obj(vo.get("default"), "variants.default");
-        for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
+        for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, MAX_VARIANT_VARS)) {
             Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
             List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             int v = (int) Json.integer(d.get(n), "variants.default." + n, -1000000, 1000000); Json.check(values.contains(v), "默认值不在可选值里：" + n); r.defaults.put(n, v);

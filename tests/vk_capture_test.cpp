@@ -256,6 +256,13 @@ int main(){
   texture("_LightMap",6,0,0);
   roles=slots();assert(roles[0]->binding==3&&!roles[1]&&roles[2]->binding==2&&!roles[3]);
  }
+ {Tracker probe;probe.hotReload=true;probe.probeOnly=true;probe.setDrawHashes({hs[1].value});
+  probe.created(1,512,0x40);probe.created(2,32,0x1);probe.bound(1,10,0);probe.bound(2,9,0);probe.mapped(9,0,32,staging);
+  for(unsigned i=0;i<16;i++){Copy other{0,i*16,6};probe.copied(2,1,&other,1);}
+  Copy target{8,256,12};probe.copied(2,1,&target,1);probe.indexBound(1,256,11,0);
+  probe.drawIndexed(11,3,1,0,0,0);auto hits=probe.takeDraws();assert(hits.size()==1&&hits[0].uploadOffset==256);
+  Copy replaced{0,256,6};probe.copied(2,1,&replaced,1);probe.drawIndexed(11,3,1,1,0,0);assert(probe.takeDraws().empty());
+ }
  {Tracker probe;probe.allForms=false;probe.probeOnly=true;probe.setDrawHashes({hs[1].value});
   probe.created(1,64,0x40);probe.created(2,32,0x1);probe.bound(1,10,0);probe.bound(2,9,0);probe.mapped(9,0,32,staging);
   Copy upload{8,16,12};probe.copied(2,1,&upload,1);

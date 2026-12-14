@@ -22,7 +22,8 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     private final File dir;
     private final ModelConverter.TextureDecoder decoder;
     private final boolean force;
-    private final AtomicLong hits = new AtomicLong(), misses = new AtomicLong(), nanos = new AtomicLong();
+    private final AtomicLong hits = new AtomicLong(), misses = new AtomicLong();
+    private final AtomicLong gpuHits = new AtomicLong(), gpuMisses = new AtomicLong(), nanos = new AtomicLong();
 
     public TextureCache(File cacheDir, ModelConverter.TextureDecoder decoder, boolean force) {
         this.dir = cacheDir;
@@ -31,7 +32,9 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     }
 
     public String stats() {
-        return "贴图缓存命中 " + hits.get() + "，实际解码 " + misses.get() + "，解码线程累计 " + nanos.get()/1000000 + " ms";
+        return "贴图缓存命中 " + hits.get() + "，实际解码 " + misses.get()
+            + "，GPU 缓存命中 " + gpuHits.get() + "，GPU 编码 " + gpuMisses.get()
+            + "，解码/编码线程累计 " + nanos.get()/1000000 + " ms";
     }
 
     private static MessageDigest sha() {
@@ -39,11 +42,11 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
         catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }
 
-    private static String fileName(byte[] key) {
+    private static String fileName(byte[] key, String suffix) {
         String hex = "0123456789abcdef";
-        StringBuilder name = new StringBuilder(69);
+        StringBuilder name = new StringBuilder(64 + suffix.length());
         for (byte b : key) name.append(hex.charAt((b & 255) >>> 4)).append(hex.charAt(b & 15));
-        return name.append(".rgba").toString();
+        return name.append(suffix).toString();
     }
 
     @Override public int modelTextureLimit() { return decoder.modelTextureLimit(); }
@@ -56,19 +59,47 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     @Override public byte[] decodeMaterial(byte[] image,boolean linear,int color) throws Exception {
         return cached(image,3,modelTextureLimit(),linear,color);
     }
-    @Override public byte[] packDdsBlocks(byte[] image) throws Exception { return decoder.packDdsBlocks(image); }
+    @Override public byte[] packDdsBlocks(byte[] image) throws Exception {
+        MessageDigest digest = sha();
+        digest.update(ByteBuffer.allocate(8).putInt(VERSION).putInt(5).array());
+        byte[] key = digest.digest(image);
+        return cachedGpu(key, () -> decoder.packDdsBlocks(image));
+    }
     @Override public byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) throws Exception {
-        return decoder.encodeGpu(image,dds,linear,color,role,flip,circle,aspect,fit);
+        MessageDigest digest = sha();
+        float normalizedAspect = aspect == 0.0f ? 0.0f : aspect;
+        digest.update(ByteBuffer.allocate(40)
+            .putInt(VERSION).putInt(4).putInt(dds ? 1 : 0).putInt(linear ? 1 : 0)
+            .putInt(color).putInt(role).putInt(flip ? 1 : 0).putInt(circle ? 1 : 0)
+            .putInt(Float.floatToIntBits(normalizedAspect)).putInt(fit).array());
+        byte[] key = digest.digest(image);
+        return cachedGpu(key, () -> decoder.encodeGpu(image, dds, linear, color, role, flip, circle, aspect, fit));
+    }
+    @FunctionalInterface private interface Producer { byte[] get() throws Exception; }
+    private byte[] cachedGpu(byte[] key, Producer producer) throws Exception {
+        File entry = new File(dir, fileName(key, ".gpu"));
+        synchronized (LOCKS[key[0] & (LOCKS.length - 1)]) {
+            if (!force) {
+                byte[] cached = load(entry, key, true);
+                if (cached != null) { gpuHits.incrementAndGet(); return cached; }
+            }
+            long start = System.nanoTime();
+            byte[] raw = producer.get();
+            nanos.addAndGet(System.nanoTime() - start);
+            gpuMisses.incrementAndGet();
+            if (raw != null && raw.length <= MAX_ENTRY && GpuTextures.validPayload(raw)) store(entry, key, raw);
+            return raw;
+        }
     }
     private byte[] cached(byte[] image,int kind,int maxSide,boolean linear,int color) throws Exception {
         MessageDigest digest = sha();
         digest.update(ByteBuffer.allocate(20).putInt(VERSION).putInt(kind).putInt(maxSide).putInt(linear?1:0).putInt(color).array());
         byte[] key = digest.digest(image);
-        File entry = new File(dir, fileName(key));
+        File entry = new File(dir, fileName(key, ".rgba"));
         // Coalesce duplicate inputs across filenames without serializing unrelated images.
         synchronized (LOCKS[key[0] & (LOCKS.length - 1)]) {
             if (!force) {
-                byte[] cached = load(entry, key);
+                byte[] cached = load(entry, key, false);
                 if (cached != null) { hits.incrementAndGet(); return cached; }
             }
             long start = System.nanoTime();
@@ -103,16 +134,18 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
         return digest.digest(raw);
     }
 
-    private static byte[] load(File file, byte[] key) {
+    private static byte[] load(File file, byte[] key, boolean gpu) {
         try {
             long length = file.length() - 32;
-            if (length < 12 || length > MAX_ENTRY) return null;
+            long minLength = gpu ? 20 : 12;
+            if (length < minLength || length > MAX_ENTRY) return null;
             try (DataInputStream in = new DataInputStream(new FileInputStream(file))) {
                 byte[] expected = new byte[32];
                 in.readFully(expected);
                 byte[] raw = new byte[(int)length];
                 in.readFully(raw);
-                if (in.read() != -1 || !valid(raw) || !MessageDigest.isEqual(expected, checksum(key, raw))) return null;
+                boolean ok = gpu ? GpuTextures.validPayload(raw) : valid(raw);
+                if (in.read() != -1 || !ok || !MessageDigest.isEqual(expected, checksum(key, raw))) return null;
                 file.setLastModified(System.currentTimeMillis());
                 return raw;
             }
@@ -142,7 +175,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     }
 
     private static void trim(File dir, long incoming) throws IOException {
-        File[] files = dir.listFiles((parent, name) -> name.endsWith(".rgba"));
+        File[] files = dir.listFiles((parent, name) -> name.endsWith(".rgba") || name.endsWith(".gpu"));
         if (files == null) throw new IOException("cache unavailable");
         long total = incoming;
         for (File file : files) total += file.length();

@@ -157,7 +157,15 @@ final class GpuTextures {
         return "linear".equals(value)?1:"srgb".equals(value)?2:0;
     }
 
-    private static long bytes(int w,int h,int mips,int format) {
+    static boolean validPayload(byte[] result) {
+        if(result==null||result.length<20)return false;
+        ByteBuffer head=ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN);
+        int w=head.getInt(),h=head.getInt(),mips=head.getInt(),color=head.getInt(),format=head.getInt();
+        return w>0&&h>0&&w<=8192&&h<=8192&&mips>0&&mips<=32-Integer.numberOfLeadingZeros(Math.max(w,h))&&
+               color>=0&&color<=2&&format>=0&&format<=10&&result.length==20+bytes(w,h,mips,format);
+    }
+
+    static long bytes(int w,int h,int mips,int format) {
         int side=format==10?6:4;
         long result=0;
         for(int i=0;i<mips;i++,w=Math.max(1,w/2),h=Math.max(1,h/2)){

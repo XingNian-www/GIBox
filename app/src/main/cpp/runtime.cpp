@@ -700,12 +700,22 @@ struct Runtime::Impl {
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
    }
-   for(const auto& p:capture.drawStats()){targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
+   const auto probeStats=capture.drawStats();
+   for(const auto& p:probeStats){targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
    log("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
     " 次，Vulkan 设备创建 "+std::to_string(capture.deviceCreates.load(std::memory_order_relaxed))+
     " 次，队列提交 "+std::to_string(capture.queueSubmits.load(std::memory_order_relaxed))+
     " 次，索引上传 "+std::to_string(stats.uploads)+" 次，哈希命中 "+std::to_string(stats.drawProbeUploads)+" 次，vkCmdDrawIndexed "+std::to_string(stats.indexedDraws)+" 次；"+targets);
    if(capture.allSkins){std::shared_lock<std::shared_mutex> lock(capture.registryMutex);auto upload=capture.textureUpload.load(std::memory_order_relaxed);
+    std::map<std::string,std::string> routes;
+    for(const auto& p:probeStats){
+     const auto rules=capture.iniSkinRules.find(p.hash);if(rules==capture.iniSkinRules.end())continue;
+     std::set<std::string> names;
+     for(const auto& rule:rules->second)if(rule.profile<capture.skinMods.size())names.insert(capture.skinMods[rule.profile]);
+     for(const auto& name:names)routes[name]+=" "+hex8(p.hash)+":"+std::to_string(p.uploads)+"/"+std::to_string(p.draws);
+    }
+    for(const auto& row:routes)log("vulkan-skin-ib",row.first+" 索引上传/绘制样本"+row.second);
+    log("vulkan-index-health","copies="+std::to_string(stats.copies)+" mapped="+std::to_string(stats.mappedBinds)+" refresh="+std::to_string(stats.indexRefresh)+" inner="+std::to_string(stats.indexOffset)+" trimmed="+std::to_string(stats.indexTrim)+" unmapped="+std::to_string(stats.notMapped)+" oversized="+std::to_string(stats.tooLarge)+" invalid="+std::to_string(stats.outOfRange)+" dropped="+std::to_string(stats.dropped));
     for(const auto& miss:capture.takeSkinLayouts())if(miss.profile<capture.skinMods.size())
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){

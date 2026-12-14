@@ -41,6 +41,16 @@ public final class ConverterTest {
    ModelConverter.convert(switches,bones,out,10000107,"",true,dds->rgba,trace);
    ok(trace.toString().contains("共 13 次求值")&&ModelManifest.read(out).vars.size()==12,"sparse switches: "+trace);
    ok(Fixtures.draws(out,0,all).size()==13,"all independent draws available");
+   ByteBuffer wideIx=b(23*12);for(int i=0;i<23;i++)wideIx.putInt(0).putInt(1).putInt(2);put(switches,"Index.buf",wideIx.array());
+   for(int i=12;i<22;i++){
+    defs.append("global persist $v"+i+" = 0\n");all.put("$v"+i,1);
+    draw.append("if $v"+i+" == 1\ndrawindexed = 3, "+(3*i+3)+", 0\nendif\n");
+   }
+   String wide=defs+ini.substring(ini.indexOf("[TextureOverridePosition]"),ini.indexOf("if $variant")).replace("ps-t0 = ResourceDiffuse\n","")+draw+ini.substring(ini.indexOf("[ResourcePosition]"));
+   put(switches,"mod.ini",wide);File many=new File(root,"wide");
+   ModelConverter.convert(switches,bones,many,10000107,"",true,dds->rgba,new StringBuilder());
+   ok(ModelManifest.read(many).vars.size()==22&&Variants.read(many).defaults.size()==22,"wide manifest lost variables");
+   ok(Fixtures.draws(many,0,all).size()==23&&Fixtures.draws(many,0,ModelManifest.read(many).defaults).size()==1,"wide independent switches");
    put(switches,"mod.ini",config.replace("if $v0 == 1","if $v0 == 1\nps-t0 = ResourceDiffuse"));
    ok(!ModelConverter.independentDrawSwitches(new ModelConverter.Ini(switches,null),new ArrayList<>(all.keySet())),"conditional bindings require full analysis");
   }

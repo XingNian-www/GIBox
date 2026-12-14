@@ -103,7 +103,7 @@ final class InGameKeyboard {
     private final KeyboardPanel.State panel = new KeyboardPanel.State();
     private final KeyboardSurface.Opacity opacity = new KeyboardSurface.Opacity();
     private String feedback = "点击按键切换款式 · 拖动左上角移动键盘";
-    private String preferredMod = "";
+    private String preferredMod = "", lastHint = "";
     private int activeModIndex;
 
     private KeyboardModLabels modLabels = new KeyboardModLabels();
@@ -262,8 +262,7 @@ final class InGameKeyboard {
                     labels.finish();
                     String hintModel = "";
                     try {
-                        Control.Status st = Control.status(targetPkg);
-                        if (st.loaded && st.model != null && !st.model.isEmpty()) hintModel = st.model;
+                        hintModel = labels.match(Control.keyboardStatus(targetPkg));
                     } catch (Throwable ignored) {}
                     final String activeHint = hintModel;
                     main.post(new Runnable() {
@@ -278,14 +277,17 @@ final class InGameKeyboard {
                             sessionRawByMod.keySet().retainAll(varsMap.keySet());
                             cycleIndicesByMod.keySet().retainAll(varsMap.keySet());
                             activeHoldsByMod.keySet().retainAll(varsMap.keySet());
+                            if (!activeHint.isEmpty() && !lastHint.equals(activeHint)) preferredMod = "";
+                            changed |= !lastHint.equals(activeHint);
+                            lastHint = activeHint;
                             if (!varsMap.containsKey(preferredMod)) preferredMod = "";
-                            String pick = preferredMod.isEmpty() ? activeHint : preferredMod;
+                            String pick = !preferredMod.isEmpty() ? preferredMod : activeHint.isEmpty() ? previous : activeHint;
                             activeModIndex = 0;
                             for (int i = 0; i < loadedMods.size(); i++) {
                                 if (loadedMods.get(i).name.equals(pick)) { activeModIndex = i; break; }
                             }
                             String next = activeMod() == null ? "" : activeMod().name;
-                            if (changed || !previous.equals(next)) feedback = modLabels.status(next);
+                            if (changed || !previous.equals(next)) feedback = next.isEmpty() ? "" : next.equals(activeHint) ? modLabels.status(next) : "手动 · " + modLabels.title(next);
                             if (reloadModels || changed || !previous.equals(next)) rebuildView();
                         }
                     });
