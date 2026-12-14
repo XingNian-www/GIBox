@@ -63,7 +63,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
         MessageDigest digest = sha();
         digest.update(ByteBuffer.allocate(8).putInt(VERSION).putInt(5).array());
         byte[] key = digest.digest(image);
-        return cachedGpu(key, () -> decoder.packDdsBlocks(image));
+        return cachedGpu(key, false, () -> decoder.packDdsBlocks(image));
     }
     @Override public byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) throws Exception {
         MessageDigest digest = sha();
@@ -73,21 +73,38 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             .putInt(color).putInt(role).putInt(flip ? 1 : 0).putInt(circle ? 1 : 0)
             .putInt(Float.floatToIntBits(normalizedAspect)).putInt(fit).array());
         byte[] key = digest.digest(image);
-        return cachedGpu(key, () -> decoder.encodeGpu(image, dds, linear, color, role, flip, circle, aspect, fit));
+        // Model mip-chain inputs (16-byte header) discard format==0 uncompressed RGBA fallbacks;
+        // cache a compact 20-byte sentinel instead of writing 20+ MiB of redundant RGBA to disk.
+        boolean modelFallbackSentinel = !dds && !flip && !circle && normalizedAspect == 0.0f && fit < 0 && image.length >= 16;
+        if (modelFallbackSentinel) {
+            ByteBuffer head = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN);
+            int w = head.getInt(0), h = head.getInt(4);
+            if (w > 0 && h > 0 && image.length == 8 + 4L * w * h) modelFallbackSentinel = false;
+        }
+        return cachedGpu(key, modelFallbackSentinel, () -> decoder.encodeGpu(image, dds, linear, color, role, flip, circle, aspect, fit));
     }
     @FunctionalInterface private interface Producer { byte[] get() throws Exception; }
-    private byte[] cachedGpu(byte[] key, Producer producer) throws Exception {
+    private byte[] cachedGpu(byte[] key, boolean fallbackSentinel, Producer producer) throws Exception {
         File entry = new File(dir, fileName(key, ".gpu"));
         synchronized (LOCKS[key[0] & (LOCKS.length - 1)]) {
             if (!force) {
                 byte[] cached = load(entry, key, true);
-                if (cached != null) { gpuHits.incrementAndGet(); return cached; }
+                if (cached != null) {
+                    gpuHits.incrementAndGet();
+                    return cached.length == 20 && ByteBuffer.wrap(cached).order(ByteOrder.LITTLE_ENDIAN).getInt(16) == 0 ? null : cached;
+                }
             }
             long start = System.nanoTime();
             byte[] raw = producer.get();
             nanos.addAndGet(System.nanoTime() - start);
             gpuMisses.incrementAndGet();
-            if (raw != null && raw.length <= MAX_ENTRY && GpuTextures.validPayload(raw)) store(entry, key, raw);
+            if (raw != null && raw.length <= MAX_ENTRY && GpuTextures.validPayload(raw)) {
+                if (fallbackSentinel && ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).getInt(16) == 0) {
+                    store(entry, key, Arrays.copyOf(raw, 20));
+                    return null;
+                }
+                store(entry, key, raw);
+            }
             return raw;
         }
     }
@@ -144,7 +161,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
                 in.readFully(expected);
                 byte[] raw = new byte[(int)length];
                 in.readFully(raw);
-                boolean ok = gpu ? GpuTextures.validPayload(raw) : valid(raw);
+                boolean ok = gpu ? (GpuTextures.validPayload(raw) || (raw.length == 20 && ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).getInt(16) == 0)) : valid(raw);
                 if (in.read() != -1 || !ok || !MessageDigest.isEqual(expected, checksum(key, raw))) return null;
                 file.setLastModified(System.currentTimeMillis());
                 return raw;

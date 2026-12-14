@@ -99,6 +99,24 @@ public final class TextureCacheTest {
         returnNull.set(false);
         check(gpuCache.encodeGpu(b,true,false,2,GpuTextures.COLOR,false,false,0f,-1)!=null&&gpuCalls.get()==7,"subsequent GPU encode succeeds after null");
         check(gpuCache.packDdsBlocks(b)!=null&&packCalls.get()==3,"subsequent packDdsBlocks succeeds after null");
+        // Model mip-chain input returning format==0 (uncompressed RGBA fallback) must cache a 20-byte sentinel, not full RGBA.
+        AtomicInteger fallbackCalls=new AtomicInteger();
+        ModelConverter.TextureDecoder fallbackRaw=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] data)throws Exception{return raw.decode(data);}
+            @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                              boolean flip,boolean circle,float aspect,int fit){
+                fallbackCalls.incrementAndGet();
+                return ByteBuffer.allocate(20+64).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(4).putInt(4).putInt(1).putInt(color).putInt(0).array();
+            }
+        };
+        File fbDir=new File(root,"fb-cache");
+        byte[] mipInput=ByteBuffer.allocate(16+64).order(ByteOrder.LITTLE_ENDIAN).putInt(4).putInt(4).putInt(1).putInt(2).array();
+        TextureCache fbCache=new TextureCache(fbDir,fallbackRaw,false);
+        check(fbCache.encodeGpu(mipInput,false,false,2,GpuTextures.COLOR,false,false,0f,-1)==null&&fallbackCalls.get()==1,"format==0 fallback returns null");
+        check(new TextureCache(fbDir,fallbackRaw,false).encodeGpu(mipInput,false,false,2,GpuTextures.COLOR,false,false,0f,-1)==null&&fallbackCalls.get()==1,"format==0 sentinel hit avoids re-encoding");
+        File[] fbFiles=fbDir.listFiles((p,n)->n.endsWith(".gpu"));
+        check(fbFiles!=null&&fbFiles.length==1&&fbFiles[0].length()==52,"sentinel file is 32B checksum + 20B header");
         File fa=new File(root,"a.dds"),fb=new File(root,"b.dds"),fc=new File(root,"huge.dds");
         Files.write(fa.toPath(),a);Files.write(fb.toPath(),b);Files.write(fc.toPath(),dds(3,8192));
         ModelConverter.TextureJob j1=new ModelConverter.TextureJob(fa,true,1024,false);

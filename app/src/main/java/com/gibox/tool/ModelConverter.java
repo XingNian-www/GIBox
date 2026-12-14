@@ -157,14 +157,15 @@ public final class ModelConverter {
         Set<Integer> unmatched(Section s){Set<Integer> out=new HashSet<>();Deque<List<Integer>> open=new ArrayDeque<>();
             for(int i=0;i<s.lines.size();i++){String a=lower(s.lines.get(i));
                 if(a.startsWith("if ")){List<Integer> f=new ArrayList<>();f.add(i);open.push(f);}
-                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.equals("else")){if(open.isEmpty())out.add(i);else open.peek().add(i);}
+                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif ")||a.equals("else")){if(open.isEmpty())out.add(i);else open.peek().add(i);}
                 else if(a.equals("endif")){if(open.isEmpty())out.add(i);else open.pop();}}
             for(List<Integer> f:open)out.addAll(f);
             if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对：与 3DMigoto 一样，多余的 endif / else 忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
             return out;}
-        List<String> active(Section s,Map<String,Integer> v){
+        static final class IndexedLine {final int index;final String text;IndexedLine(int i,String t){index=i;text=t;}}
+        List<IndexedLine> activeIndexed(Section s,Map<String,Integer> v){
             class Branch {boolean parent,taken,enabled,otherwise;Branch(boolean p,boolean e){parent=p;enabled=p&&e;taken=e;} }
-            Deque<Branch> stack=new ArrayDeque<>();List<String> out=new ArrayList<>();boolean on=true;Set<Integer> skip=unmatched(s);
+            Deque<Branch> stack=new ArrayDeque<>();List<IndexedLine> out=new ArrayList<>();boolean on=true;Set<Integer> skip=unmatched(s);
             for(int i=0;i<s.lines.size();i++){String l=s.lines.get(i),a=lower(l);
                 if(skip.contains(i))continue;
                 if(a.startsWith("if ")){boolean yes;try{yes=new Expr(l.substring(3),v).eval()!=0;}
@@ -172,18 +173,22 @@ public final class ModelConverter {
                     // whole block only sets variables, nothing the converter reads depends on it: the block is left out.
                     catch(IllegalArgumentException ex){int end=onlyAssigns(s.lines,i);if(end<0)throw ex;i=end;continue;}
                     Branch b=new Branch(on,yes);stack.push(b);on=b.enabled;}
-                else if(a.startsWith("else if ")||a.startsWith("elseif ")){check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");boolean yes=new Expr(l.substring(a.startsWith("else if ")?8:7),v).eval()!=0;b.enabled=b.parent&&!b.taken&&yes;b.taken|=yes;on=b.enabled;}
+                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif ")){check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");int cut=a.startsWith("else if ")?8:a.startsWith("elseif ")?7:5;boolean yes=new Expr(l.substring(cut),v).eval()!=0;b.enabled=b.parent&&!b.taken&&yes;b.taken|=yes;on=b.enabled;}
                 else if(a.equals("else")){check(!stack.isEmpty(),"else 缺少 if");Branch b=stack.peek();check(!b.otherwise,"重复 else");b.otherwise=true;b.enabled=b.parent&&!b.taken;b.taken=true;on=b.enabled;}
                 else if(a.equals("endif")){check(!stack.isEmpty(),"endif 缺少 if");stack.pop();on=stack.isEmpty()||stack.peek().enabled;}
-                else if(on)out.add(l);
+                else if(on)out.add(new IndexedLine(i,l));
             }check(stack.isEmpty(),"if 未结束："+s.name);return out;
+        }
+        List<String> active(Section s,Map<String,Integer> v){
+            List<IndexedLine> indexed=activeIndexed(s,v);List<String> out=new ArrayList<>(indexed.size());
+            for(IndexedLine il:indexed)out.add(il.text);return out;
         }
         /** The endif of the if at line i when every line of its block sets a variable or is an if / else / endif of
          *  the same kind; -1 otherwise. */
         static int onlyAssigns(List<String> lines,int i){int depth=0;
             for(int k=i;k<lines.size();k++){String a=lower(lines.get(k)).trim();
                 if(a.startsWith("if ")){depth++;continue;}if(a.equals("endif")){if(--depth==0)return k;continue;}
-                if(a.equals("else")||a.startsWith("else if ")||a.startsWith("elseif "))continue;
+                if(a.equals("else")||a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif "))continue;
                 if(!a.replaceFirst("^(pre|post)\\s+","").startsWith("$"))return -1;}
             return -1;}
         List<Map<String,Integer>> variants(boolean all){List<Map<String,Integer>> o=new ArrayList<>();o.add(new LinkedHashMap<>(vars));if(!all)return o;
@@ -210,10 +215,10 @@ public final class ModelConverter {
             while(p<s.length()&&Character.isDigit(s.charAt(p)))p++;check(p>start,"不支持的表达式："+s);return Long.parseLong(s.substring(start,p));}
     }
     static final class Resource {
-        File file;int stride;String format;int colorSpace;
+        File file;int stride;String format;int colorSpace;String soBlend;
         Resource(File f,int s,String t){file=f;stride=s;format=t;}
     }
-    static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;
+    static final class Draw {String part,hash="",issuer="",site="";Map<String,String> bindings;int count,start,base;
         Map<String,Object> layerFields;
         Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
     static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
@@ -293,32 +298,36 @@ public final class ModelConverter {
             if(unbound(value)){
                 if(!unbound(previous)){int kind=streamKind(resource(rs,previous));if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
             }else{
-                int kind=streamKind(resource(rs,value));
+                Resource res=resource(rs,value);
+                int kind=streamKind(res);
                 // One physical slot can carry different logical data in separate stages.
                 if(kind>=0)bindings.put(streamKey(kind),value);
+                if(res.soBlend!=null)bindings.put(streamKey(1),res.soBlend);
             }
         }
         bindings.put(key,value);
     }
     /** A drawindexed argument: a number or an expression of the variables, as 3DMigoto takes them. */
     private static int drawArgument(String text,Map<String,Integer> vars){long n=new Expr(text.trim(),vars).eval();check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);return (int)n;}
-    private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
+    private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,String sitePrefix,int depth){
         check(depth<16,"CommandList 递归过深");
-        List<String> lines=ini.active(s,vars);
+        String secKey=lower(s.name);
+        List<Ini.IndexedLine> lines=ini.activeIndexed(s,vars);
         if(customShaderName(s.name)){
-            List<String> ordered=new ArrayList<>(lines.size()),post=new ArrayList<>();
-            for(String line:lines){
-                if(lower(line).startsWith("post "))post.add(line.substring(5).trim());
-                else ordered.add(lower(line).startsWith("pre ")?line.substring(4).trim():line);
+            List<Ini.IndexedLine> ordered=new ArrayList<>(lines.size()),post=new ArrayList<>();
+            for(Ini.IndexedLine il:lines){
+                String line=il.text;
+                if(lower(line).startsWith("post "))post.add(new Ini.IndexedLine(il.index,line.substring(5).trim()));
+                else ordered.add(new Ini.IndexedLine(il.index,lower(line).startsWith("pre ")?line.substring(4).trim():line));
             }
             ordered.addAll(post);lines=ordered;
         }
-        for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
+        for(Ini.IndexedLine il:lines){String l=il.text;String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
             else if(k.startsWith("resource\\gimi\\"))namedMaterialRef(bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
             else if(texFxArgument(k)){int n=drawArgument(v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
-            else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
-                else if(texFxComponent(v)){componentDraw(bindings,draws,part);}}
+            else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,sitePrefix+">"+secKey+":"+il.index,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
+                else if(texFxComponent(v)){int before=draws.size();componentDraw(bindings,draws,part);if(draws.size()>before)draws.get(draws.size()-1).site=sitePrefix+"|"+secKey+":"+il.index;}}
             else if(k.equals("drawindexed")||k.equals("drawindexedinstanced")){
                 boolean instanced=k.equals("drawindexedinstanced");
                 boolean auto=v.equalsIgnoreCase("auto");
@@ -335,7 +344,7 @@ public final class ModelConverter {
                     // Geometry is shared across instance counts. Vulkan evaluates instance arguments at each actual draw.
                 }
                 if(count!=0){
-                    Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;draws.add(d);
+                    Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;d.site=sitePrefix+"|"+secKey+":"+il.index;draws.add(d);
                 }
             }
         }
@@ -369,14 +378,16 @@ public final class ModelConverter {
 
     private static Map<String,Resource> resourceDeclarations(Ini ini,File root,File base,Map<String,Integer> vars)throws Exception {
         Map<String,Resource> out=new HashMap<>();
+        Set<String> emptyBuffers=new LinkedHashSet<>();
         String prefix=resourcePrefix(root,base);
         for(Section s:ini.sections.values()){
             if(!lower(s.name).startsWith("resource"))continue;
-            String file=null,format="";int stride=0,color=DDS_COLOR_DEFAULT;
+            String file=null,format="",type="";int stride=0,color=DDS_COLOR_DEFAULT;
             for(String l:ini.active(s,vars)){
                 String[] a=kv(l);if(a==null)continue;
                 switch(a[0]){
                     case "filename":file=a[1];break;
+                    case "type":type=lower(a[1]);break;
                     case "stride":stride=Integer.parseInt(a[1]);break;
                     case "format":format=a[1];break;
                     case "color_space":color=a[1].equalsIgnoreCase("linear")?DDS_COLOR_LINEAR:a[1].equalsIgnoreCase("srgb")?DDS_COLOR_SRGB:DDS_COLOR_DEFAULT;break;
@@ -385,11 +396,46 @@ public final class ModelConverter {
             if(file!=null){
                 Resource r=new Resource(inside(root,prefix+file),stride,format);
                 r.colorSpace=color;out.put(lower(s.name),r);
+            }else if(type.isEmpty()||type.equals("buffer")||stride>=28){
+                emptyBuffers.add(lower(s.name));
+            }
+        }
+        // Resolve 3DMigoto stream-output buffer copies (e.g. ResourceVB0 = copy so0) back to the source skinning Position/Blend pair.
+        if(!emptyBuffers.isEmpty()){
+            Map<String,String> scopePos=new HashMap<>(),scopeBlend=new HashMap<>();
+            Map<String,String> copyScopes=new LinkedHashMap<>();
+            for(Section s:ini.sections.values()){
+                if(!lower(s.name).startsWith("textureoverride"))continue;
+                String scope=lower(s.name.substring(15)).replaceFirst("(?:position|blend|texcoords?|vertexlimitraise)(?:[_-]?[0-9]+)?$","");
+                for(String l:ini.active(s,vars)){
+                    String[] a=kv(l);if(a==null)continue;
+                    if(a[0].matches("vb[0-9]+")&&!unbound(a[1])){
+                        String rn=lower(a[1].replaceFirst("(?i)^ref\\s+","").trim());
+                        Resource r=out.get(rn);
+                        if(r!=null){
+                            int kind=streamKind(r);
+                            if(kind==0)scopePos.putIfAbsent(scope,rn);
+                            else if(kind==1)scopeBlend.putIfAbsent(scope,rn);
+                        }
+                    }else if(emptyBuffers.contains(a[0])&&lower(a[1]).matches("(?:copy|ref|reference)\\s+so[0-9]+")){
+                        copyScopes.putIfAbsent(a[0],scope);
+                    }
+                }
+            }
+            for(Map.Entry<String,String> e:copyScopes.entrySet()){
+                String posName=scopePos.get(e.getValue());
+                if(posName==null)continue;
+                Resource pos=out.get(posName);
+                Resource alias=new Resource(pos.file,pos.stride,pos.format);
+                alias.colorSpace=pos.colorSpace;
+                alias.soBlend=scopeBlend.get(e.getValue());
+                out.put(e.getKey(),alias);
             }
         }
         return out;
     }
     private static Resource resource(Map<String,Resource> resources,String name){if(name==null)return null;String n=name.replaceFirst("(?i)^ref\\s+","").trim();Resource r=resources.get(lower(n));check(r!=null,"缺少资源定义："+name);return r;}
+    private static Resource optionalResource(Map<String,Resource> resources,String name){if(unbound(name))return null;String n=name.replaceFirst("(?i)^ref\\s+","").trim();return resources.get(lower(n));}
     private static String identity(Resource r){return r.file.getPath()+"|"+r.stride;}
     private static Resource localStream(Map<String,Resource> rs,Map<String,String> bindings,int kind){
         LinkedHashMap<String,Resource> hits=new LinkedHashMap<>();
@@ -412,7 +458,7 @@ public final class ModelConverter {
         Evaluated(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs){
             name=s.name.substring(15);scope=lower(name).replaceFirst("(?:position|blend|texcoords?|vertexlimitraise)(?:[_-]?[0-9]+)?$","");
             String h="";for(String l:ini.active(s,vars)){String[] a=kv(l);if(a!=null&&a[0].equals("hash"))h=lower(a[1]);}hash=h;
-            declaresDraw=declaresDraw(ini,s,new HashSet<>());commands(ini,s,vars,rs,bindings,draws,name,0);
+            declaresDraw=declaresDraw(ini,s,new HashSet<>());commands(ini,s,vars,rs,bindings,draws,name,lower(name),0);
         }
     }
     private static int scopeScore(String scope,Draw d,Map<String,Resource> rs){
@@ -460,7 +506,7 @@ public final class ModelConverter {
                 else throw new IllegalArgumentException("绘制区段 "+e.name+" 缺少 ib 资源");
             }
         }
-        for(Evaluated e:sections)if(!e.declaresDraw&&autoHashes.contains(e.hash)&&!unbound(e.bindings.get("ib"))){{Draw d=new Draw(e.name,e.bindings,-1,0);d.hash=e.hash;d.issuer=autoIssuer.get(e.hash);draws.add(d);}usedHashes.add(e.hash);}
+        for(Evaluated e:sections)if(!e.declaresDraw&&autoHashes.contains(e.hash)&&!unbound(e.bindings.get("ib"))){{Draw d=new Draw(e.name,e.bindings,-1,0);d.hash=e.hash;d.issuer=autoIssuer.get(e.hash);d.site=lower(e.name)+"|auto:"+e.hash;draws.add(d);}usedHashes.add(e.hash);}
         // drawindexed = auto under a hash no section gives a mod IB: 3DMigoto draws the game's own geometry there, which
         // is nothing to convert (ModFix deleted such sections by hand).
         for(String hash:autoHashes)if(!usedHashes.contains(hash))ini.compatibility.add("hash "+hash+" 上的 drawindexed = auto 没有 MOD 自己的索引缓冲：在游戏里画的是游戏原有的几何，不转换");
@@ -589,7 +635,7 @@ public final class ModelConverter {
         return out;}
     private static void conversionSections(Ini ini,Section s,Set<Section> out){if(!out.add(s))return;
         for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("run")){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)conversionSections(ini,t,out);}}}
-    private static String condition(String line){String a=lower(line);return a.startsWith("if ")?a.substring(3):a.startsWith("else if ")?a.substring(8):a.startsWith("elseif ")?a.substring(7):null;}
+    private static String condition(String line){String a=lower(line);return a.startsWith("if ")?a.substring(3):a.startsWith("else if ")?a.substring(8):a.startsWith("elseif ")?a.substring(7):a.startsWith("elif ")?a.substring(5):null;}
     /** Variables an if / else if of one section reads, with the CommandLists it runs (this INI's own). */
     private static Set<String> sectionVars(Ini ini,Section s,Set<String> visited){Set<String> out=new HashSet<>();if(!visited.add(lower(s.name)))return out;
         for(String l:s.lines){String c=condition(l);if(c!=null){Matcher m=CONDITION_VAR.matcher(c);while(m.find())out.add(m.group());}
@@ -608,7 +654,7 @@ public final class ModelConverter {
     static List<List<Integer>> groupVars(Ini ini,List<String> names){return groupVars(ini,names,false);}
     // Only split fixed IB sections whose conditions do nothing except emit literal draws.
     // Resource selection, command lists and nested guards keep their full dependency groups.
-    private static boolean isolatedRanges(Section section){
+    private static boolean isolatedRanges(Ini ini,Section section){
         if(!lower(section.name).startsWith("textureoverride"))return false;
         boolean guarded=false,hadElse=false,ib=false,draw=false;
         for(String raw:section.lines){
@@ -625,8 +671,13 @@ public final class ModelConverter {
                 draw=true;
             }else if(guarded||draw)return false;
             else if(a[0].equals("ib")){if(ib||!lower(a[1]).startsWith("resource"))return false;ib=true;}
+            else if(a[0].equals("run")){
+                Section target=ini.sections.get(lower(a[1]));
+                if(target!=null&&!sectionVars(ini,target,new HashSet<>()).isEmpty())return false;
+            }
             else if(!a[0].equals("hash")&&!a[0].equals("match_first_index")&&!a[0].equals("match_priority")
-                    &&!a[0].equals("handling")&&!a[0].matches("ps-t[0-9]+")&&!a[0].matches("vb[0-9]+"))return false;
+                    &&!a[0].equals("handling")&&!a[0].matches("ps-t[0-9]+")&&!a[0].matches("vb[0-9]+")
+                    &&!a[0].startsWith("resource\\"))return false;
         }
         return draw&&!guarded;
     }
@@ -635,7 +686,7 @@ public final class ModelConverter {
         java.util.function.IntUnaryOperator root=x->{while(up[x]!=x){up[x]=up[up[x]];x=up[x];}return x;};
         java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=names.indexOf(v);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
         Map<String,Set<String>> byHash=new HashMap<>(),resources=new HashMap<>();List<Set<String>> providers=new ArrayList<>();Map<Section,Set<String>> own=new LinkedHashMap<>();
-        for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);if(!splitRanges||!isolatedRanges(s))join.accept(vs);if(vs.isEmpty())continue;
+        for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);if(!splitRanges||!isolatedRanges(ini,s))join.accept(vs);if(vs.isEmpty())continue;
             String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
             boolean child=false;for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("ib"))child=true;}
             if(!hash.isEmpty()&&!child)byHash.computeIfAbsent(hash,k->new HashSet<>()).addAll(vs);
@@ -650,20 +701,442 @@ public final class ModelConverter {
         for(Map.Entry<Section,Set<String>> e:own.entrySet()){Set<String> both=new HashSet<>(e.getValue());
             for(Set<String> vs:providers)both.addAll(vs);
             for(String l:e.getKey().lines){String low=lower(l);for(Map.Entry<String,Set<String>> r:resources.entrySet())if(low.contains(r.getKey()))both.addAll(r.getValue());}
-            if(both.size()>e.getValue().size()||!splitRanges||!isolatedRanges(e.getKey()))join.accept(both);}
+            if(both.size()>e.getValue().size()||!splitRanges||!isolatedRanges(ini,e.getKey()))join.accept(both);}
         Map<Integer,List<Integer>> groups=new LinkedHashMap<>();for(int i=0;i<names.size();i++)groups.computeIfAbsent(root.applyAsInt(i),k->new ArrayList<>()).add(i);
         return new ArrayList<>(groups.values());}
     /**
      * Runs to evaluate: run 0 has every variable at its initial value; then, group by group, every other assignment of that
      * group's variables with the rest at their initial values.
      */
+    /** Find variables that are ever assigned outside [Constants]/[Persist] (in [Key*], [Present], or [CommandList*]). */
+    static Set<String> writtenVariables(Ini ini){
+        Set<String> out=new HashSet<>();
+        for(Section s:ini.sections.values()){String n=lower(s.name);if(n.equals("constants")||n.equals("persist"))continue;
+            for(String l:s.lines){String t=l.replaceFirst("(?i)^(?:pre|post)\\s+","").trim();String[] a=kv(t);
+                if(a!=null&&a[0].startsWith("$")&&ini.vars.containsKey(a[0]))out.add(a[0]);}}
+        return out;
+    }
+    /** Equivalence-class value quotient: collapses provably indistinguishable values of a variable during enumeration
+     *  (e.g. a 32-value switch where only 0, 1, and >=2 are tested) and expands them back into exact `when` predicates. */
+    static final class ValueQuotient {
+        final Map<String,List<Integer>> repChoices;
+        final Map<String,Map<Integer,List<Integer>>> expand;
+        final int collapsedValues;
+        ValueQuotient(Map<String,List<Integer>> rc,Map<String,Map<Integer,List<Integer>>> ex,int collapsed){repChoices=rc;expand=ex;collapsedValues=collapsed;}
+        List<Integer> expandValue(String var,int rep){
+            Map<Integer,List<Integer>> m=expand.get(var);if(m==null)return Collections.singletonList(rep);
+            List<Integer> cls=m.get(rep);return cls!=null?cls:Collections.singletonList(rep);
+        }
+        private static String stripOuterParens(String s){
+            String t=s.trim();
+            while(t.startsWith("!"))t=t.substring(1).trim();
+            while(!t.isEmpty()){
+                int open=0,close=0;
+                for(int i=0;i<t.length();i++){char ch=t.charAt(i);if(ch=='(')open++;else if(ch==')')close++;}
+                if(open>close&&t.startsWith("(")){t=t.substring(1).trim();while(t.startsWith("!"))t=t.substring(1).trim();continue;}
+                if(close>open&&t.endsWith(")")){t=t.substring(0,t.length()-1).trim();continue;}
+                break;
+            }
+            return t;
+        }
+        static ValueQuotient identity(Map<String,List<Integer>> effChoices){return new ValueQuotient(new LinkedHashMap<>(effChoices),Collections.emptyMap(),0);}
+        static ValueQuotient build(Ini ini,List<String> effVars,Map<String,Integer> effDefaults,Map<String,List<Integer>> effChoices){
+            Set<String> ineligible=new HashSet<>();
+            Map<String,LinkedHashSet<String>> unaryAtoms=new HashMap<>();
+            for(Section s:conversionSections(ini)){
+                if(controlSection(s.name))continue;
+                for(String l:s.lines){
+                    String c=condition(l);
+                    if(c!=null){
+                        boolean hasArith=c.indexOf('+')>=0||c.indexOf('-')>=0||c.indexOf('*')>=0||c.indexOf('/')>=0||c.indexOf('%')>=0;
+                        String[] parts=c.split("\\|\\||&&");
+                        for(String rawAtom:parts){
+                            String t=stripOuterParens(rawAtom);if(t.isEmpty())continue;
+                            Set<String> vs=new HashSet<>();Matcher m=CONDITION_VAR.matcher(t);while(m.find())vs.add(m.group());
+                            if(vs.isEmpty())continue;
+                            if(vs.size()>1||t.contains("draw_type")||t.contains("rt_width")||t.contains("rt_height")||t.contains("window_width")||t.contains("window_height")||t.contains("res_width")||t.contains("res_height")||t.contains("cursor_")||t.contains("time")){
+                                ineligible.addAll(vs);continue;
+                            }
+                            String v=vs.iterator().next();
+                            int bal=0;boolean ok=true;for(int i=0;i<t.length();i++){char ch=t.charAt(i);if(ch=='(')bal++;else if(ch==')'){bal--;if(bal<0){ok=false;break;}}}
+                            if(!ok||bal!=0||(hasArith&&parts.length>1&&!rawAtom.trim().equals(t)))ineligible.add(v);
+                            else unaryAtoms.computeIfAbsent(v,x->new LinkedHashSet<>()).add(t);
+                        }
+                    }else{
+                        String[] a=kv(l);if(a==null)continue;
+                        if(a[0].startsWith("$")){ineligible.add(a[0]);Matcher m=CONDITION_VAR.matcher(lower(a[1]));while(m.find())ineligible.add(m.group());}
+                        if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced")||texFxArgument(a[0])||a[0].matches("[xyzw][0-9]+")){
+                            Matcher m=CONDITION_VAR.matcher(lower(a[1]));while(m.find())ineligible.add(m.group());
+                        }
+                    }
+                }
+            }
+            Map<String,List<Integer>> repChoices=new LinkedHashMap<>(effChoices);
+            Map<String,Map<Integer,List<Integer>>> expand=new LinkedHashMap<>();
+            int collapsed=0;
+            for(String v:effVars){
+                List<Integer> vals=effChoices.get(v);if(vals==null||vals.size()<=2||ineligible.contains(v))continue;
+                Set<String> atoms=unaryAtoms.get(v);if(atoms==null||atoms.isEmpty())continue;
+                Integer def=effDefaults.get(v);
+                Map<String,List<Integer>> buckets=new LinkedHashMap<>();boolean ok=true;
+                Map<String,Integer> probe=new HashMap<>(ini.vars);
+                for(int x:vals){
+                    probe.put(v,x);StringBuilder sig=new StringBuilder(atoms.size());
+                    for(String atom:atoms){
+                        try{sig.append(new Expr(atom,probe).eval()!=0?'1':'0');}catch(RuntimeException ex){ok=false;break;}
+                    }
+                    if(!ok)break;
+                    buckets.computeIfAbsent(sig.toString(),k->new ArrayList<>()).add(x);
+                }
+                if(!ok||buckets.size()>=vals.size())continue;
+                List<Integer> reps=new ArrayList<>(buckets.size());Map<Integer,List<Integer>> exMap=new LinkedHashMap<>();
+                for(List<Integer> cls:buckets.values()){int rep=(def!=null&&cls.contains(def))?def:cls.get(0);reps.add(rep);exMap.put(rep,cls);}
+                repChoices.put(v,reps);expand.put(v,exMap);collapsed+=(vals.size()-reps.size());
+            }
+            return new ValueQuotient(repChoices,expand,collapsed);
+        }
+    }
+    /** Branch-scoped, guard-aware per-draw dependency analysis for complex multi-switch MODs whose
+     *  section-level variable groups exceed MAX_ASSIGNMENTS. Reduces O(prod |V_i|) to O(sum |V_i|)
+     *  while emitting standard `when: { vars, allow }` predicates compatible with ModelManifest. */
+    static final class PerDrawPlan {
+        static final class Guard {
+            final String expr;final boolean expectTrue;final Set<String> effDeps;
+            Guard(String e,boolean t,Set<String> d){expr=e;expectTrue=t;effDeps=d;}
+        }
+        static final class SiteSpec {
+            final String siteKey;final List<String> vars;final int[] validRuns;
+            SiteSpec(String sk,List<String> vs,int[] vr){siteKey=sk;vars=vs;validRuns=vr;}
+        }
+        static final class BranchFrame {
+            final Set<String> condVars=new LinkedHashSet<>();
+            final Map<String,Set<String>> preBindings,preValues;
+            final Map<String,Set<String>> mergedBindings=new LinkedHashMap<>(),mergedValues=new LinkedHashMap<>();
+            final List<String> prevGuards=new ArrayList<>();
+            String curGuard;boolean hasElse;
+            BranchFrame(Map<String,Set<String>> pre,Map<String,Set<String>> preVal,String guard){
+                preBindings=copyBindings(pre);preValues=copyBindings(preVal);curGuard=guard;
+            }
+        }
+        final Map<String,List<SiteSpec>> siteSpecsBySite=new LinkedHashMap<>();
+        final List<Map<String,Integer>> runs=new ArrayList<>();
+        final List<String> effVars;
+        final Map<String,List<Integer>> fullChoices;
+        final Map<String,Integer> defaults;
+        final ValueQuotient quotient;
+        final boolean feasible;
+        final int patternCount,prunedBranches;
+        private PerDrawPlan(List<String> ev,Map<String,Integer> def,Map<String,List<Integer>> ch,ValueQuotient q,boolean ok,int patterns,int pruned){
+            effVars=ev;defaults=def;fullChoices=ch;quotient=q;feasible=ok;patternCount=patterns;prunedBranches=pruned;
+        }
+        private static Map<String,Set<String>> copyBindings(Map<String,Set<String>> src){
+            Map<String,Set<String>> out=new LinkedHashMap<>(src.size());
+            for(Map.Entry<String,Set<String>> e:src.entrySet())out.put(e.getKey(),new LinkedHashSet<>(e.getValue()));
+            return out;
+        }
+        private static void mergeBindingsInto(Map<String,Set<String>> dst,Map<String,Set<String>> src){
+            for(Map.Entry<String,Set<String>> e:src.entrySet())dst.computeIfAbsent(e.getKey(),k->new LinkedHashSet<>()).addAll(e.getValue());
+        }
+        private static Set<String> extractVars(String text,Set<String> effSet){
+            Set<String> out=new LinkedHashSet<>();Matcher m=CONDITION_VAR.matcher(lower(text));
+            while(m.find()){String v=m.group();if(effSet.contains(v))out.add(v);}
+            return out;
+        }
+        private static Guard parseGuard(Ini ini,String expr,boolean expectTrue,Set<String> effSet,Set<String> renderWritten){
+            if(expr==null||expr.trim().isEmpty())return null;
+            String low=lower(expr);
+            if(low.contains("draw_type")||low.contains("rt_width")||low.contains("rt_height")||low.contains("window_width")||low.contains("window_height")||low.contains("res_width")||low.contains("res_height")||low.contains("cursor_")||low.contains("time"))return null;
+            Set<String> effDeps=new LinkedHashSet<>();
+            Matcher m=CONDITION_VAR.matcher(low);
+            while(m.find()){
+                String raw=m.group();if(renderWritten.contains(raw))return null;
+                if(effSet.contains(raw))effDeps.add(raw);
+                else if(!ini.vars.containsKey(raw))return null;
+            }
+            try{new Expr(expr,ini.vars).eval();}catch(RuntimeException ex){return null;}
+            return new Guard(expr,expectTrue,effDeps);
+        }
+        private static List<Guard> activeGuards(Ini ini,Deque<BranchFrame> stack,Set<String> effSet,Set<String> renderWritten){
+            List<Guard> out=new ArrayList<>();
+            List<BranchFrame> frames=new ArrayList<>(stack);Collections.reverse(frames);
+            for(BranchFrame f:frames){
+                for(String pg:f.prevGuards){Guard g=parseGuard(ini,pg,false,effSet,renderWritten);if(g!=null)out.add(g);}
+                if(f.curGuard!=null){Guard g=parseGuard(ini,f.curGuard,true,effSet,renderWritten);if(g!=null)out.add(g);}
+            }
+            return out;
+        }
+        private static void mergeBranchExit(BranchFrame bf,Map<String,Set<String>> deps,Map<String,Set<String>> vals){
+            Set<String> allKeys=new LinkedHashSet<>(deps.keySet());allKeys.addAll(vals.keySet());
+            for(String k:allKeys){
+                Set<String> v=vals.get(k);
+                if(v!=null)bf.mergedValues.computeIfAbsent(k,x->new LinkedHashSet<>()).addAll(v);
+                Set<String> pv=bf.preValues.get(k);
+                if(pv!=null&&pv.equals(v)){
+                    Set<String> pd=bf.preBindings.get(k);
+                    if(pd!=null)bf.mergedBindings.computeIfAbsent(k,x->new LinkedHashSet<>()).addAll(pd);
+                }else{
+                    Set<String> d=deps.get(k);
+                    if(d!=null)bf.mergedBindings.computeIfAbsent(k,x->new LinkedHashSet<>()).addAll(d);
+                }
+            }
+        }
+        private static void scanSection(Ini ini,Section s,String sitePrefix,Set<String> effSet,Set<String> globalDeps,
+                Set<String> renderWritten,Deque<BranchFrame> branchStack,Map<String,Set<String>> bindingDeps,
+                Map<String,Set<String>> bindingVals,List<Object[]> rawSites,int depth){
+            if(depth>=16)return;
+            Set<Integer> skip=ini.unmatched(s);String secKey=lower(s.name);
+            for(int i=0;i<s.lines.size();i++){if(skip.contains(i))continue;String l=s.lines.get(i),a=lower(l);
+                if(a.startsWith("if ")){
+                    String expr=l.substring(3).trim();
+                    BranchFrame bf=new BranchFrame(bindingDeps,bindingVals,expr);bf.condVars.addAll(extractVars(expr,effSet));
+                    branchStack.push(bf);continue;
+                }
+                if(a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif ")){
+                    int cut=a.startsWith("else if ")?8:a.startsWith("elseif ")?7:5;
+                    String expr=l.substring(cut).trim();
+                    if(!branchStack.isEmpty()){
+                        BranchFrame bf=branchStack.peek();
+                        mergeBranchExit(bf,bindingDeps,bindingVals);
+                        bindingDeps.clear();bindingDeps.putAll(copyBindings(bf.preBindings));
+                        bindingVals.clear();bindingVals.putAll(copyBindings(bf.preValues));
+                        if(bf.curGuard!=null)bf.prevGuards.add(bf.curGuard);
+                        bf.curGuard=expr;bf.condVars.addAll(extractVars(expr,effSet));
+                    }
+                    continue;
+                }
+                if(a.equals("else")){
+                    if(!branchStack.isEmpty()){
+                        BranchFrame bf=branchStack.peek();
+                        mergeBranchExit(bf,bindingDeps,bindingVals);
+                        bindingDeps.clear();bindingDeps.putAll(copyBindings(bf.preBindings));
+                        bindingVals.clear();bindingVals.putAll(copyBindings(bf.preValues));
+                        if(bf.curGuard!=null)bf.prevGuards.add(bf.curGuard);
+                        bf.curGuard=null;bf.hasElse=true;
+                    }
+                    continue;
+                }
+                if(a.equals("endif")){
+                    if(!branchStack.isEmpty()){
+                        BranchFrame bf=branchStack.pop();
+                        mergeBranchExit(bf,bindingDeps,bindingVals);
+                        if(!bf.hasElse){
+                            mergeBindingsInto(bf.mergedBindings,bf.preBindings);
+                            mergeBindingsInto(bf.mergedValues,bf.preValues);
+                        }
+                        bindingDeps.clear();bindingDeps.putAll(bf.mergedBindings);
+                        bindingVals.clear();bindingVals.putAll(bf.mergedValues);
+                    }
+                    continue;
+                }
+                String[] kvp=kv(l);if(kvp==null)continue;String k=kvp[0],v=kvp[1];
+                Set<String> cur=new LinkedHashSet<>();for(BranchFrame bf:branchStack)cur.addAll(bf.condVars);
+                if(binding(k)||k.startsWith("resource\\gimi\\")||(k.startsWith("resource")&&!k.startsWith("resource\\"))||texFxArgument(k)){
+                    String bkey=k.startsWith("resource\\gimi\\")?("gimi:"+k.substring(14)):(k.startsWith("resource")&&!k.startsWith("resource\\")?"custom-res:"+k:k);
+                    Set<String> d=new LinkedHashSet<>(cur);
+                    String clean=lower(v.replaceFirst("(?i)^(?:ref|reference|copy|copy_desc)\\s+","").trim());
+                    Set<String> refd=bindingDeps.get("custom-res:"+clean);if(refd!=null)d.addAll(refd);
+                    bindingDeps.put(bkey,d);
+                    bindingVals.put(bkey,new LinkedHashSet<>(Collections.singletonList(clean)));
+                }else if(k.equals("run")){
+                    Section t=ini.run(v);
+                    if(t!=null)scanSection(ini,t,sitePrefix+">"+secKey+":"+i,effSet,globalDeps,renderWritten,branchStack,bindingDeps,bindingVals,rawSites,depth+1);
+                    else if(MATERIAL_CALLS.containsKey(lower(v))){
+                        String matCall=lower(v);
+                        Set<String> d=new LinkedHashSet<>(cur);
+                        Map<String,String> sources=MATERIAL_CALLS.get(matCall);
+                        for(String srcSlot:sources.values()){
+                            String bk=srcSlot.startsWith("resource\\gimi\\")?("gimi:"+srcSlot.substring(14)):srcSlot;
+                            Set<String> sd=bindingDeps.get(bk);if(sd!=null)d.addAll(sd);
+                        }
+                        bindingDeps.put("tex-fix",d);
+                        bindingVals.put("tex-fix",new LinkedHashSet<>(Collections.singletonList(matCall)));
+                        bindingDeps.keySet().removeIf(x->x.startsWith("gimi:"));
+                        bindingVals.keySet().removeIf(x->x.startsWith("gimi:"));
+                    }else if(texFxComponent(v)){
+                        Set<String> d=new LinkedHashSet<>(globalDeps);d.addAll(cur);
+                        for(Set<String> bd:bindingDeps.values())d.addAll(bd);
+                        rawSites.add(new Object[]{sitePrefix+"|"+secKey+":"+i,d,activeGuards(ini,branchStack,effSet,renderWritten)});
+                    }
+                }else if(k.equals("drawindexed")||k.equals("drawindexedinstanced")){
+                    Set<String> d=new LinkedHashSet<>(globalDeps);d.addAll(cur);d.addAll(extractVars(v,effSet));
+                    for(Set<String> bd:bindingDeps.values())d.addAll(bd);
+                    rawSites.add(new Object[]{sitePrefix+"|"+secKey+":"+i,d,activeGuards(ini,branchStack,effSet,renderWritten)});
+                }
+            }
+        }
+        static PerDrawPlan build(Ini ini,List<String> effVars,Map<String,Integer> defaults,Map<String,List<Integer>> fullChoices,ValueQuotient quotient){
+            Set<String> effSet=new HashSet<>(effVars);
+            Set<String> globalDeps=new LinkedHashSet<>(),renderWritten=new HashSet<>();
+            Map<String,Set<String>> hashAutoDeps=new HashMap<>();
+            for(Section s:conversionSections(ini)){String n=lower(s.name);if(controlSection(n))continue;
+                for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].startsWith("$"))renderWritten.add(a[0]);}
+                Set<String> sv=new LinkedHashSet<>();for(String v:sectionVars(ini,s,new HashSet<>()))if(effSet.contains(v))sv.add(v);
+                if(sv.isEmpty())continue;
+                if(n.startsWith("resource")){globalDeps.addAll(sv);continue;}
+                if(n.startsWith("textureoverride")){
+                    String h="";boolean draws=false,binds=false,hasIb=false,hasThis=false;
+                    for(String l:s.lines){String[] a=kv(l);if(a==null)continue;
+                        if(a[0].equals("hash"))h=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;
+                        if(a[0].matches("vb[0-9]+"))binds=true;if(a[0].equals("ib"))hasIb=true;if(a[0].equals("this"))hasThis=true;}
+                    if((binds&&!draws&&!hasIb)||(hasThis&&!draws&&!hasIb&&!binds))globalDeps.addAll(sv);
+                    if(!h.isEmpty()&&!hasIb)hashAutoDeps.computeIfAbsent(h,x->new LinkedHashSet<>()).addAll(sv);
+                }
+            }
+            List<Object[]> rawSites=new ArrayList<>();
+            for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;
+                String partLower=lower(s.name.substring(15));
+                Deque<BranchFrame> branchStack=new ArrayDeque<>();Map<String,Set<String>> bindingDeps=new LinkedHashMap<>(),bindingVals=new LinkedHashMap<>();
+                scanSection(ini,s,partLower,effSet,globalDeps,renderWritten,branchStack,bindingDeps,bindingVals,rawSites,0);
+                String h="";boolean hasIb=false;
+                for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))h=lower(a[1]);if(a[0].equals("ib"))hasIb=true;}
+                if(hasIb&&!h.isEmpty()){
+                    Set<String> d=new LinkedHashSet<>(globalDeps);for(Set<String> bd:bindingDeps.values())d.addAll(bd);
+                    Set<String> hd=hashAutoDeps.get(h);if(hd!=null)d.addAll(hd);
+                    rawSites.add(new Object[]{partLower+"|auto:"+h,d,Collections.<Guard>emptyList()});
+                }
+            }
+            Map<Map<String,Integer>,Integer> runIdx=new LinkedHashMap<>();
+            List<Map<String,Integer>> runs=new ArrayList<>();
+            runs.add(new LinkedHashMap<>(defaults));runIdx.put(runs.get(0),0);
+            Map<String,int[]> patternCache=new LinkedHashMap<>();
+            Map<String,List<String>> patternVars=new LinkedHashMap<>();
+            Map<String,List<SiteSpec>> bySite=new LinkedHashMap<>();
+            int[] prunedCount={0};
+            for(Object[] entry:rawSites){
+                String siteKey=(String)entry[0];
+                @SuppressWarnings("unchecked") Set<String> depSet=(Set<String>)entry[1];
+                @SuppressWarnings("unchecked") List<Guard> guards=(List<Guard>)entry[2];
+                Set<String> guardVarSet=new HashSet<>();for(Guard g:guards)guardVarSet.addAll(g.effDeps);
+                List<String> ordered=new ArrayList<>();for(String v:effVars)if(depSet.contains(v))ordered.add(v);
+                ordered.sort((a,b)->{
+                    boolean ga=guardVarSet.contains(a),gb=guardVarSet.contains(b);
+                    if(ga!=gb)return ga?-1:1;
+                    return Integer.compare(quotient.repChoices.get(a).size(),quotient.repChoices.get(b).size());
+                });
+                StringBuilder pk=new StringBuilder();pk.append(ordered);
+                for(Guard g:guards)pk.append('|').append(g.expectTrue?'+':'-').append(g.expr);
+                String patKey=pk.toString();
+                int[] valid=patternCache.get(patKey);
+                if(valid==null){
+                    List<List<Guard>> byDepth=new ArrayList<>(ordered.size()+1);
+                    for(int i=0;i<=ordered.size();i++)byDepth.add(new ArrayList<>());
+                    Map<String,Integer> pos=new HashMap<>();for(int i=0;i<ordered.size();i++)pos.put(ordered.get(i),i);
+                    for(Guard g:guards){
+                        int maxD=0;boolean allIn=true;
+                        for(String v:g.effDeps){Integer p=pos.get(v);if(p==null){allIn=false;break;}if(p+1>maxD)maxD=p+1;}
+                        if(allIn)byDepth.get(maxD).add(g);
+                    }
+                    List<Integer> collected=new ArrayList<>();
+                    Map<String,Integer> cur=new LinkedHashMap<>(defaults);
+                    boolean[] overflow={false};
+                    dfsGuard(quotient.repChoices,ordered,byDepth,0,cur,collected,runs,runIdx,overflow,prunedCount);
+                    if(overflow[0])return new PerDrawPlan(effVars,defaults,fullChoices,quotient,false,0,0);
+                    valid=new int[collected.size()];for(int i=0;i<collected.size();i++)valid[i]=collected.get(i);
+                    patternCache.put(patKey,valid);patternVars.put(patKey,ordered);
+                }
+                bySite.computeIfAbsent(siteKey,k->new ArrayList<>()).add(new SiteSpec(siteKey,patternVars.get(patKey),valid));
+            }
+            PerDrawPlan plan=new PerDrawPlan(effVars,defaults,fullChoices,quotient,true,patternCache.size(),prunedCount[0]);
+            plan.runs.addAll(runs);plan.siteSpecsBySite.putAll(bySite);
+            return plan;
+        }
+        private static boolean checkGuards(List<Guard> guards,Map<String,Integer> cur){
+            for(Guard g:guards){boolean res=new Expr(g.expr,cur).eval()!=0;if(res!=g.expectTrue)return false;}
+            return true;
+        }
+        private static void dfsGuard(Map<String,List<Integer>> repChoices,List<String> vars,List<List<Guard>> byDepth,
+                int depth,Map<String,Integer> cur,List<Integer> out,List<Map<String,Integer>> runs,
+                Map<Map<String,Integer>,Integer> runIdx,boolean[] overflow,int[] pruned){
+            if(overflow[0])return;
+            if(!checkGuards(byDepth.get(depth),cur)){pruned[0]++;return;}
+            if(depth==vars.size()){
+                if(out.size()>=MAX_ASSIGNMENTS){overflow[0]=true;return;}
+                Integer id=runIdx.get(cur);
+                if(id==null){id=runs.size();if(id>=16384){overflow[0]=true;return;}Map<String,Integer> snap=new LinkedHashMap<>(cur);runs.add(snap);runIdx.put(snap,id);}
+                out.add(id);return;
+            }
+            String v=vars.get(depth);Integer prev=cur.get(v);
+            for(int x:repChoices.get(v)){
+                cur.put(v,x);
+                dfsGuard(repChoices,vars,byDepth,depth+1,cur,out,runs,runIdx,overflow,pruned);
+                if(overflow[0])return;
+            }
+            if(prev!=null)cur.put(v,prev);
+        }
+        List<Object> drawTable(Group g,int[] sigOf,int signatures,Set<String> shown){
+            List<String> keys=new ArrayList<>();Map<String,String[]> fields=new HashMap<>();
+            Map<String,LinkedHashSet<String>> sitesForKey=new LinkedHashMap<>();
+            Map<String,Set<Integer>> siteEmits=new HashMap<>();
+            for(int c=0;c<signatures;c++){ComboRows cr=g.combos.get(c);
+                if(cr!=null){check(cr.subs.size()<=64,"子网格超过 64");
+                    for(int i=0;i<cr.subs.size();i++){
+                        String[] row=cr.rows.get(i);String source=row.length>2?row[2]:"";
+                        String k=cr.subs.get(i)[0]+","+cr.subs.get(i)[1]+","+row[0]+","+row[1]+","+source;
+                        if(!fields.containsKey(k)){keys.add(k);fields.put(k,new String[]{Integer.toString(cr.subs.get(i)[0]),Integer.toString(cr.subs.get(i)[1]),row[0],row[1],source});}
+                        String site=i<cr.sites.size()?cr.sites.get(i):"";
+                        sitesForKey.computeIfAbsent(k,x->new LinkedHashSet<>()).add(site);
+                        siteEmits.computeIfAbsent(site+"\0"+k,x->new HashSet<>()).add(c);}}}
+            check(!keys.isEmpty()&&keys.size()<=1024,"部件绘制段数量："+keys.size());
+            List<Object> out=new ArrayList<>();
+            for(String k:keys){
+                LinkedHashSet<String> unionVarSet=new LinkedHashSet<>();
+                List<SiteSpec> activeSpecs=new ArrayList<>();
+                List<Set<Integer>> activeSigs=new ArrayList<>();
+                for(String site:sitesForKey.getOrDefault(k,new LinkedHashSet<>())){
+                    List<SiteSpec> specs=siteSpecsBySite.get(site);
+                    if(specs==null||specs.isEmpty())throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                    Set<Integer> emittedSigs=siteEmits.getOrDefault(site+"\0"+k,Collections.emptySet());
+                    for(SiteSpec spec:specs){activeSpecs.add(spec);activeSigs.add(emittedSigs);unionVarSet.addAll(spec.vars);}
+                }
+                List<String> activeVars=new ArrayList<>();
+                for(String v:effVars)if(unionVarSet.contains(v))activeVars.add(v);
+                LinkedHashSet<List<Integer>> allow=new LinkedHashSet<>();
+                for(int si=0;si<activeSpecs.size();si++){
+                    SiteSpec spec=activeSpecs.get(si);Set<Integer> emittedSigs=activeSigs.get(si);
+                    Set<String> specVarSet=new HashSet<>(spec.vars);
+                    for(int rid:spec.validRuns){
+                        if(!emittedSigs.contains(sigOf[rid]))continue;
+                        Map<String,Integer> run=runs.get(rid);
+                        List<List<Integer>> expanded=Collections.singletonList(Collections.emptyList());
+                        for(String v:activeVars){
+                            List<Integer> vals=specVarSet.contains(v)?quotient.expandValue(v,run.get(v)):fullChoices.get(v);
+                            if((long)expanded.size()*vals.size()>MAX_ASSIGNMENTS)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                            List<List<Integer>> next=new ArrayList<>(expanded.size()*vals.size());
+                            for(List<Integer> prefix:expanded)for(int val:vals){List<Integer> t=new ArrayList<>(prefix.size()+1);t.addAll(prefix);t.add(val);next.add(t);}
+                            expanded=next;
+                        }
+                        allow.addAll(expanded);
+                        if(allow.size()>MAX_ASSIGNMENTS)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                    }
+                }
+                if(allow.isEmpty())throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                // Project out any variable whose values cover its entire fullChoices domain for every combination of the rest.
+                for(int vi=activeVars.size()-1;vi>=0;vi--){
+                    int dom=fullChoices.get(activeVars.get(vi)).size();
+                    if(allow.size()%dom!=0)continue;
+                    LinkedHashSet<List<Integer>> proj=new LinkedHashSet<>(allow.size()/dom+1);
+                    for(List<Integer> t:allow){List<Integer> p=new ArrayList<>(t.size()-1);for(int j=0;j<t.size();j++)if(j!=vi)p.add(t.get(j));proj.add(p);}
+                    if((long)proj.size()*dom==allow.size()){activeVars.remove(vi);allow=proj;}
+                }
+                String[] f=fields.get(k);Map<String,Object> d=Json.of("start",Integer.parseInt(f[0]),"count",Integer.parseInt(f[1]),"material",f[2],"slot",Integer.parseInt(f[3]));
+                if(!f[4].isEmpty())d.put("sourceSlot",Integer.parseInt(f[4]));
+                if(!activeVars.isEmpty()){
+                    shown.addAll(activeVars);
+                    d.put("when",Json.of("vars",new ArrayList<Object>(activeVars),"allow",new ArrayList<Object>(allow)));
+                }
+                out.add(d);
+            }
+            return out;
+        }
+    }
     static final class Variation {
         final Ini ini;final List<String> names;final List<List<Integer>> values=new ArrayList<>();final List<List<Integer>> groups;
         final List<Map<String,Integer>> runs=new ArrayList<>();final List<int[]> runOf=new ArrayList<>();  // {group, local index}
         // runAt[g][i]: the run of group g's local assignment i (0.7.107: run() searched every run, and drawTable asks it
         // for every draw x variable x assignment, about 3e9 steps for Varka's 4096 outfits).
         final int[][] runAt;
-        Variation(Ini ini,List<String> names,List<List<Integer>> groups){this.ini=ini;this.names=names;this.groups=groups;for(String k:names)values.add(new ArrayList<>(ini.choices.get(k)));
+        Variation(Ini ini,List<String> names,List<List<Integer>> groups){this(ini,null,names,groups);}
+        Variation(Ini ini,Map<String,List<Integer>> choices,List<String> names,List<List<Integer>> groups){this.ini=ini;this.names=names;this.groups=groups;for(String k:names)values.add(new ArrayList<>(choices!=null&&choices.containsKey(k)?choices.get(k):ini.choices.get(k)));
             runs.add(new LinkedHashMap<>(ini.vars));runOf.add(new int[]{-1,0});runAt=new int[groups.size()][];
             for(int g=0;g<groups.size();g++){int n=size(g),d=local(g,ini.vars);runAt[g]=new int[n];for(int i=0;i<n;i++){if(i==d)continue;runAt[g][i]=runs.size();runs.add(assignment(g,i));runOf.add(new int[]{g,i});}}}
         int size(int g){long t=1;for(int v:groups.get(g)){t*=values.get(v).size();if(t>Integer.MAX_VALUE/2)return Integer.MAX_VALUE/2;}return (int)t;}
@@ -692,6 +1165,9 @@ public final class ModelConverter {
      * changing it alone turns the draw on or off somewhere in its group's runs; then the draw depends on those only.
      */
     static List<Object> drawTable(Group g,Variation var,int[] sigOf,int signatures,Set<String> shown){
+        return drawTable(g,var,sigOf,signatures,shown,null);
+    }
+    static List<Object> drawTable(Group g,Variation var,int[] sigOf,int signatures,Set<String> shown,ValueQuotient quotient){
         List<String> keys=new ArrayList<>();Map<String,String[]> fields=new HashMap<>();List<Set<String>> present=new ArrayList<>();
         for(int c=0;c<signatures;c++){Set<String> on=new HashSet<>();ComboRows cr=g.combos.get(c);
             if(cr!=null){check(cr.subs.size()<=64,"子网格超过 64");for(int i=0;i<cr.subs.size();i++){
@@ -710,8 +1186,23 @@ public final class ModelConverter {
             String[] f=fields.get(k);Map<String,Object> d=Json.of("start",Integer.parseInt(f[0]),"count",Integer.parseInt(f[1]),"material",f[2],"slot",Integer.parseInt(f[3]));
             if(!f[4].isEmpty())d.put("sourceSlot",Integer.parseInt(f[4]));
             if(!deps.isEmpty()){List<Integer> vs=var.groups.get(depGroup);LinkedHashSet<List<Integer>> allow=new LinkedHashSet<>();
-                for(int i=0;i<var.size(depGroup);i++)if(present.get(sigOf[var.run(depGroup,i)]).contains(k)){List<Integer> t=new ArrayList<>();for(int kk:deps)t.add(var.values.get(vs.get(kk)).get(var.digit(depGroup,i,kk)));allow.add(t);}
-                List<Object> names=new ArrayList<>();for(int kk:deps){String n=var.names.get(vs.get(kk));names.add(n);shown.add(n);}
+                List<String> depNames=new ArrayList<>(deps.size());for(int kk:deps)depNames.add(var.names.get(vs.get(kk)));
+                for(int i=0;i<var.size(depGroup);i++)if(present.get(sigOf[var.run(depGroup,i)]).contains(k)){
+                    if(quotient==null||quotient.collapsedValues==0){
+                        List<Integer> t=new ArrayList<>();for(int kk:deps)t.add(var.values.get(vs.get(kk)).get(var.digit(depGroup,i,kk)));allow.add(t);
+                    }else{
+                        List<List<Integer>> expanded=Collections.singletonList(Collections.emptyList());
+                        for(int dIdx=0;dIdx<deps.size();dIdx++){
+                            int rep=var.values.get(vs.get(deps.get(dIdx))).get(var.digit(depGroup,i,deps.get(dIdx)));
+                            List<Integer> vals=quotient.expandValue(depNames.get(dIdx),rep);
+                            List<List<Integer>> next=new ArrayList<>(expanded.size()*vals.size());
+                            for(List<Integer> prefix:expanded)for(int val:vals){List<Integer> row=new ArrayList<>(prefix.size()+1);row.addAll(prefix);row.add(val);next.add(row);}
+                            expanded=next;
+                        }
+                        allow.addAll(expanded);
+                    }
+                }
+                List<Object> names=new ArrayList<>(depNames);shown.addAll(depNames);
                 d.put("when",Json.of("vars",names,"allow",new ArrayList<Object>(allow)));}
             else if(!present.get(sigOf[0]).contains(k))throw new Entangled(new TreeSet<>(Arrays.asList(-1)));
             out.add(d);}
@@ -826,7 +1317,7 @@ public final class ModelConverter {
         @Override public void clear(){super.clear();bytes=0;}
     }
     /** Submeshes and material rows of one renderer part in one variant combination. */
-    static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
+    static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<String> sites=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
     /** One renderer: union of every combination's vertices and index ranges, plus per-combination submeshes. */
     static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
@@ -1079,28 +1570,28 @@ public final class ModelConverter {
     private static Resource[] textures(Draw d,Map<String,Resource> rs){Resource diffuse=null,light=null,normal=null;
         if(d.bindings.containsKey("mat-nn-color")){
             String color=d.bindings.get("mat-nn-color"),mask=d.bindings.get("mat-nn-light");
-            return new Resource[]{unbound(color)?null:resource(rs,color),unbound(mask)?null:resource(rs,mask),null};
+            return new Resource[]{optionalResource(rs,color),optionalResource(rs,mask),null};
         }
         // GIMI's legacy Nahida IB identifies the normal/diffuse/lightmap layout even in older exports whose
         // filenames misleadingly say Diffuse/LightMap/Shadow. Apply per draw, only with the full three-slot layout.
         // Explicit NNFix above has priority, including on this IB. Unknown hashes keep the existing role resolver.
         if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&!unbound(d.bindings.get("ps-t0"))&&!unbound(d.bindings.get("ps-t1"))&&!unbound(d.bindings.get("ps-t2")))
-            return new Resource[]{resource(rs,d.bindings.get("ps-t1")),resource(rs,d.bindings.get("ps-t2")),resource(rs,d.bindings.get("ps-t0"))};
+            return new Resource[]{optionalResource(rs,d.bindings.get("ps-t1")),optionalResource(rs,d.bindings.get("ps-t2")),optionalResource(rs,d.bindings.get("ps-t0"))};
         for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){
             if(binding.getKey().equals("ps-t69")||binding.getKey().equals("ps-t70"))continue;
-            Resource r=resource(rs,binding.getValue());String file=lower(r.file.getName());
+            Resource r=optionalResource(rs,binding.getValue());if(r==null)continue;String file=lower(r.file.getName());
             // Resource names often keep the semantic role when the file is called Skin.dds or has a typo (Ayaka's
             // ResourceAyakaHeadDiffuse.hair_type_2.black points at HairDifuse_Type_2_black.dds). Preserve file hints first.
             String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(binding.getValue());
             if(role.contains("lightmap"))light=r;else if(role.contains("normal"))normal=r;else if(role.contains("diffuse"))diffuse=r;}
         Resource[] out={diffuse,light,normal};String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
-        for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);if(!unbound(v))out[k]=resource(rs,v);}
+        for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);if(!unbound(v)){Resource r=optionalResource(rs,v);if(r!=null)out[k]=r;}}
         if(d.bindings.containsKey("mat-or0")){
             // ORFix receives different slot layouts. Named inputs identify the alternate
             // layouts even when a D3D shader filter is unavailable during conversion.
             Resource[] inputs=new Resource[4];String[] roles=new String[4];
             for(int i=0;i<4;i++){String name=d.bindings.get("mat-or"+i);
-                inputs[i]=unbound(name)?null:resource(rs,name);
+                inputs[i]=optionalResource(rs,name);
                 roles[i]=inputs[i]==null?"":lower(name+" "+inputs[i].file.getName());}
             int bestScore=-1;
             for(int[] layout:ORFIX_LAYOUTS){
@@ -1273,7 +1764,7 @@ public final class ModelConverter {
                 ini.compatibility.add("已按纳西妲 IB 8b268d05 识别贴图：ps-t0 为法线，ps-t1 为颜色，ps-t2 为光照遮罩（优先于文件名）");
             MaterialDef m=packedMaterial(b,tx,flipV);
             int materialSlot=slot(ini,d);
-            rows.rows.add(new String[]{m.name,Integer.toString(materialSlot),sourceSlot<0?"":Integer.toString(sourceSlot)});rows.subs.add(range);
+            rows.rows.add(new String[]{m.name,Integer.toString(materialSlot),sourceSlot<0?"":Integer.toString(sourceSlot)});rows.subs.add(range);rows.sites.add(d.site);
             if(b.indexedVulkan)rows.authored.add(d);
         }
     }
@@ -1368,10 +1859,12 @@ public final class ModelConverter {
         for(int e=0;e<g.vertices.extras;e++)data.put("uv"+(e+2),blob.put(g.vertices.column(8,84+8*e)));
         return Json.of("vertices",n,"indices",ni,"data",data);
     }
-    private static List<Object> emitParts(Build b,BlobWriter blob)throws Exception {
+    private static List<Object> emitParts(Build b,BlobWriter blob)throws Exception {return emitParts(b,Integer.MAX_VALUE,blob);}
+    private static List<Object> emitParts(Build b,int combos,BlobWriter blob)throws Exception {
         List<Object> parts=new ArrayList<>();
             for(Group g:b.groups.values()){
-                for(ComboRows c:g.combos.values())check(c.subs.size()<=64,"子网格超过 64");
+                for(Map.Entry<Integer,ComboRows> e:g.combos.entrySet())
+                    if(g.runtimeDraws==null||e.getKey()<combos)check(e.getValue().subs.size()<=64,"子网格超过 64");
                 boolean indexed=g.bones.synthetic||g.vertices.requiredBones>g.bones.count;
                 int bones=indexed?g.vertices.requiredBones:g.bones.count;
                 Map<String,Object> part=Json.of("name",g.name,"renderer",g.bones.name,"bones",bones);
@@ -1418,7 +1911,7 @@ public final class ModelConverter {
                                             Map<String,Resource> shaderAssets,Map<String,Resource> presentAssets,StringBuilder log)throws Exception {
         b.cache.clear();for(Group g:b.groups.values()){g.compact.clear();g.ranges.clear();if(g.transparency!=null){g.transparency.compact.clear();g.transparency.ranges.clear();}}
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
-            List<Object> parts=emitParts(b,blob);b.groups.clear();
+            List<Object> parts=emitParts(b,combos,blob);b.groups.clear();
             List<Object> materials=emitMaterials(b,decode,blob,log);
             Map<String,Object> shaderTextures=emitShaderTextures(b,shaderAssets,decode,blob,log);
             Map<String,Object> presentTextures=emitPresentTextures(presentAssets,decode,blob,log);
@@ -1732,7 +2225,11 @@ public final class ModelConverter {
         for(Draw d:order){for(String k:d.bindings.keySet())if(k.startsWith("compat:")){why.append(d.part).append(" 用了 TexFx Component 兼容转换");return null;}
             out.append("kind=drawindexed;count=").append(d.count<0?"auto":Integer.toString(d.count)).append(";start=").append(d.start).append(";base=").append(d.base).append(';');
             for(String f:fields){String v=f.equals("ib")||f.startsWith("ps-t")||MATERIAL_FIELDS.contains(f)?d.bindings.get(f):d.bindings.get(streamKey(f.equals("position")?0:f.equals("blend")?1:2));
-                String id=logicRef(v,table,mainNs);if(id==null){why.append(d.part).append(" 的 ").append(f).append(" = ").append(v).append(" 不是本 MOD 的 [Resource]");return null;}
+                String id=logicRef(v,table,mainNs);
+                if(id==null){
+                    if(f.startsWith("ps-t")||MATERIAL_FIELDS.contains(f))id="-";
+                    else{why.append(d.part).append(" 的 ").append(f).append(" = ").append(v).append(" 不是本 MOD 的 [Resource]");return null;}
+                }
                 out.append(f).append('=').append(id).append(';');}
             out.append('|');}
         return out.toString();}
@@ -2291,28 +2788,46 @@ public final class ModelConverter {
         for(Group group:build.groups.values()){
             if(group.draws==null)continue;
             Map<String,LinkedHashSet<String>> identities=new HashMap<>();
+            Map<String,String> keyOwner=new HashMap<>();
             for(ComboRows combo:group.combos.values())for(int i=0;i<combo.authored.size();i++){
                 Draw draw=combo.authored.get(i);String[] row=combo.rows.get(i);
                 if(row[2].isEmpty()||!layout.fields.containsKey(draw.part))continue;
                 Map<String,Object> fields=Json.obj(layout.fields.get(draw.part),"fields");
+                Draw sigDraw=draw;
                 if(group.runtimeDraws!=null){
+                    Draw first=layout.firstDraw.get(draw.part);
+                    boolean localVb0Override=first!=null&&!first.bindings.containsKey("vb0")&&draw.bindings.containsKey("vb0");
                     // Each input stream must stay observable at the same native slot, even when its resource changes.
+                    // When a section locally overrides vb0 (e.g. copy so0 stream-output buffer) mid-section while
+                    // position/blend are observed on the skinning pass, the runtime signature reads the skinning pass's
+                    // initial bindings; this is sound as long as the resulting resourceKey uniquely identifies the draw.
                     for(int stream=0;stream<3;stream++){
                         String logical=new String[]{"position","blend","texcoord"}[stream];
                         List<Object> entry=Json.arr(fields.get(logical),logical,2,2);
                         String slot=(String)entry.get(1),bound=draw.bindings.get(slot),target=draw.bindings.get(streamKey(stream));
-                        String initial=layout.firstDraw.get(draw.part).bindings.get(streamKey(stream));
-                        check(Objects.equals(initial,target)||draw.part.equals(entry.get(0))&&Objects.equals(bound,target),
-                            "动态顶点流的槽位或用途发生变化 "+draw.part+" "+slot);
+                        String initial=first==null?null:first.bindings.get(streamKey(stream));
+                        if(Objects.equals(initial,target)||(draw.part.equals(entry.get(0))&&Objects.equals(bound,target)))continue;
+                        if(stream<2&&!draw.part.equals(entry.get(0))&&localVb0Override&&initial!=null){
+                            if(sigDraw==draw){sigDraw=new Draw(draw.part,draw.bindings,draw.count,draw.start);sigDraw.base=draw.base;sigDraw.hash=draw.hash;sigDraw.issuer=draw.issuer;}
+                            sigDraw.bindings.put(streamKey(stream),initial);
+                            continue;
+                        }
+                        check(false,"动态顶点流的槽位或用途发生变化 "+draw.part+" "+slot);
                     }
                 }
                 int[] range=combo.subs.get(i);
                 String key=range[0]+","+range[1]+","+row[0]+","+row[1]+","+row[2];
                 LinkedHashSet<String> choices=identities.computeIfAbsent(key,k->new LinkedHashSet<>());
                 if(choices.size()>=32)continue;
-                String identity=logicSignature(Collections.singletonList(draw),true,layout.byName,layout.table,layout.mainNs,
+                String identity=logicSignature(Collections.singletonList(sigDraw),true,layout.byName,layout.table,layout.mainNs,
                     fields.keySet(),new StringBuilder());
-                if(identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1)choices.add(identity);
+                if(identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1){
+                    if(group.runtimeDraws!=null){
+                        String owner=keyOwner.putIfAbsent(draw.part+"\0"+identity,key);
+                        if(sigDraw!=draw)check(owner==null||owner.equals(key),"动态顶点流的槽位或用途发生变化 "+draw.part+" vb0");
+                    }
+                    choices.add(identity);
+                }
             }
             if(group.runtimeDraws!=null){
                 for(Object item:group.runtimeDraws){Map<String,Object> row=Json.obj(item,"runtimeDraw");
@@ -2605,7 +3120,7 @@ public final class ModelConverter {
                     continue;
                 }
                 if(low.equals("endif")){if(--depth<0)return;continue;}
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")){
+                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
                     if(depth<=1)guard=null;
                     continue;
                 }
@@ -2643,17 +3158,159 @@ public final class ModelConverter {
         return values.size()>1;
     }
 
-    /** At a branch join retain only bindings that agree on every incoming path. */
+    /** Bounded set of distinct binding snapshots across branches for zero-enumeration Vulkan runtime geometry. */
     private static final class GeometryBranch {
-        final Map<String,String> entry;
-        Map<String,String> exit;
+        static final int MAX_STATES=32;
+        final List<Map<String,String>> entry;
+        final List<Map<String,String>> exit=new ArrayList<>();
         boolean otherwise;
-        GeometryBranch(Map<String,String> entry){this.entry=new LinkedHashMap<>(entry);}
-        void merge(Map<String,String> bindings){
-            if(exit==null){exit=new LinkedHashMap<>(bindings);return;}
-            for(Map.Entry<String,String> binding:exit.entrySet())
-                if(!binding.getValue().equals(bindings.get(binding.getKey())))binding.setValue("");
-            for(String slot:bindings.keySet())exit.putIfAbsent(slot,"");
+        GeometryBranch(List<Map<String,String>> entry){this.entry=copyStates(entry);}
+        static List<Map<String,String>> copyStates(List<Map<String,String>> src){
+            List<Map<String,String>> out=new ArrayList<>(src.size());
+            for(Map<String,String> s:src)out.add(new LinkedHashMap<>(s));
+            return out;
+        }
+        boolean merge(List<Map<String,String>> states){
+            for(Map<String,String> s:states){
+                if(!exit.contains(s)){
+                    if(exit.size()>=MAX_STATES)return false;
+                    exit.add(new LinkedHashMap<>(s));
+                }
+            }
+            return true;
+        }
+    }
+    private static final class GeometryProjector {
+        static final String MAT_KEY="__mat";
+        final Ini ini;final File src;final Section projection;
+        final boolean explicitDraw,indexed;
+        final Deque<GeometryBranch> branches=new ArrayDeque<>();
+        List<Map<String,String>> states=new ArrayList<>();
+        final Map<String,String> emitted=new LinkedHashMap<>();
+        final Map<String,Integer> vertexKinds=new HashMap<>();
+        final Set<String> callStack=new HashSet<>();
+        Map<String,Resource> assets;
+        boolean conditionalGeometry;
+        GeometryProjector(Ini ini,File src,Section projection,boolean explicitDraw,boolean indexed,Map<String,Resource> assets){
+            this.ini=ini;this.src=src;this.projection=projection;this.explicitDraw=explicitDraw;this.indexed=indexed;this.assets=assets;
+            states.add(new LinkedHashMap<>());
+        }
+        boolean project(Section section,int depth)throws Exception{
+            if(depth>8)return false;
+            int baseDepth=branches.size();
+            Set<Integer> skip=ini.unmatched(section);
+            for(int li=0;li<section.lines.size();li++){
+                if(skip.contains(li))continue;
+                String line=section.lines.get(li);
+                String low=lower(line);
+                if(low.startsWith("if ")){branches.push(new GeometryBranch(states));continue;}
+                if(low.equals("endif")){
+                    if(branches.size()<=baseDepth)return false;
+                    GeometryBranch branch=branches.poll();
+                    if(!branch.merge(states))return false;
+                    if(!branch.otherwise&&!branch.merge(branch.entry))return false;
+                    states=branch.exit;continue;
+                }
+                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+                    if(branches.size()<=baseDepth)return false;
+                    GeometryBranch branch=branches.peek();if(branch.otherwise)return false;
+                    branch.otherwise=low.equals("else");
+                    if(!branch.merge(states))return false;
+                    states=GeometryBranch.copyStates(branch.entry);continue;
+                }
+                String[] pair=kv(line);if(pair==null)return false;
+                String command=pair[0];
+                boolean conditional=!branches.isEmpty()||depth>0;
+                if(command.equals("drawindexed")||command.equals("drawindexedinstanced")){
+                    boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
+                    if(!literal&&!pair[1].equalsIgnoreCase("auto"))return false;
+                    for(Map<String,String> state:states){
+                        if(!emitState(state))return false;
+                        projection.lines.add(line);
+                    }
+                    conditionalGeometry|=conditional||states.size()>1;
+                    continue;
+                }
+                if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[0-3]|vb[0-9]+")||command.startsWith("resource\\gimi\\"))){
+                    if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return false;
+                    if(command.startsWith("vb")){
+                        if(unbound(pair[1]))return false;
+                        if(assets==null)assets=resources(ini,src,ini.vars);
+                        int kind=streamKind(resource(assets,pair[1]));
+                        if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return false;
+                        vertexKinds.put(command,kind);
+                    }
+                    for(Map<String,String> state:states)state.put(command,pair[1]);
+                    dedupStates();
+                    conditionalGeometry|=conditional;
+                    continue;
+                }
+                if(command.equals("run")){
+                    String targetKey=lower(pair[1]);
+                    if(targetKey.contains("texfx"))return false;
+                    if(explicitDraw&&MATERIAL_CALLS.containsKey(targetKey)){
+                        boolean isGimi=targetKey.contains("\\gimi\\");
+                        for(Map<String,String> state:states){
+                            state.put(MAT_KEY,pair[1]);
+                            if(!isGimi)state.keySet().removeIf(k->k.startsWith("resource\\gimi\\"));
+                        }
+                        dedupStates();
+                        conditionalGeometry|=conditional;
+                        continue;
+                    }
+                    Section target=ini.sections.get(targetKey);
+                    if(target!=null){
+                        if(!callStack.add(targetKey))return false;
+                        try{if(!project(target,depth+1))return false;}
+                        finally{callStack.remove(targetKey);}
+                        continue;
+                    }
+                    if(conditional)return false;
+                }else if(command.startsWith("draw")&&(!command.equals("draw")||indexed||conditional)
+                         ||command.startsWith("pre ")||command.startsWith("post ")||
+                         (conditional&&(binding(command)||command.startsWith("resource")||command.equals("hash")||command.startsWith("match_")))){
+                    return false;
+                }
+                if(depth==0&&branches.isEmpty())projection.lines.add(line);
+            }
+            return branches.size()==baseDepth;
+        }
+        private void dedupStates(){
+            if(states.size()<=1)return;
+            List<Map<String,String>> uniq=new ArrayList<>(states.size());
+            for(Map<String,String> s:states)if(!uniq.contains(s))uniq.add(s);
+            states=uniq;
+        }
+        private boolean emitState(Map<String,String> state){
+            String prevMat=emitted.get(MAT_KEY),nextMat=state.get(MAT_KEY);
+            // commands() only clears MATERIAL_FIELDS on applyMaterial(); never mix material-call and raw states if prev had one.
+            if(prevMat!=null&&nextMat==null)return false;
+            boolean matInputChanged=false;
+            for(Iterator<Map.Entry<String,String>> it=emitted.entrySet().iterator();it.hasNext();){
+                Map.Entry<String,String> e=it.next();
+                String k=e.getKey();
+                if(MAT_KEY.equals(k))continue;
+                if(!state.containsKey(k)){
+                    if(k.equals("ib")||k.startsWith("vb"))return false;
+                    projection.lines.add(k+" = null");
+                    if(k.startsWith("ps-t")||k.startsWith("resource\\gimi\\"))matInputChanged=true;
+                    it.remove();
+                }
+            }
+            for(Map.Entry<String,String> bind:state.entrySet()){
+                String k=bind.getKey(),v=bind.getValue();
+                if(MAT_KEY.equals(k))continue;
+                if(!v.equals(emitted.get(k))){
+                    projection.lines.add(k+" = "+v);
+                    emitted.put(k,v);
+                    if(k.startsWith("ps-t")||k.startsWith("resource\\gimi\\"))matInputChanged=true;
+                }
+            }
+            if(nextMat!=null&&(matInputChanged||!nextMat.equals(prevMat))){
+                projection.lines.add("run = "+nextMat);
+                emitted.put(MAT_KEY,nextMat);
+            }
+            return true;
         }
     }
     /** Collect explicit draw snapshots along branches without evaluating their conditions. */
@@ -2680,50 +3337,10 @@ public final class ModelConverter {
                 else if(commands.stream().anyMatch(pair->pair[0].equals("drawindexed")&&pair[1].equalsIgnoreCase("auto")))unboundAuto.add(hash);
             }
             Section projection=new Section(section.name);
-            Deque<GeometryBranch> branches=new ArrayDeque<>();
-            Map<String,String> bindings=new LinkedHashMap<>(),emitted=new LinkedHashMap<>();
-            Map<String,Integer> vertexKinds=new HashMap<>();
-            for(String line:section.lines){String low=lower(line);
-                if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
-                if(low.equals("endif")){
-                    GeometryBranch branch=branches.poll();if(branch==null)return null;
-                    branch.merge(bindings);if(!branch.otherwise)branch.merge(branch.entry);
-                    bindings=branch.exit;continue;
-                }
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elif ")){
-                    GeometryBranch branch=branches.peek();if(branch==null||branch.otherwise)return null;
-                    branch.otherwise=low.equals("else");branch.merge(bindings);bindings=new LinkedHashMap<>(branch.entry);continue;
-                }
-                String[] pair=kv(line);if(pair==null)return null;
-                String command=pair[0];
-                boolean conditional=!branches.isEmpty();
-                if(command.equals("drawindexed")||command.equals("drawindexedinstanced")){
-                    boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
-                    if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
-                    if(bindings.containsValue("")||!bindings.keySet().containsAll(emitted.keySet()))return null;
-                    for(Map.Entry<String,String> bind:bindings.entrySet()){
-                        if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
-                    }
-                    emitted.putAll(bindings);
-                    conditionalGeometry|=conditional;
-                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[012]|vb[0-9]+"))){
-                    if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return null;
-                    if(command.startsWith("vb")){
-                        if(unbound(pair[1]))return null;
-                        if(assets==null)assets=resources(ini,src,ini.vars);
-                        int kind=streamKind(resource(assets,pair[1]));
-                        if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
-                        vertexKinds.put(command,kind);
-                    }
-                    bindings.put(command,pair[1]);
-                    conditionalGeometry|=conditional;
-                    continue;
-                }else if(command.startsWith("draw")&&(!command.equals("draw")||indexed||conditional)
-                         ||command.startsWith("pre ")||command.startsWith("post ")||command.equals("run")||
-                         (conditional&&(binding(command)||command.startsWith("resource")||command.equals("hash")||command.startsWith("match_"))))return null;
-                projection.lines.add(line);
-            }
-            if(!branches.isEmpty())return null;
+            GeometryProjector projector=new GeometryProjector(ini,src,projection,explicitDraw,indexed,assets);
+            if(!projector.project(section,0)||!projector.branches.isEmpty())return null;
+            assets=projector.assets;
+            conditionalGeometry|=projector.conditionalGeometry;
             projected.put(name,projection);
         }
         return conditionalGeometry&&Collections.disjoint(unboundAuto,explicitGeometry)?projected:null;
@@ -2836,8 +3453,26 @@ public final class ModelConverter {
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
         // the variables it depends on.
         List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
+        boolean needCollapse=condVars.size()>16;
+        if(!needCollapse&&!condVars.isEmpty()){
+            for(List<Integer> gr:groupVars(ini,condVars,false)){long t=1;for(int v:gr){t*=ini.choices.get(condVars.get(v)).size();if(t>MAX_ASSIGNMENTS){needCollapse=true;break;}}if(needCollapse)break;}
+        }
+        if(needCollapse&&!condVars.isEmpty()){
+            Set<String> written=writtenVariables(ini);
+            if(!written.isEmpty()){
+                List<String> pinned=new ArrayList<>(),keptVars=new ArrayList<>();
+                for(String v:condVars){if(written.contains(v))keptVars.add(v);else pinned.add(v);}
+                if(!pinned.isEmpty()&&!keptVars.isEmpty()){condVars=keptVars;log.append("已固定未写入的配置变量：").append(pinned).append('\n');}
+            }
+        }
+        Map<String,List<Integer>> effChoices=new LinkedHashMap<>();
+        for(Map.Entry<String,TreeSet<Integer>> e:ini.choices.entrySet())effChoices.put(e.getKey(),new ArrayList<>(e.getValue()));
+        ValueQuotient quotient=o.variants&&projected==null&&!condVars.isEmpty()
+            ?ValueQuotient.build(ini,condVars,ini.vars,effChoices)
+            :ValueQuotient.identity(effChoices);
+        if(quotient.collapsedValues>0)log.append("已自动合并等价变量取值：减少 ").append(quotient.collapsedValues).append(" 个冗余取值枚举\n");
         boolean sparse=allowSparse&&driven==null&&!componentReplay&&ini.geometrySelector==null
-            &&independentDrawSwitches(ini,condVars)&&groupVars(ini,condVars,false).size()==1;
+            &&quotient.collapsedValues==0&&independentDrawSwitches(ini,condVars)&&groupVars(ini,condVars,false).size()==1;
         boolean trySplit=!sparse&&allowSparse&&condVars.size()>1&&driven==null&&!componentReplay&&ini.geometrySelector==null;
         List<List<String>> named=new ArrayList<>();
         if(sparse){
@@ -2847,16 +3482,35 @@ public final class ModelConverter {
         }
         Map<Map<String,Integer>,String> sigCache=new HashMap<>();final Map<String,String> fmap=map;final List<Bones> fbones=bones;
         Sig sigOf0=a->{String x=sigCache.get(a);if(x==null){x=signature(ini,src,fbones,fmap,a,o.fallback);sigCache.put(new LinkedHashMap<>(a),x);}return x;};
-        Variation var;String[] sig;Random rnd=new Random(1);
+        Variation var=null;String[] sig=null;Random rnd=new Random(1);
+        PerDrawPlan perDrawPlan=null;boolean triedPerDraw=false;
+        boolean canPerDraw=o.variants&&projected==null&&driven==null&&!componentReplay&&ini.geometrySelector==null&&!sparse&&!condVars.isEmpty();
         // Groups that turn out to affect each other (two of them changed together draw something else than each changed
-        // alone predicts) are merged and checked again; a group too large to enumerate keeps its initial values.
+        // alone predicts) are merged and checked again; a group too large to enumerate tries PerDrawPlan before falling back to initial values.
         while(true){
+            boolean anyOverflow=false;
+            for(List<String> gr:named){java.math.BigInteger t=java.math.BigInteger.ONE;
+                for(String v:gr)t=t.multiply(java.math.BigInteger.valueOf(quotient.repChoices.get(v).size()));
+                if(t.compareTo(java.math.BigInteger.valueOf(MAX_ASSIGNMENTS))>0){anyOverflow=true;break;}}
+            if(anyOverflow&&canPerDraw&&!triedPerDraw){
+                triedPerDraw=true;
+                PerDrawPlan candidate=PerDrawPlan.build(ini,condVars,ini.vars,effChoices,quotient);
+                if(candidate.feasible){
+                    perDrawPlan=candidate;
+                    var=new Variation(ini,new ArrayList<>(),new ArrayList<>());
+                    sig=new String[perDrawPlan.runs.size()];
+                    for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(perDrawPlan.runs.get(i));
+                    log.append("按绘制段条件树剪枝：共 ").append(perDrawPlan.runs.size()).append(" 次求值（").append(perDrawPlan.patternCount)
+                       .append(" 种条件模式，剪枝 ").append(perDrawPlan.prunedBranches).append(" 个分支）\n");
+                    break;
+                }
+            }
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
             for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();java.math.BigInteger t=java.math.BigInteger.ONE;
-                for(String v:gr)t=t.multiply(java.math.BigInteger.valueOf(ini.choices.get(v).size()));
+                for(String v:gr)t=t.multiply(java.math.BigInteger.valueOf(quotient.repChoices.get(v).size()));
                 if(t.compareTo(java.math.BigInteger.valueOf(MAX_ASSIGNMENTS))>0){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
-            var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
+            var=new Variation(ini,quotient.repChoices,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(sparse){
                 Map<Integer,Integer> together=new LinkedHashMap<>();
                 for(int g=0;g<groups.size();g++)together.put(g,1-var.local(g,ini.vars));
@@ -2874,21 +3528,23 @@ public final class ModelConverter {
             boolean ok=true;for(int t=0;t<16&&ok;t++){Map<Integer,Integer> set=new LinkedHashMap<>();for(int g=0;g<groups.size();g++)if(rnd.nextBoolean())set.put(g,rnd.nextInt(var.size(g)));ok=consistent(ini,var,sig,set,sigOf0);}
             if(!ok){log.append("款式变量之间相互影响（同时修改多组时的绘制结果与分别修改时不一致），无法分组处理，仅转换默认款式\n");named.clear();continue;}
             break;}
-        List<Map<String,Integer>> kept=new ArrayList<>();Map<String,Integer> sigIndex=new LinkedHashMap<>();int[] sigOf=new int[var.runs.size()];
-        List<Integer> order=new ArrayList<>();for(int i=0;i<var.runs.size();i++)order.add(i);
+        List<Map<String,Integer>> evalRuns=perDrawPlan!=null?perDrawPlan.runs:var.runs;
+        List<Map<String,Integer>> kept=new ArrayList<>();Map<String,Integer> sigIndex=new LinkedHashMap<>();int[] sigOf=new int[evalRuns.size()];
+        List<Integer> order=new ArrayList<>();for(int i=0;i<evalRuns.size();i++)order.add(i);
         if(sparse){
-            final List<Map<String,Integer>> runs=var.runs;
+            final List<Map<String,Integer>> runs=evalRuns;
+            final List<String> sparseVars=condVars;
             order.subList(1,order.size()).sort((a,b)->{
-                for(String v:condVars){int c=Integer.compare(runs.get(a).get(v),runs.get(b).get(v));if(c!=0)return c;}return 0;
+                for(String v:sparseVars){int c=Integer.compare(runs.get(a).get(v),runs.get(b).get(v));if(c!=0)return c;}return 0;
             });
         }
-        for(int i:order){Integer c=sigIndex.get(sig[i]);if(c==null){c=kept.size();sigIndex.put(sig[i],c);kept.add(var.runs.get(i));}sigOf[i]=c;}
+        for(int i:order){Integer c=sigIndex.get(sig[i]);if(c==null){c=kept.size();sigIndex.put(sig[i],c);kept.add(evalRuns.get(i));}sigOf[i]=c;}
         timer.mark("款式分析与绘制去重");
         dest=dest.getCanonicalFile();File parent=dest.getParentFile();check(parent.isDirectory()||parent.mkdirs(),"无法创建输出根目录");check(o.replace||!dest.exists(),"输出目录已存在："+dest);
         check(!dest.getName().isEmpty()&&dest.getName().getBytes(StandardCharsets.UTF_8).length<=255,"模型名过长："+dest.getName());
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
         try{
-            if(projected==null&&ini.geometrySelector==null){
+            if(projected==null&&ini.geometrySelector==null&&perDrawPlan==null){
                 if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
                 else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
             }
@@ -2908,10 +3564,16 @@ public final class ModelConverter {
             Set<String> shown=new LinkedHashSet<>();
             Object replaceWhen=null;
             boolean independentLayers=!ini.transparencyPasses.isEmpty();
-            try{for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=drawTable(g,var,sigOf,kept.size(),shown);
-                Group gate=new Group(null,"replacement");
-                for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
-                if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
+            try{
+                if(perDrawPlan!=null){
+                    for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=perDrawPlan.drawTable(g,sigOf,kept.size(),shown);
+                }else{
+                    for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=drawTable(g,var,sigOf,kept.size(),shown,quotient);
+                    Group gate=new Group(null,"replacement");
+                    for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
+                    if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown,quotient).get(0),"replacement").get("when");
+                }
+            }
             catch(Entangled e){if(sparse||trySplit){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
                 check(sig[0].startsWith("replace\n"),"初始款式关闭替换，且其关联款式无法分组；不能把关闭状态转换成空模型");
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
@@ -2936,7 +3598,7 @@ public final class ModelConverter {
             ini.external.clear();
             for(String note:ini.compatibility)log.append(note).append('\n');
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
-            Resource face=faceTexture(ini,src,var.runs,log);List<Object> swaps=face==null?null:faceSwap(face,b);
+            Resource face=faceTexture(ini,src,evalRuns,log);List<Object> swaps=face==null?null:faceSwap(face,b);
             Map<String,Resource> effectAssets=shaderAssets(ini,src,log);
             timer.mark("网格、权重与款式校验");
             String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
@@ -2944,7 +3606,7 @@ public final class ModelConverter {
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
             if(!shown.isEmpty()){
                 List<Object> vars=new ArrayList<>();Map<String,Object> defaults=new LinkedHashMap<>();java.math.BigInteger product=java.math.BigInteger.ONE;
-                for(String k:var.names){if(!shown.contains(k))continue;List<Integer> values=var.values.get(var.names.indexOf(k));for(int x:values)check(Math.abs(x)<=1000000,"款式变量值过大："+k);vars.add(Json.of("name",k,"values",new ArrayList<Object>(values)));defaults.put(k,ini.vars.get(k));product=product.multiply(java.math.BigInteger.valueOf(values.size()));}
+                for(String k:(perDrawPlan!=null?perDrawPlan.effVars:var.names)){if(!shown.contains(k))continue;List<Integer> values=new ArrayList<>(ini.choices.get(k));for(int x:values)check(Math.abs(x)<=1000000,"款式变量值过大："+k);vars.add(Json.of("name",k,"values",new ArrayList<Object>(values)));defaults.put(k,ini.vars.get(k));product=product.multiply(java.math.BigInteger.valueOf(values.size()));}
                 check(vars.size()<=ModelManifest.MAX_VARIANT_VARS,"款式变量过多（"+vars.size()+" 个，上限 "+ModelManifest.MAX_VARIANT_VARS+"）");
                 manifest.put("variants",Json.of("vars",vars,"default",defaults));
                 log.append("款式变量：").append(shown).append("，").append(product).append(" 种取值组合（游戏内切换，无需重新转换）\n");}

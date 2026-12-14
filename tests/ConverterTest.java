@@ -360,6 +360,88 @@ public final class ConverterTest {
    List<List<Integer>> split=ModelConverter.groupVars(pIni,vars,true);
    ok(split.size()==12,"isolated range switches with ps-t0/else/!= must split into 12 singleton groups: "+split.size());
   }
+  {File qDir=new File(root,"quotient_test"),qOut=new File(root,"quotient_out");qDir.mkdirs();
+   for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(qDir,f).toPath());
+   ByteBuffer qIx=b(3*12);for(int i=0;i<3;i++)qIx.putInt(0).putInt(1).putInt(2);put(qDir,"Index.buf",qIx.array());
+   String qIni="[Constants]\nglobal persist $mode = 0\n"
+    +"[KeyMode]\nkey = m\ntype = cycle\n$mode = 0,1,2,3,4,5,6,7\n"
+    +ini.substring(ini.indexOf("[TextureOverridePosition]"),ini.indexOf("if $variant"))
+    +"if $mode == 0\n  drawindexed = 3, 0, 0\nelse\n  drawindexed = 3, 3, 0\nendif\n"
+    +ini.substring(ini.indexOf("[ResourcePosition]"));
+   put(qDir,"mod.ini",qIni);
+   StringBuilder qLog=new StringBuilder();
+   ModelConverter.convert(qDir,bones,qOut,10000107,"",true,dds->rgba,qLog);
+   ok(qLog.toString().contains("已自动合并等价变量取值：减少 6 个冗余取值枚举"),"ValueQuotient collapsed 6 redundant values: "+qLog);
+   ok(ModelManifest.read(qOut).vars.get("$mode").size()==8,"manifest keeps all 8 original choices");
+   Map<String,Integer> m5=Collections.singletonMap("$mode",5);
+   ok(Fixtures.draws(qOut,0,m5).size()==1&&((Number)Json.obj(Fixtures.draws(qOut,0,m5).get(0),"d").get("start")).intValue()==3,"expanded when predicate matches non-representative value 5");
+  }
+  // General regression: copy so0 stream-output buffer, elif, optional undefined ps-t*, local CommandList inlining,
+  // mid-section local vb0 override in indexPackedDraws, and >64 projected runtimeDraws in one part.
+  {File rtDir=new File(root,"runtime_general"),rtOut=new File(root,"runtime_general_out");rtDir.mkdirs();
+   for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Diffuse.dds"}){
+    Files.copy(new File(src,f).toPath(),new File(rtDir,f).toPath());
+    Files.copy(new File(src,f).toPath(),new File(rtDir,"Alt"+f).toPath());
+   }
+   ByteBuffer rtIx=b(70*12);for(int i=0;i<70;i++)rtIx.putInt(0).putInt(1).putInt(2);
+   put(rtDir,"Index.buf",rtIx.array());put(rtDir,"AltIndex.buf",rtIx.array());
+   StringBuilder ri=new StringBuilder("[Constants]\nglobal persist $style = 0\n");
+   ri.append("[KeyStyle]\nkey = s\ntype = cycle\n");
+   StringBuilder vals=new StringBuilder();for(int i=0;i<70;i++){if(i>0)vals.append(',');vals.append(i);}
+   ri.append("$style = ").append(vals).append("\n");
+   ri.append("[ResourceVB0]\n");
+   ri.append("[TextureOverrideAltPosition]\nhash = bbbb0001\nvb0 = ResourceAltPosition\n");
+   ri.append("[TextureOverrideAltBlend]\nhash = bbbb0002\nvb1 = ResourceAltBlend\nResourceVB0 = copy so0\n");
+   ri.append("[TextureOverridePosition]\nhash = 11111111\nvb0 = ResourcePosition\n");
+   ri.append("[TextureOverrideBlend]\nhash = 22222222\nvb1 = ResourceBlend\n");
+   ri.append("[TextureOverrideTexcoord]\nhash = 33333333\nvb1 = ResourceTexcoord\n");
+   ri.append("[TextureOverrideBody]\nhash = 44444444\nmatch_first_index = 0\nib = ResourceIndex\n");
+   ri.append("ps-t0 = ResourceMissingDiffuseTypo\nps-t1 = ResourceDiffuse\n");
+   ri.append("if $style == 0\n  run = CommandListStyle0\n");
+   for(int i=1;i<68;i++)ri.append("elif $style == ").append(i).append("\n  drawindexed = 3, ").append(i*3).append(", 0\n");
+   ri.append("else\n  vb0 = ResourceVB0\n  vb1 = ResourceAltTexcoord\n  ib = ResourceAltIndex\n  drawindexed = 3, 204, 0\nendif\n");
+   ri.append("[CommandListStyle0]\nps-t0 = ResourceDiffuse\ndrawindexed = 3, 0, 0\n");
+   ri.append("[ResourcePosition]\ntype = Buffer\nstride = 40\nfilename = Position.buf\n");
+   ri.append("[ResourceBlend]\ntype = Buffer\nstride = 32\nfilename = Blend.buf\n");
+   ri.append("[ResourceTexcoord]\ntype = Buffer\nstride = 12\nfilename = Texcoord.buf\n");
+   ri.append("[ResourceIndex]\nformat = R32_UINT\nfilename = Index.buf\n");
+   ri.append("[ResourceAltPosition]\ntype = Buffer\nstride = 40\nfilename = AltPosition.buf\n");
+   ri.append("[ResourceAltBlend]\ntype = Buffer\nstride = 32\nfilename = AltBlend.buf\n");
+   ri.append("[ResourceAltTexcoord]\ntype = Buffer\nstride = 12\nfilename = AltTexcoord.buf\n");
+   ri.append("[ResourceAltIndex]\nformat = R32_UINT\nfilename = AltIndex.buf\n");
+   ri.append("[ResourceDiffuse]\nfilename = Diffuse.dds\n");
+   put(rtDir,"mod.ini",ri.toString());
+   ModelConverter.Options rtOpt=new ModelConverter.Options().variants(true).replace(true);
+   rtOpt.indexedVulkan=true;rtOpt.resourceOnly=true;
+   StringBuilder rtLog=new StringBuilder();
+   ModelConverter.convert(rtDir,null,rtOut,0,rtOpt,dds->rgba,rtLog);
+   ok(rtLog.toString().contains("运行时几何：按原始 INI 执行"),"runtimeGeometrySections hit with copy so0 + elif + local CommandList + >64 draws: "+rtLog);
+   Map<String,Object> rtPart=Fixtures.part(rtOut,0);
+   List<Object> rtDraws=Json.arr(rtPart.get("runtimeDraws"),"runtimeDraws",69,1024);
+   ok(rtDraws.size()>=69,"runtimeDraws keeps all 69+ projected draws (>64): "+rtDraws.size());
+   ok(ModelManifest.read(rtOut)!=null,"ModelManifest reads runtimeDraws output cleanly");
+  }
+  // General regression: PerDrawPlan prunes >4096 non-Vulkan section-wide combinations when isolatedRanges rejects
+  // section splitting (due to in-section variable writes and nested conditions), emitting standard when:{vars,allow}.
+  {File pdDir=new File(root,"perdraw_test"),pdOut=new File(root,"perdraw_out");pdDir.mkdirs();
+   for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(pdDir,f).toPath());
+   ByteBuffer pdIx=b(16*12);for(int i=0;i<16;i++)pdIx.putInt(0).putInt(1).putInt(2);put(pdDir,"Index.buf",pdIx.array());
+   StringBuilder pdi=new StringBuilder("[Constants]\nglobal $blocked = 0\n");
+   for(int i=0;i<14;i++)pdi.append("global persist $s").append(i).append(" = 0\n");
+   for(int i=0;i<14;i++)pdi.append("[KeyS").append(i).append("]\nkey = ").append((char)('a'+i)).append("\ntype = cycle\n$s").append(i).append(" = 0,1\n");
+   pdi.append(ini.substring(ini.indexOf("[TextureOverridePosition]"),ini.indexOf("if $variant")));
+   pdi.append("$blocked = 0\ndrawindexed = 3, 0, 0\n");
+   for(int i=0;i<14;i++)pdi.append("if $s").append(i).append(" == 1\n  $blocked = 1\n  drawindexed = 3, ").append((i+1)*3).append(", 0\nendif\n");
+   pdi.append(ini.substring(ini.indexOf("[ResourcePosition]")));
+   put(pdDir,"mod.ini",pdi.toString());
+   StringBuilder pdLog=new StringBuilder();
+   ModelConverter.convert(pdDir,bones,pdOut,10000107,"",true,dds->rgba,pdLog);
+   ok(pdLog.toString().contains("按绘制段条件树剪枝"),"PerDrawPlan pruned 2^14=16384 non-Vulkan combinations: "+pdLog);
+   ModelManifest pdm=ModelManifest.read(pdOut);
+   ok(pdm.vars.size()==14,"PerDrawPlan preserved all 14 variant variables: "+pdm.vars.size());
+   Map<String,Integer> pick=new HashMap<>();for(int i=0;i<14;i++)pick.put("$s"+i,i==0||i==13?1:0);
+   ok(Fixtures.draws(pdOut,0,pick).size()==3,"PerDrawPlan when predicates activate base + $s0 + $s13 draws");
+  }
   System.out.println("Java converter: PASS (Hood by IB hash on Hat_Off, GIMI namespace textures by role, Alyosha by hash and name, groups that affect each other merged after a check, drawindexed = 0 ignored, variables enumerated per independent group, 3DMigoto === / !== / // / **, weights merged and sorted, variants by condition beyond 32 assignments, unweighted vertices repaired, GIBox model.json + model.bin, shared vb1, nested commands, inherited auto draw, component scopes, explicit overrides, real ambiguity, merged variants, conditional streams, targets, atomic replace keeping runtime files per character, skeleton.json, no-library conversion, strict JSON, binary interoperability)");
  }
 }
