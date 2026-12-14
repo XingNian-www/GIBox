@@ -1,7 +1,6 @@
 package com.gibox.tool;
 
 import android.content.Context;
-import android.graphics.Color;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -15,7 +14,7 @@ import android.widget.TextView;
 /** Keep the same window and buffer across key presses. Both keyboard hosts use this view. */
 final class KeyboardSurface extends FrameLayout {
     static final class Opacity {
-        private int percent = 92;
+        private int percent = 96;
         void apply(View content, boolean panel) {
             content.setAlpha((panel ? percent : Math.max(60, percent)) / 100f);
         }
@@ -24,7 +23,7 @@ final class KeyboardSurface extends FrameLayout {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             TextView label = new TextView(context);
-            label.setTextColor(Color.WHITE);
+            label.setTextColor(new KeyboardPanel.Palette(context).text);
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             label.setText("不透明度 " + percent + "%");
             row.addView(label);

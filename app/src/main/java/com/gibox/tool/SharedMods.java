@@ -62,11 +62,50 @@ public final class SharedMods {
         if(!failed.isEmpty())throw new IOException("同步 MOD 开关失败："+String.join("；",failed));
     }
     private static boolean payload(File dir){return ModelManifest.exists(dir);}
-    private static boolean runtime(String name){return name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
+    static boolean runtime(String name){return name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
     static void copy(File from,File to,boolean payloadOnly)throws Exception{
+        copy(from,to,payloadOnly,null);
+    }
+    /** Snapshot destinations in publish order, including any missing clients. */
+    List<File> outputs(String n){
+        name(n);
+        List<File> paths=new ArrayList<>();
+        paths.add(new File(cache,n));
+        for(File game:games.values())paths.add(new File(new File(game,"models"),n));
+        return paths;
+    }
+    // Link only from the destination's own outgoing snapshot, never between games or to the
+    // canonical copy. Verify the actual bytes, not a timestamp, a manifest CRC or the file size.
+    private static boolean reuse(File from,File to,File old) throws IOException {
+        if(old==null||from.length()<(256L<<10)||!Files.isRegularFile(old.toPath(),LinkOption.NOFOLLOW_LINKS)
+                ||from.length()!=old.length())return false;
+        // Android emulated storage may not allow hard links. Try before doing any extra reads.
+        try{Files.createLink(to.toPath(),old.toPath());}
+        catch(IOException|UnsupportedOperationException|SecurityException unsupported){return false;}
+        boolean match=false;
+        try{
+            if(!Files.isRegularFile(to.toPath(),LinkOption.NOFOLLOW_LINKS))return false;
+            try(DataInputStream a=new DataInputStream(new FileInputStream(from));
+                DataInputStream b=new DataInputStream(new FileInputStream(to))){
+                byte[] x=new byte[65536],y=new byte[x.length];
+                for(long left=from.length();left>0;left-=x.length){
+                    int count=(int)Math.min(left,x.length);
+                    a.readFully(x,0,count);b.readFully(y,0,count);
+                    if(!Arrays.equals(x,y))return false;
+                }
+                match=a.read()==-1&&b.read()==-1;
+            }catch(IOException unreadable){match=false;}
+            return match;
+        }finally{if(!match)Files.deleteIfExists(to.toPath());}
+    }
+    private static void copy(File from,File to,boolean payloadOnly,File old)throws Exception{
         Json.check(!Files.isSymbolicLink(from.toPath()),"转换目录不能包含符号链接："+from);
-        if(from.isDirectory()){Files.createDirectories(to.toPath());File[] list=from.listFiles();if(list==null)throw new IOException("无法读取 "+from);for(File child:list)if(!payloadOnly||!runtime(child.getName()))copy(child,new File(to,child.getName()),payloadOnly);}
-        else Files.copy(from.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING);
+        if(from.isDirectory()){
+            Files.createDirectories(to.toPath());File[] list=from.listFiles();if(list==null)throw new IOException("无法读取 "+from);
+            boolean reuseChildren=old!=null&&Files.isDirectory(old.toPath(),LinkOption.NOFOLLOW_LINKS);
+            for(File child:list)if(!payloadOnly||!runtime(child.getName()))
+                copy(child,new File(to,child.getName()),payloadOnly,reuseChildren?new File(old,child.getName()):null);
+        }else if(!reuse(from,to,old))Files.copy(from.toPath(),to.toPath(),StandardCopyOption.REPLACE_EXISTING);
     }
     private static boolean same(File a,File b)throws Exception{for(String name:new String[]{"model.json","texture.json","loading.json",LoadingImages.Profile.FILE,ModelManifest.BUNDLE}){File x=new File(a,name),y=new File(b,name);if(x.isFile()!=y.isFile())return false;if(x.isFile()&&!Arrays.equals(Files.readAllBytes(x.toPath()),Files.readAllBytes(y.toPath())))return false;}return true;}
     private static String marker(File dir)throws Exception{File f=new File(dir,MARK);return f.isFile()?new String(Files.readAllBytes(f.toPath()),StandardCharsets.UTF_8):"";}
@@ -80,17 +119,18 @@ public final class SharedMods {
     public <T> T convert(java.util.concurrent.Callable<T> action)throws Exception{synchronized(modelLock){return action.call();}}
     private void remember(File source)throws Exception{
         String n=source.getName();name(n);Json.check(payload(source),"没有可分发的转换产物："+n);Files.createDirectories(cache.getParentFile().toPath());
-        File stage=Files.createTempDirectory(cache.getParentFile().toPath(),".shared-convert-").toFile();try{copy(source,stage,true);String generation=UUID.randomUUID().toString();write(new File(stage,MARK),generation);replace(stage,new File(cache,n),false);write(new File(source,MARK),generation);}finally{if(stage.exists())ModelConverter.remove(stage);}
+        File stage=Files.createTempDirectory(cache.getParentFile().toPath(),".shared-convert-").toFile();try{copy(source,stage,true,new File(cache,n));String generation=UUID.randomUUID().toString();write(new File(stage,MARK),generation);replace(stage,new File(cache,n),false);write(new File(source,MARK),generation);}finally{if(stage.exists())ModelConverter.remove(stage);}
     }
     private void deploy(String pkg,String n,boolean migration)throws Exception{
         File source=new File(cache,n),dest=new File(new File(root(pkg),"models"),n);String generation=marker(source);if(payload(dest)&&generation.equals(marker(dest)))return;
-        Files.createDirectories(root(pkg).toPath());File stage=Files.createTempDirectory(root(pkg).toPath(),".shared-deploy-").toFile();try{copy(source,stage,false);
-            if(payload(dest)&&same(source,dest)){File[] files=dest.listFiles();if(files!=null)for(File f:files)if(runtime(f.getName())&&!f.getName().equals(MARK)&&!f.getName().endsWith(".tmp"))copy(f,new File(stage,f.getName()),false);}
+        boolean present=payload(dest),sameModel=present&&same(source,dest),backup=migration&&present&&!sameModel;
+        Files.createDirectories(root(pkg).toPath());File stage=Files.createTempDirectory(root(pkg).toPath(),".shared-deploy-").toFile();try{copy(source,stage,false,backup?null:dest);
+            if(sameModel){File[] files=dest.listFiles();if(files!=null)for(File f:files)if(runtime(f.getName())&&!f.getName().equals(MARK)&&!f.getName().endsWith(".tmp"))copy(f,new File(stage,f.getName()),false,null);}
             else if(TextureMod.is(source)&&TextureMod.is(dest)){
                 File mapping=new File(dest,"texture-mapping.json");
                 if(mapping.isFile()&&ModelConverter.sameCharacter(source,dest))copy(mapping,new File(stage,mapping.getName()),false);
             }
-            replace(stage,dest,migration&&payload(dest)&&!same(source,dest));
+            replace(stage,dest,backup);
         }finally{if(stage.exists())ModelConverter.remove(stage);}
     }
     /** Existing conversions are adopted once, active game's copy first; no converter is run during migration. */

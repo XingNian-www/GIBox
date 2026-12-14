@@ -9,34 +9,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -102,8 +92,6 @@ class VirtualKeyboardOverlayService : Service() {
 
     private data class LoadedMod(
         val name: String,
-        val label: String,
-        val enabled: Boolean,
         val manifest: ModelManifest?,
         val variants: Variants?,
         val keySet: KeyBinds.KeySet,
@@ -115,6 +103,7 @@ class VirtualKeyboardOverlayService : Service() {
 
     private var pkg: String = Control.GAMES[0]
     private var preferredMod: String? = null
+    private var modLabels = KeyboardModLabels()
     private var loadedMods: List<LoadedMod> = emptyList()
     private var activeModIndex: Int = 0
     private var currentVarsByMod: MutableMap<String, MutableMap<String, Int>> = HashMap()
@@ -123,11 +112,9 @@ class VirtualKeyboardOverlayService : Service() {
     private val activeHoldsByMod: MutableMap<String, MutableSet<String>> = HashMap()
 
     private var expanded = false
-    private var mode = 0 // 0=Smart, 1=PC Keyboard, 2=Numpad
-    private var heldMods = 0
-    private var showFnRow = false
+    private val panel = KeyboardPanel.State()
     private val opacity = KeyboardSurface.Opacity()
-    private var feedback = "点亮键帽即可实时切换游戏内款式"
+    private var feedback = "点击按键切换款式 · 拖动左上角移动键盘"
 
     private var rootView: KeyboardSurface? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -176,6 +163,7 @@ class VirtualKeyboardOverlayService : Service() {
 
     override fun onDestroy() {
         running = false
+        mainHandler.removeCallbacks(checkSelection)
         detachView()
         worker.shutdownNow()
         super.onDestroy()
@@ -223,28 +211,32 @@ class VirtualKeyboardOverlayService : Service() {
 
     private fun activeMod(): LoadedMod? = loadedMods.getOrNull(activeModIndex)
 
-    private fun reloadModsAsync() {
+    private var lastSelection: Set<String>? = null
+    private val checkSelection = Runnable { if (expanded) reloadModsAsync(true) }
+
+    private fun reloadModsAsync(onlyIfChanged: Boolean = false) {
+        mainHandler.removeCallbacks(checkSelection)
+        val previous = if (onlyIfChanged) lastSelection else null
         val targetPkg = pkg
         worker.execute {
+            val ctl = Control.load(targetPkg)
+            val selected = Control.activeMods(ctl)
+            if (previous == selected) {
+                mainHandler.post { if (running && expanded && pkg == targetPkg) scheduleSelectionCheck() }
+                return@execute
+            }
+            val titles = KeyboardModLabels()
             val result = runCatching {
-                val ctl = Control.load(targetPkg)
-                val selected = LinkedHashSet<String>()
-                val selArr = ctl.optJSONArray("selected")
-                if (selArr != null) {
-                    for (i in 0 until selArr.length()) selArr.optString(i).takeIf { it.isNotEmpty() }?.let(selected::add)
-                }
                 val labels = Labels.read(File(filesDir, "labels/library.json"))
                 val allMods = Importer.list(Control.mods(filesDir), Control.models(targetPkg))
                 val varsObj = ctl.optJSONObject("variables")
                 val varsMap = HashMap<String, MutableMap<String, Int>>()
                 val enabledList = ArrayList<LoadedMod>()
-                val otherList = ArrayList<LoadedMod>()
                 for (m in allMods) {
                     if (!m.converted || m.model == null) continue
-                    val isEn = selected.contains(m.name)
-                    if (!isEn && m.name != preferredMod) continue
+                    if (m.name !in selected) continue
                     val ks = KeyBinds.load(m.model, m.source)
-                    if (ks.isEmpty()) continue
+                    if (!ks.hasKeyboardKeys()) continue
                     val manifest = runCatching { ModelManifest.read(m.model) }.getOrNull()
                     val variants = manifest?.let(Variants::fromManifest)
                     val cur = LinkedHashMap<String, Int>()
@@ -258,43 +250,36 @@ class VirtualKeyboardOverlayService : Service() {
                         }
                     }
                     varsMap[m.name] = cur
-                    val display = labels[m.name]?.takeIf { it.isNotBlank() } ?: m.name
-                    val lm = LoadedMod(m.name, display, isEn && ctl.optBoolean("enabled", false), manifest, variants, ks)
-                    if (isEn) enabledList.add(lm) else otherList.add(lm)
+                    titles.add(m.name, manifest, labels[m.name])
+                    enabledList.add(LoadedMod(m.name, manifest, variants, ks))
                 }
-                // Fallback: if no enabled mod has keys, also scan any converted mod with keys so the user still sees something useful.
-                if (enabledList.isEmpty() && otherList.isEmpty()) {
-                    for (m in allMods) {
-                        if (!m.converted || m.model == null) continue
-                        val ks = KeyBinds.load(m.model, m.source)
-                        if (ks.isEmpty()) continue
-                        val manifest = runCatching { ModelManifest.read(m.model) }.getOrNull()
-                        val variants = manifest?.let(Variants::fromManifest)
-                        val cur = LinkedHashMap<String, Int>()
-                        if (variants != null) cur.putAll(variants.defaults)
-                        varsMap[m.name] = cur
-                        val display = labels[m.name]?.takeIf { it.isNotBlank() } ?: m.name
-                        otherList.add(LoadedMod(m.name, display, false, manifest, variants, ks))
-                        if (otherList.size >= 8) break
-                    }
-                }
-                Pair(enabledList + otherList, varsMap)
+                titles.finish()
+                Pair(enabledList, varsMap)
             }.getOrNull()
-
-            if (result != null) {
-                mainHandler.post {
-                    loadedMods = result.first
-                    currentVarsByMod = result.second
-                    val pref = preferredMod
-                    if (pref != null) {
-                        val idx = loadedMods.indexOfFirst { it.name == pref }
-                        if (idx >= 0) activeModIndex = idx
-                    }
-                    if (activeModIndex >= loadedMods.size) activeModIndex = 0
-                    if (expanded) rebuildView()
+            mainHandler.post {
+                if (!running || targetPkg != pkg) return@post
+                val old = activeMod()?.name
+                lastSelection = if (result == null) null else selected
+                loadedMods = result?.first.orEmpty()
+                currentVarsByMod = result?.second ?: HashMap()
+                sessionRawByMod.keys.retainAll(currentVarsByMod.keys)
+                cycleIndicesByMod.keys.retainAll(currentVarsByMod.keys)
+                activeHoldsByMod.keys.retainAll(currentVarsByMod.keys)
+                activeModIndex = loadedMods.indexOfFirst { it.name == preferredMod }.coerceAtLeast(0)
+                preferredMod = activeMod()?.name
+                if (old != preferredMod || !modLabels.sameAs(titles)) feedback = titles.status(preferredMod.orEmpty())
+                modLabels = titles
+                if (expanded) {
+                    rebuildView()
+                    scheduleSelectionCheck()
                 }
             }
         }
+    }
+
+    private fun scheduleSelectionCheck() {
+        mainHandler.removeCallbacks(checkSelection)
+        mainHandler.postDelayed(checkSelection, 1200L)
     }
 
     private fun fireOverlayKey(code: String, mods: Int) {
@@ -305,12 +290,12 @@ class VirtualKeyboardOverlayService : Service() {
         val holds = activeHoldsByMod.getOrPut(m.name) { HashSet() }
         val result = KeyBinds.trigger(
             m.keySet, code, mods, curModelVars, sessionRaw,
-            m.variants?.values, m.variants?.defaults, cycles, holds, m.enabled,
+            m.variants?.values, m.variants?.defaults, cycles, holds, true,
         )
         sessionRaw.clear()
         sessionRaw.putAll(result.rawState)
         curModelVars.putAll(result.modelUpdates)
-        feedback = result.summary
+        feedback = KeyboardPanel.keyTitle(KeyBinds.KeyChord(code, mods, 0, false, ""))
         if (result.handled()) {
             val targetPkg = pkg
             val modelName = m.name
@@ -321,10 +306,10 @@ class VirtualKeyboardOverlayService : Service() {
                     if (actions.isNotEmpty()) {
                         actions.forEachIndexed { idx, act ->
                             val vWrite = if (idx == actions.lastIndex) updates else emptyMap()
-                            Control.keyInputWithVariables(targetPkg, modelName, act.file, act.section, act.back, act.select, act.hold, vWrite)
+                            Control.overlayKey(targetPkg, modelName, act, vWrite)
                         }
                     } else if (updates.isNotEmpty()) {
-                        Control.setVariables(targetPkg, modelName, updates)
+                        Control.overlayVariables(targetPkg, modelName, updates)
                     }
                     AppLog.info(targetPkg, "VirtualKeyboard", "overlay $modelName: ${result.summary}")
                 }
@@ -373,9 +358,13 @@ class VirtualKeyboardOverlayService : Service() {
         }
 
     private fun rebuildView() {
-        val (sw, _) = screenSize()
-        val newView = if (expanded) buildPanelView(sw) else buildBubbleView()
-        val width = if (expanded) min(dp(470f), (sw * 0.94f).roundToInt()) else dp(46f)
+        val (sw, sh) = screenSize()
+        val width = if (expanded) panel.width(this, sw) else dp(46f)
+        val newView = if (expanded) buildPanelView(width) else buildBubbleView()
+        if (expanded) {
+            panelX = panelX.coerceIn(0, (sw - width).coerceAtLeast(0))
+            panelY = KeyboardPanel.fit(newView, width, sh, panelY, dp(8f))
+        }
         val lp = makeLayoutParams(if (expanded) panelX else bubbleX, if (expanded) panelY else bubbleY, width)
         if (!expanded) lp.height = width
         val previous = layoutParams
@@ -393,23 +382,9 @@ class VirtualKeyboardOverlayService : Service() {
         }.onFailure { android.util.Log.e("GIBox", "keyboard overlay mount failed", it) }
     }
 
-    private fun roundedBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Float = 10f, strokeDp: Float = 1f): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = dp(radiusDp).toFloat()
-            if (stroke != Color.TRANSPARENT) setStroke(dp(strokeDp), stroke)
-        }
-
     private fun buildBubbleView(): View {
         val size = dp(46f)
-        val tv = TextView(this).apply {
-            text = "⌨"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.argb(215, 24, 28, 38), Color.argb(200, 99, 179, 237), radiusDp = 23f, strokeDp = 1.5f)
-            layoutParams = ViewGroup.LayoutParams(size, size)
-        }
+        val tv = KeyboardPanel.bubble(this)
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
@@ -438,6 +413,7 @@ class VirtualKeyboardOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
+                        loadedMods = emptyList()
                         expanded = true
                         reloadModsAsync()
                         rebuildView()
@@ -455,302 +431,23 @@ class VirtualKeyboardOverlayService : Service() {
         return tv
     }
 
-    private fun buildPanelView(screenW: Int): View {
-        val accent = Color.rgb(96, 178, 255)
-        val accentFill = Color.argb(72, 96, 178, 255)
-        val cardBg = Color.argb(232, 18, 22, 30)
-        val keyBg = Color.argb(215, 36, 42, 56)
-        val borderMuted = Color.argb(120, 148, 163, 184)
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(cardBg, Color.argb(160, 96, 178, 255), radiusDp = 14f, strokeDp = 1f)
-            setPadding(dp(8f), dp(6f), dp(8f), dp(8f))
-        }
-
-        // 1) Draggable header bar
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2f), dp(2f), dp(2f), dp(4f))
-        }
-        val titleTv = TextView(this).apply {
-            text = "⋮ 虚拟键盘"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(dp(4f), dp(2f), dp(6f), dp(2f))
-        }
-        header.addView(titleTv)
-        attachDrag(header)
-
-        // Mode switcher pills
-        listOf(0 to "智能", 1 to "键盘", 2 to "小键盘").forEach { (m, label) ->
-            val on = mode == m
-            header.addView(pillButton(label, on, accent, accentFill, keyBg, borderMuted) {
-                mode = m
-                rebuildView()
-            })
-        }
-
-        // Spacer
-        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-
-        header.addView(pillButton("刷", false, accent, accentFill, keyBg, borderMuted) {
-            feedback = "已刷新启用 MOD 列表"
-            reloadModsAsync()
-        })
-        header.addView(pillButton("—", false, accent, accentFill, keyBg, borderMuted) {
-            expanded = false
-            rebuildView()
-        })
-        root.addView(header)
-        opacity.addSlider(root, this)
-
-        // 2) Active MOD selector strip
-        if (loadedMods.isNotEmpty()) {
-            val hsv = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-            val modRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            loadedMods.forEachIndexed { idx, lm ->
-                val sel = idx == activeModIndex
-                val txt = if (lm.enabled) lm.label else "${lm.label}(未启)"
-                modRow.addView(pillButton(txt, sel, accent, accentFill, keyBg, borderMuted, maxChars = 14) {
-                    activeModIndex = idx
-                    preferredMod = lm.name
-                    heldMods = 0
-                    feedback = "已切换目标：${lm.label}"
-                    rebuildView()
-                })
-            }
-            hsv.addView(modRow)
-            root.addView(hsv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(4f)
-            })
-        }
-
-        // 3) Status feedback line
+    private fun buildPanelView(width: Int): View {
         val active = activeMod()
-        val statusTv = TextView(this).apply {
-            text = if (active == null) "当前没有带 PC 按键的 MOD（请先导入或启用 MOD）" else feedback
-            setTextColor(Color.rgb(186, 230, 253))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            background = roundedBg(Color.argb(60, 56, 189, 248), Color.TRANSPARENT, radiusDp = 6f)
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-        }
-        root.addView(statusTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(6f)
-        })
-
-        if (active == null) return root
-
-        val keySet = active.keySet
-        val boundForMods = keySet.boundKeysForMods(heldMods)
-        val usedMods = keySet.usedModifierMask()
-
-        when (mode) {
-            0 -> {
-                // Smart keycaps grid inside bounded ScrollView
-                val buttons = keySet.smartButtons()
-                val rawState = KeyBinds.buildRawState(
-                    keySet, currentVarsByMod[active.name], sessionRawByMod[active.name],
-                )
-                val cycles = cycleIndicesByMod[active.name]
-                val holds = activeHoldsByMod[active.name]
-                val cols = if (screenW >= dp(600f)) 4 else 3
-                val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                var rowLayout: LinearLayout? = null
-                buttons.forEachIndexed { i, btn ->
-                    if (i % cols == 0) {
-                        rowLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                        grid.addView(rowLayout, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            bottomMargin = dp(4f)
-                        })
-                    }
-                    val step = if (btn.primary.type == "cycle" && btn.primary.presets.isNotEmpty()) {
-                        val idx = KeyBinds.currentCycleIndex(btn.primary, rawState, keySet.defaults, cycles?.get(btn.primary.stateKey()))
-                        if (idx >= 0) " ${idx + 1}/${btn.primary.presets.size}" else ""
-                    } else if (btn.primary.type == "hold") {
-                        if (holds?.contains(btn.primary.stateKey()) == true) " [按住]" else ""
-                    } else ""
-
-                    val cell = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = roundedBg(keyBg, Color.argb(150, 96, 178, 255), radiusDp = 8f)
-                        setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
-                        setOnClickListener { fireOverlayKey(btn.chord.key, btn.chord.reqMods) }
-                    }
-                    cell.addView(TextView(this).apply {
-                        text = btn.chord.label() + step
-                        setTextColor(accent)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                        setTypeface(null, Typeface.BOLD)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    cell.addView(TextView(this).apply {
-                        text = btn.label
-                        setTextColor(Color.WHITE)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    rowLayout?.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = if (i % cols == cols - 1) 0 else dp(4f)
-                    })
-                }
-                // Fill trailing empty slots on last row for alignment
-                val rem = buttons.size % cols
-                if (rem != 0) {
-                    repeat(cols - rem) {
-                        rowLayout?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-                    }
-                }
-                val maxScrollH = dp(185f)
-                val scroll = ScrollView(this).apply {
-                    isVerticalScrollBarEnabled = true
-                    addView(grid)
-                }
-                root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (buttons.size > cols * 3) height = maxScrollH
-                })
-            }
-
-            1 -> {
-                // Full compact PC keyboard
-                root.addView(buildOverlayModRow(usedMods, showFnToggle = true, accent, accentFill, keyBg, borderMuted))
-                if (showFnRow) root.addView(buildOverlayKeyRow(PC_FN_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-                root.addView(buildOverlayKeyRow(PC_NUM_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-                root.addView(buildOverlayKeyRow(PC_TOP_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-                root.addView(buildOverlayKeyRow(PC_MID_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-                root.addView(buildOverlayKeyRow(PC_BOT_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-                root.addView(buildOverlayKeyRow(PC_NAV_ROW, boundForMods, accent, accentFill, keyBg, borderMuted))
-            }
-
-            else -> {
-                // Numpad + arrows
-                root.addView(buildOverlayModRow(usedMods, showFnToggle = false, accent, accentFill, keyBg, borderMuted))
-                for (r in PC_NUMPAD_ROWS) {
-                    root.addView(buildOverlayKeyRow(r, boundForMods, accent, accentFill, keyBg, borderMuted, tall = true))
-                }
+        panel.select(active?.name.orEmpty())
+        val ui = KeyboardPanel(this, panel, width, opacity, ::rebuildView,
+            { feedback = "刷新 MOD 列表"; reloadModsAsync() },
+            { expanded = false; rebuildView() })
+        attachDrag(ui.header)
+        loadedMods.forEachIndexed { index, mod ->
+            ui.chip(modLabels.title(mod.name), index == activeModIndex) {
+                activeModIndex = index
+                preferredMod = mod.name
+                feedback = modLabels.status(mod.name)
+                rebuildView()
             }
         }
-        return root
-    }
-
-    private fun buildOverlayModRow(
-        usedMods: Int,
-        showFnToggle: Boolean,
-        accent: Int,
-        accentFill: Int,
-        keyBg: Int,
-        borderMuted: Int,
-    ): LinearLayout {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(KeyBinds.MOD_CTRL to "CTRL", KeyBinds.MOD_ALT to "ALT", KeyBinds.MOD_SHIFT to "SHIFT").forEach { (bit, label) ->
-            val latched = (heldMods and bit) != 0
-            val used = (usedMods and bit) != 0
-            val tv = TextView(this).apply {
-                text = if (used && !latched) "$label •" else label
-                gravity = Gravity.CENTER
-                setTextColor(if (latched) Color.BLACK else if (used) accent else Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTypeface(null, Typeface.BOLD)
-                background = roundedBg(
-                    if (latched) accent else if (used) accentFill else keyBg,
-                    if (latched || used) accent else borderMuted,
-                    radiusDp = 6f,
-                )
-                setPadding(dp(4f), dp(5f), dp(4f), dp(5f))
-                setOnClickListener {
-                    heldMods = heldMods xor bit
-                    rebuildView()
-                }
-            }
-            row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(4f)
-            })
-        }
-        if (showFnToggle) {
-            val fnTv = TextView(this).apply {
-                text = "F1-12"
-                gravity = Gravity.CENTER
-                setTextColor(if (showFnRow) accent else Color.LTGRAY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                background = roundedBg(if (showFnRow) accentFill else keyBg, if (showFnRow) accent else borderMuted, radiusDp = 6f)
-                setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
-                setOnClickListener {
-                    showFnRow = !showFnRow
-                    rebuildView()
-                }
-            }
-            row.addView(fnTv)
-        }
-        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(4f)
-        }
-        return row
-    }
-
-    private fun buildOverlayKeyRow(
-        keys: List<String>,
-        bound: Set<String>,
-        accent: Int,
-        accentFill: Int,
-        keyBg: Int,
-        borderMuted: Int,
-        tall: Boolean = false,
-    ): LinearLayout {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        keys.forEachIndexed { idx, code ->
-            val hit = bound.contains(code)
-            val tv = TextView(this).apply {
-                text = KeyBinds.KeyChord.prettyKey(code).replace("NUM ", "N")
-                gravity = Gravity.CENTER
-                maxLines = 1
-                setTextColor(if (hit) accent else Color.argb(200, 226, 232, 240))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (code.length > 3 && !tall) 9f else 11f)
-                setTypeface(null, if (hit) Typeface.BOLD else Typeface.NORMAL)
-                background = roundedBg(if (hit) accentFill else keyBg, if (hit) accent else borderMuted, radiusDp = 6f)
-                setPadding(dp(1f), dp(if (tall) 8f else 6f), dp(1f), dp(if (tall) 8f else 6f))
-                setOnClickListener { fireOverlayKey(code, heldMods) }
-            }
-            val w = if (code == "SPACE") 1.8f else if (code.length > 3 && !tall) 1.25f else 1f
-            row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w).apply {
-                if (idx < keys.lastIndex) marginEnd = dp(3f)
-            })
-        }
-        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(3f)
-        }
-        return row
-    }
-
-    private fun pillButton(
-        text: String,
-        active: Boolean,
-        accent: Int,
-        accentFill: Int,
-        idleBg: Int,
-        border: Int,
-        maxChars: Int = 0,
-        onClick: () -> Unit,
-    ): TextView {
-        val shown = if (maxChars > 0 && text.length > maxChars) text.take(maxChars - 1) + "…" else text
-        return TextView(this).apply {
-            this.text = shown
-            gravity = Gravity.CENTER
-            setTextColor(if (active) accent else Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-            background = roundedBg(if (active) accentFill else idleBg, if (active) accent else border, radiusDp = 7f)
-            setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
-            setOnClickListener { onClick() }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(4f)
-            }
-        }
+        val name = panel.target
+        return ui.finish(feedback, active?.keySet, activeHoldsByMod[name], ::fireOverlayKey)
     }
 
     private fun attachDrag(handle: View) {
@@ -770,8 +467,8 @@ class VirtualKeyboardOverlayService : Service() {
                     val (sw, sh) = screenSize()
                     val dx = (ev.rawX - downRawX).roundToInt()
                     val dy = (ev.rawY - downRawY).roundToInt()
-                    lp.x = (startX + dx).coerceIn(0, (sw - dp(80f)).coerceAtLeast(0))
-                    lp.y = (startY + dy).coerceIn(dp(8f), (sh - dp(80f)).coerceAtLeast(dp(8f)))
+                    lp.x = (startX + dx).coerceIn(0, (sw - lp.width).coerceAtLeast(0))
+                    lp.y = (startY + dy).coerceIn(dp(8f), (sh - (rootView?.height ?: 0) - dp(8f)).coerceAtLeast(dp(8f)))
                     panelX = lp.x; panelY = lp.y
                     runCatching { wm.updateViewLayout(rootView, lp) }
                     true

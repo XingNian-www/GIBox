@@ -175,6 +175,9 @@ internal fun SettingsScreen(state: AppState, target: String?) {
                 "新导入或重新转换时生效。模型贴图和纯贴图的回退图默认上限 1K，高分辨率会增加内存和存储占用",
                 modifier = focusRow("MOD 贴图分辨率", target), change = state::setTextureResolution)
             Divider()
+            ActionRow("清理转换缓存", "贴图缓存上限 512 MiB，空间不足时自动跳过写入。清理不影响已安装的 MOD。",
+                enabled = state.busy == null, modifier = focusRow("清理转换缓存", target), click = state::clearConversionCache)
+            Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {
                     "match" -> "模型上传时计算 hash 匹配角色 NPC 和怪物部件"

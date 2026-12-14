@@ -175,7 +175,9 @@ public final class ModLibrary {
         return o;
     }
     static void setOverride(File mod, String key, String value) throws Exception {
-        Map<String, String> o = overrides(mod); if (value == null) o.remove(key); else o.put(key, value);
+        Map<String, String> o = overrides(mod);
+        if (value != null && value.equals(o.get(key))) return;
+        if (value == null) o.remove(key); else o.put(key, value);
         StringBuilder s = new StringBuilder(); for (Map.Entry<String, String> e : o.entrySet()) s.append(e.getKey()).append(' ').append(e.getValue()).append('\n');
         File tmp = new File(mod, ".gibox.tmp"); Files.write(tmp.toPath(), s.toString().getBytes(StandardCharsets.UTF_8));
         Files.move(tmp.toPath(), new File(mod, "modelswap.txt").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);

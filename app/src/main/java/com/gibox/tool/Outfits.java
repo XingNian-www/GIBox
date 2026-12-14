@@ -93,24 +93,19 @@ public final class Outfits {
         Guess g = new Guess(); if (of(character).isEmpty() || hashes.isEmpty()) return g;
         // Look up all known owners of a hash before deciding which outfit it names for this character.
         DeviceHashes tables = DeviceHashes.load(sharedDir);
-        Map<String, Set<String>> pc = new HashMap<>();
-        try { Map<String, Object> j = Json.obj(Json.read(new File(sharedDir, "pc-hashes.json"), 64L << 20), "pc-hashes.json");
-            for (Object c : Json.arr(j.get("characters"), "characters", 0, 1024)) { Map<String, Object> ch = Json.obj(c, "character");
-                if (ch.get("components") instanceof List) for (Object p : (List<?>) ch.get("components")) { Object ib = p instanceof Map ? ((Map<?, ?>) p).get("ib") : null;
-                    if (ib instanceof String && !((String) ib).isEmpty()) pc.computeIfAbsent(((String) ib).toLowerCase(Locale.ROOT), k -> new TreeSet<>()).add(String.valueOf(ch.get("name"))); } } }
-        catch (Exception ignored) {}
         Map<Outfit, List<String>> votes = new LinkedHashMap<>();
         for (String h : hashes) {
             Outfit o = null; String why = null;
+            Set<String> pc = tables.pcOutfits(h);
             Set<Outfit> device = new LinkedHashSet<>();
             for (DeviceHashes.Mesh m : tables.meshes(h)) {
                 Outfit d = byPrefab(m.avatar);
                 if (d != null && d.character == character) device.add(d);
             }
             if (device.size() == 1) { o = device.iterator().next(); why = h + "（手机哈希表：" + o.prefab + "）"; }
-            else if (device.isEmpty() && pc.containsKey(h)) {
-                Set<Outfit> named = new LinkedHashSet<>(); for (String n : pc.get(h)) { Outfit x = byPc(n); if (x != null && x.character == character) named.add(x); }
-                if (named.size() == 1) { o = named.iterator().next(); why = h + "（PC " + String.join("/", pc.get(h)) + "）"; }
+            else if (device.isEmpty() && !pc.isEmpty()) {
+                Set<Outfit> named = new LinkedHashSet<>(); for (String n : pc) { Outfit x = byPc(n); if (x != null && x.character == character) named.add(x); }
+                if (named.size() == 1) { o = named.iterator().next(); why = h + "（PC " + String.join("/", pc) + "）"; }
             }
             if (o != null) votes.computeIfAbsent(o, k -> new ArrayList<>()).add(why);
         }

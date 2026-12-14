@@ -119,6 +119,9 @@ internal fun ModManagementScreen(
                         ActionRow("刷新", click = state::refreshInBackground)
                         Divider()
                         ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
+                        Divider()
+                        ActionRow("一键重新编译", "全部分类共 ${state.reconvertCount} 个可编译 MOD · 智能编译或强制全部",
+                            Glyph.Refresh, enabled = state.libraryReady && state.busy == null, click = state::reconvertAll)
                     }
                 }
                 item {

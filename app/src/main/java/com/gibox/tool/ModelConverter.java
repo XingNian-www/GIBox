@@ -5,6 +5,7 @@ import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.regex.*;
 
 /**
@@ -877,46 +878,121 @@ public final class ModelConverter {
         float sum=0;for(int k=0;k<n;k++)sum+=tw[k];
         for(int k=0;k<4;k++){out.putFloat(4*k,k<n?tw[order[k]]/sum:0f);out.putInt(16+4*k,k<n?ti[order[k]]:0);}}
     private static byte[] uv(float u,float v,boolean flipV){check(Float.isFinite(u)&&Float.isFinite(v),"非法 UV");return buf(new byte[8]).putFloat(u).putFloat(flipV?1-v:v).array();}
-    /** RGBA8, most-detailed level first, with each level in the same row order as the mesh UVs. */
-    private static Map<String,Object> texture(Resource resource,boolean flipRows,boolean linear,int use,TextureDecoder decoder,BlobWriter blob,Map<String,Map<String,Object>> done)throws Exception {
-        File f=resource.file;String key=textureIdentity(resource)+"|"+flipRows+"|"+linear+"|"+use;
-        Map<String,Object> known=done.get(key);if(known!=null)return known;
-        String ext=lower(f.getName());check(ext.endsWith(".dds")||ext.endsWith(".png"),"当前转换器支持 DDS / PNG 纹理："+f);
-        int limit=decoder.modelTextureLimit();
-        check(limit==1024||limit==2048||limit==4096,"模型贴图分辨率上限无效");
-        byte[] source=read(f),raw=limit==1024?decoder.decodeModel(source,linear,resource.colorSpace):decoder.decodeMaterial(source,linear,resource.colorSpace);
-        check(raw.length>=8,"纹理解码返回值无效");
-        ByteBuffer h=buf(raw);int w=h.getInt(),y=h.getInt(),levels=1,color=resource.colorSpace,offset=8;
-        check(w>0&&y>0&&w<=8192&&y<=8192,"纹理解码尺寸无效");
-        boolean chain=raw.length!=8+4L*w*y;
-        if(chain){
-            check(raw.length>=16&&w<=limit&&y<=limit,"纹理 mipmap 头无效");
-            levels=h.getInt();color=h.getInt();offset=16;
-            check(levels==32-Integer.numberOfLeadingZeros(Math.max(w,y))&&color>=0&&color<=2,"纹理 mipmap 或色彩空间无效");
-            long bytes=offset;
-            for(int i=0,mw=w,mh=y;i<levels;i++,mw=Math.max(1,mw/2),mh=Math.max(1,mh/2))bytes+=4L*mw*mh;
-            check(raw.length==bytes,"纹理 mipmap 数据不完整");
+    /** Keep the GPU encoder, row transforms and blob writes in material order. */
+    static final class TextureJob {
+        final Resource resource;
+        final File file;
+        final boolean flip,linear;
+        final int use,limit;
+        final Map<String,Object> view=new LinkedHashMap<>();
+        TextureJob(Resource resource,boolean flip,boolean linear,int use,int limit){
+            this.resource=resource;file=resource.file;this.flip=flip;this.linear=linear;this.use=use;this.limit=limit;
         }
-        byte[] pixels=Arrays.copyOfRange(raw,offset,raw.length);
-        while(w>limit||y>limit){int nw=Math.max(1,w/2),nh=Math.max(1,y/2);byte[] n=new byte[nw*nh*4];for(int j=0;j<nh;j++)for(int i=0;i<nw;i++)for(int c=0;c<4;c++){int sum=0,count=0;for(int dy=0;dy<2&&j*2+dy<y;dy++)for(int dx=0;dx<2&&i*2+dx<w;dx++){sum+=pixels[((j*2+dy)*w+i*2+dx)*4+c]&255;count++;}n[(j*nw+i)*4+c]=(byte)(sum/count);}pixels=n;w=nw;y=nh;}
-        if(flipRows){
-            byte[] row=new byte[4*w];int first=0;
-            for(int i=0,mw=w,mh=y;i<levels;i++,mw=Math.max(1,mw/2),mh=Math.max(1,mh/2)){
-                int stride=mw*4;
-                for(int j=0;j<mh/2;j++){
-                    int top=first+j*stride,bottom=first+(mh-1-j)*stride;
-                    System.arraycopy(pixels,top,row,0,stride);System.arraycopy(pixels,bottom,pixels,top,stride);System.arraycopy(row,0,pixels,bottom,stride);
-                }
-                first+=stride*mh;
+        TextureJob(File file,boolean flip,int limit,boolean normal){
+            this(new Resource(file,0,null),flip,normal,normal?GpuTextures.NORMAL:GpuTextures.COLOR,limit);
+        }
+        byte[][] decode(TextureDecoder decoder)throws Exception {
+            String ext=lower(file.getName());
+            check(ext.endsWith(".dds")||ext.endsWith(".png"),"当前转换器支持 DDS / PNG 纹理："+file);
+            check(limit==1024||limit==2048||limit==4096,"模型贴图分辨率上限无效");
+            byte[] source=read(file);
+            byte[] raw=limit==1024?decoder.decodeModel(source,linear,resource.colorSpace):decoder.decodeMaterial(source,linear,resource.colorSpace);
+            return new byte[][]{source,raw};
+        }
+        long write(byte[][] decoded,BlobWriter blob,TextureDecoder decoder)throws Exception {
+            byte[] source=decoded[0],raw=decoded[1];
+            String ext=lower(file.getName());boolean flipRows=flip;
+            check(raw.length>=8,"纹理解码返回值无效");
+            ByteBuffer h=buf(raw);int w=h.getInt(),y=h.getInt(),levels=1,color=resource.colorSpace,offset=8;
+            check(w>0&&y>0&&w<=8192&&y<=8192,"纹理解码尺寸无效");
+            boolean chain=raw.length!=8+4L*w*y;
+            if(chain){
+                check(raw.length>=16&&w<=limit&&y<=limit,"纹理 mipmap 头无效");
+                levels=h.getInt();color=h.getInt();offset=16;
+                check(levels==32-Integer.numberOfLeadingZeros(Math.max(w,y))&&color>=0&&color<=2,"纹理 mipmap 或色彩空间无效");
+                long bytes=offset;
+                for(int i=0,mw=w,mh=y;i<levels;i++,mw=Math.max(1,mw/2),mh=Math.max(1,mh/2))bytes+=4L*mw*mh;
+                check(raw.length==bytes,"纹理 mipmap 数据不完整");
             }
+            byte[] pixels=Arrays.copyOfRange(raw,offset,raw.length);
+            while(w>limit||y>limit){int nw=Math.max(1,w/2),nh=Math.max(1,y/2);byte[] n=new byte[nw*nh*4];for(int j=0;j<nh;j++)for(int i=0;i<nw;i++)for(int c=0;c<4;c++){int sum=0,count=0;for(int dy=0;dy<2&&j*2+dy<y;dy++)for(int dx=0;dx<2&&i*2+dx<w;dx++){sum+=pixels[((j*2+dy)*w+i*2+dx)*4+c]&255;count++;}n[(j*nw+i)*4+c]=(byte)(sum/count);}pixels=n;w=nw;y=nh;}
+            if(flipRows){
+                byte[] row=new byte[4*w];int first=0;
+                for(int i=0,mw=w,mh=y;i<levels;i++,mw=Math.max(1,mw/2),mh=Math.max(1,mh/2)){
+                    int stride=mw*4;
+                    for(int j=0;j<mh/2;j++){
+                        int top=first+j*stride,bottom=first+(mh-1-j)*stride;
+                        System.arraycopy(pixels,top,row,0,stride);System.arraycopy(pixels,bottom,pixels,top,stride);System.arraycopy(row,0,pixels,bottom,stride);
+                    }
+                    first+=stride*mh;
+                }
+            }
+            List<Object> location=blob.put(pixels);
+            Map<String,Object> t=Json.of("width",w,"height",y,"data",location);
+            if(levels>1)t.put("mips",levels);
+            if(color!=DDS_COLOR_DEFAULT)t.put("colorSpace",color==DDS_COLOR_LINEAR?"linear":"srgb");
+            GpuTextures.writeModel(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".dds"),
+                                   pixels,w,y,levels,color,linear,use,flipRows);
+            view.putAll(t);return pixels.length;
         }
-        List<Object> location=blob.put(pixels);
-        Map<String,Object> t=Json.of("width",w,"height",y,"data",location);
-        if(levels>1)t.put("mips",levels);
-        if(color!=DDS_COLOR_DEFAULT)t.put("colorSpace",color==DDS_COLOR_LINEAR?"linear":"srgb");
-        GpuTextures.writeModel(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".dds"),
-                               pixels,w,y,levels,color,linear,use,flipRows);
-        done.put(key,t);return t;
+        // Budget both compressed copies and the full source resolution (DDS resizes after decoding).
+        long cost(){
+            try(DataInputStream in=new DataInputStream(new FileInputStream(file))){
+                byte[] header=new byte[24];in.readFully(header);
+                ByteBuffer b=buf(header);int w,h;
+                if(b.getInt(0)==0x20534444){w=b.getInt(16);h=b.getInt(12);}
+                else if(b.order(ByteOrder.BIG_ENDIAN).getLong(0)==0x89504e470d0a1a0aL){w=b.getInt(16);h=b.getInt(20);}
+                else return Long.MAX_VALUE;
+                if(w<1||h<1||w>8192||h>8192||file.length()>(32L<<20))return Long.MAX_VALUE;
+                return (4L<<20)+2*file.length()+16L*w*h;
+            }catch(IOException ex){return Long.MAX_VALUE;}
+        }
+    }
+    private static Map<String,Object> queue(Map<String,TextureJob> jobs,Resource r,boolean flip,boolean linear,int use,TextureDecoder decoder){
+        String key=textureIdentity(r)+"|"+flip+"|"+linear+"|"+use;
+        return jobs.computeIfAbsent(key,k->new TextureJob(r,flip,linear,use,decoder.modelTextureLimit())).view;
+    }
+    private static Map<String,Object> texture(Resource resource,boolean flipRows,boolean linear,int use,TextureDecoder decoder,BlobWriter blob,Map<String,Map<String,Object>> done)throws Exception {
+        String key=textureIdentity(resource)+"|"+flipRows+"|"+linear+"|"+use;
+        if(!done.containsKey(key)){
+            TextureJob job=new TextureJob(resource,flipRows,linear,use,decoder.modelTextureLimit());
+            job.write(job.decode(decoder),blob,decoder);done.put(key,job.view);
+        }
+        return done.get(key);
+    }
+    static long writeTextures(List<TextureJob> jobs,TextureDecoder decoder,BlobWriter blob,StringBuilder log)throws Exception {
+        Runtime rt=Runtime.getRuntime();
+        boolean parallel=decoder instanceof TextureCache&&rt.availableProcessors()>1;
+        ExecutorService worker=null;
+        int pairs=0;
+        long total=0,start=System.nanoTime();
+        try {
+            for(int i=0;i<jobs.size();i++){
+                TextureJob first=jobs.get(i);
+                TextureJob next=parallel&&i+1<jobs.size()?jobs.get(i+1):null;
+                long budget=Math.min(256L<<20,(rt.maxMemory()-rt.totalMemory()+rt.freeMemory())/2);
+                if(next==null||first.cost()>budget-next.cost()){
+                    total+=first.write(first.decode(decoder),blob,decoder);
+                    continue;
+                }
+                if(worker==null)worker=Executors.newSingleThreadExecutor();
+                Future<byte[][]> ready=worker.submit(()->next.decode(decoder));
+                total+=first.write(first.decode(decoder),blob,decoder);
+                try {total+=next.write(ready.get(),blob,decoder);}
+                catch(ExecutionException e){
+                    Throwable cause=e.getCause();
+                    if(cause instanceof Exception)throw (Exception)cause;
+                    if(cause instanceof Error)throw (Error)cause;
+                    throw e;
+                }
+                pairs++;i++;
+            }
+        }finally{
+            if(worker!=null){worker.shutdownNow();worker.awaitTermination(1,TimeUnit.MINUTES);}
+        }
+        if(log!=null&&!jobs.isEmpty())log.append("贴图处理：").append((System.nanoTime()-start)/1000000)
+            .append(" ms，并行 ").append(pairs).append(" 对\n");
+        return total;
     }
     /** Draws of one variable assignment, each resolved to its target renderer. */
     private static LinkedHashMap<Draw,Bones> resolve(Ini ini,File src,List<Bones> boneRecords,Map<String,String> mapping,Map<String,Integer> vars,Map<String,Resource> rs,StringBuilder log,String fallback)throws Exception {
@@ -1299,16 +1375,17 @@ public final class ModelConverter {
             }
         return parts;
     }
-    private static List<Object> emitMaterials(Build b,TextureDecoder decode,BlobWriter blob)throws Exception {
-        List<Object> materials=new ArrayList<>();Map<String,Map<String,Object>> textures=new HashMap<>();
+    private static List<Object> emitMaterials(Build b,TextureDecoder decode,BlobWriter blob,StringBuilder log)throws Exception {
+        List<Object> materials=new ArrayList<>();Map<String,TextureJob> jobs=new LinkedHashMap<>();
         for(MaterialDef m:b.materials.values()){
             Map<String,Object> e=Json.of("name",m.name);boolean flipRows=m.flipRows;
             if(m.diffuse==null&&m.light==null&&m.normal==null)e.put("original",true);
-            if(m.diffuse!=null)e.put("main",texture(m.diffuse,flipRows,false,GpuTextures.COLOR,decode,blob,textures));
-            if(m.light!=null)e.put("lightmap",texture(m.light,flipRows,true,GpuTextures.EXACT,decode,blob,textures));
-            if(m.normal!=null)e.put("normalmap",texture(m.normal,flipRows,true,GpuTextures.NORMAL,decode,blob,textures));
+            if(m.diffuse!=null)e.put("main",queue(jobs,m.diffuse,flipRows,false,GpuTextures.COLOR,decode));
+            if(m.light!=null)e.put("lightmap",queue(jobs,m.light,flipRows,true,GpuTextures.EXACT,decode));
+            if(m.normal!=null)e.put("normalmap",queue(jobs,m.normal,flipRows,true,GpuTextures.NORMAL,decode));
             materials.add(e);
         }
+        writeTextures(new ArrayList<>(jobs.values()),decode,blob,log);
         return materials;
     }
     /** Parts and textures share one blob. Source buffers/remaps are not needed during texture decoding. */
@@ -1317,7 +1394,7 @@ public final class ModelConverter {
         b.cache.clear();for(Group g:b.groups.values()){g.compact.clear();g.ranges.clear();if(g.transparency!=null){g.transparency.compact.clear();g.transparency.ranges.clear();}}
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
             List<Object> parts=emitParts(b,blob);b.groups.clear();
-            List<Object> materials=emitMaterials(b,decode,blob);
+            List<Object> materials=emitMaterials(b,decode,blob,log);
             Map<String,Object> shaderTextures=emitShaderTextures(b,shaderAssets,decode,blob,log);
             Map<String,Object> presentTextures=emitPresentTextures(presentAssets,decode,blob,log);
             blob.out.flush();
@@ -2349,6 +2426,7 @@ public final class ModelConverter {
     }
     private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,Options o,
                                          TextureDecoder decoder,StringBuilder log,Animation animation,boolean tryEffects)throws Exception {
+        ConversionTimer timer=new ConversionTimer(log);
         dest=dest.getCanonicalFile();File parent=dest.getParentFile();check(parent.isDirectory()||parent.mkdirs(),"无法创建输出根目录");check(o.replace||!dest.exists(),"输出目录已存在："+dest);
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
         if(animation.sequence.isEmpty())log.append("模型动画：").append(animation.values.size()).append(" 帧，按 Present 次数推进；计数周期 ").append(animation.period).append("，完整转换，不合并为款式网格\n");
@@ -2402,11 +2480,13 @@ public final class ModelConverter {
                 if(liveEffects)animationSourceSlots(frames,firstParts);
                 log.append("动画权重固定排列：").append(animation.stableWeights?"所有帧一致；动态模式不改写权重":"存在实际权重变化；请使用缓存帧网格模式").append('\n');
                 Resource face=faceTexture(ini,src,frameVars,log);List<Object> swaps=face==null?null:faceSwap(face,registry);
+                timer.mark("动画预演与帧网格");
                 weights.clear();
-                List<Object> materials=emitMaterials(registry,decoder,blob);
+                List<Object> materials=emitMaterials(registry,decoder,blob,log);
                 Map<String,Object> shaderTextures=liveEffects?emitShaderTextures(registry,shaderAssets(ini,src,log,true),decoder,blob,log):Collections.emptyMap();
                 Map<String,Object> presentTextures=emitPresentTextures(presentAssets(ini,src),decoder,blob,log);
                 blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
+                timer.mark("动画贴图与材质");
                 Map<String,Object> animationInfo=animation.json(frames);
                 Map<String,Object> manifest=Json.of("format","gibox-model","version",liveEffects?6:4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
                 manifest.put("gpuTextureVersion",GpuTextures.MODEL_VERSION);
@@ -2417,6 +2497,7 @@ public final class ModelConverter {
                 if(liveEffects&&logic==null)throw new IncompleteAnimationEffects("缺少实时 INI 绘制记录");
                 if(logic!=null)manifest.put("logic",logic);
                 if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
+                timer.mark("动画逻辑与按键打包");
                 write(tmp,"conversion.log",text(log.toString()));write(tmp,"model.json",text(Json.write(manifest)));
             }
             commit(tmp,dest,o.replace);log.append("完成：").append(dest).append('\n');return dest;
@@ -2647,7 +2728,42 @@ public final class ModelConverter {
         check(!ini.runtimeDraws.isEmpty(),"运行时几何没有可打包的源索引范围");
     }
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
+    // A large group of independent on/off draws can hit the enumeration limit exactly.
+    // Only use sparse evaluation for literal draw ranges with fixed resource bindings.
+    static boolean independentDrawSwitches(Ini ini,List<String> vars){
+        if(vars.size()<9||vars.size()>12)return false;
+        Set<String> seen=new HashSet<>();
+        for(String v:vars)if(!ini.choices.get(v).equals(new TreeSet<>(Arrays.asList(0,1))))return false;
+        for(Section section:conversionSections(ini)){
+            boolean guarded=false,base=false,conditional=false;
+            for(String raw:section.lines){
+                String line=lower(raw.trim());
+                if(line.equals("endif")){if(!guarded)return false;guarded=false;continue;}
+                if(line.startsWith("if ")){
+                    if(guarded||!lower(section.name).startsWith("textureoverride"))return false;
+                    String test=line.substring(3).replaceAll("\\s+","");
+                    if(!test.endsWith("==1"))return false;
+                    String v=test.substring(0,test.length()-3);
+                    if(!vars.contains(v))return false;
+                    seen.add(v);guarded=true;conditional=true;continue;
+                }
+                String[] a=kv(line);
+                if(a==null||vars.contains(a[0])||a[1].contains("$"))return false;
+                if(a[0].equals("drawindexed")){
+                    if(!a[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*0"))return false;
+                    if(!guarded)base=true;
+                }else if(guarded)return false;
+            }
+            if(guarded||(conditional&&!base))return false;
+        }
+        return seen.containsAll(vars);
+    }
+
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
+        return convertImpl(src,boneDir,dest,id,o,decoder,log,true);
+    }
+    private static File convertImpl(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log,boolean allowSparse)throws Exception {
+        ConversionTimer timer=new ConversionTimer(log);
         synchronized(insideCache){insideCache.clear();}
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
@@ -2671,18 +2787,20 @@ public final class ModelConverter {
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
         if(o.resourceOnly&&o.indexedVulkan)geometrySelector(ini);
         deviceParts(ini,bones,map,o,log);
+        timer.mark("INI、骨骼与目标匹配");
         Map<String,Section> projected=null;
         if(o.indexedVulkan&&o.variants&&!o.gpuScene)try{projected=runtimeGeometrySections(ini,src);}
         catch(IllegalArgumentException ex){log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         if(projected!=null){
-            try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
+            try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected,false);}
             catch(IllegalArgumentException ex){ini.runtimeDraws.clear();ini.coreDraws=null;
                 log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         }
-        return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);
+        return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,allowSparse);
     }
     private static File convertGeometry(Ini ini,File src,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log,
-                                        List<Bones> bones,Map<String,String> map,Map<String,Section> projected)throws Exception{
+                                        List<Bones> bones,Map<String,String> map,Map<String,Section> projected,boolean allowSparse)throws Exception{
+        ConversionTimer timer=new ConversionTimer(log);
         boolean componentReplay=o.indexedVulkan&&o.core==null&&o.transparencyCore!=null&&usesTexFxComponent(ini,src);
         Rehearsal rehearsal=o.rehearsal;
         if(rehearsal==null&&componentReplay){rehearsal=o.transparencyRehearsal;}
@@ -2694,6 +2812,11 @@ public final class ModelConverter {
         // the variables it depends on.
         List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
         List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
+        boolean sparse=allowSparse&&driven==null&&!componentReplay&&ini.geometrySelector==null&&named.size()==1&&independentDrawSwitches(ini,condVars);
+        if(sparse){
+            named.clear();
+            for(String v:condVars)named.add(Collections.singletonList(v));
+        }
         Map<Map<String,Integer>,String> sigCache=new HashMap<>();final Map<String,String> fmap=map;final List<Bones> fbones=bones;
         Sig sigOf0=a->{String x=sigCache.get(a);if(x==null){x=signature(ini,src,fbones,fmap,a,o.fallback);sigCache.put(new LinkedHashMap<>(a),x);}return x;};
         Variation var;String[] sig;Random rnd=new Random(1);
@@ -2705,6 +2828,13 @@ public final class ModelConverter {
                 if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
+            if(sparse){
+                Map<Integer,Integer> together=new LinkedHashMap<>();
+                for(int g=0;g<groups.size();g++)together.put(g,1-var.local(g,ini.vars));
+                if(!consistent(ini,var,sig,together,sigOf0))return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);
+                log.append("独立绘制段剪枝，共 ").append(sig.length).append(" 次求值，已校验联合开关\n");
+                break;
+            }
             if(groups.size()<2)break;
             int[] bad=null;int pairs=0;
             for(int a=0;a<groups.size()&&bad==null&&pairs<300;a++)for(int b=a+1;b<groups.size()&&bad==null&&pairs<300;b++,pairs++)
@@ -2716,7 +2846,15 @@ public final class ModelConverter {
             if(!ok){log.append("款式变量之间相互影响（同时修改多组时的绘制结果与分别修改时不一致），无法分组处理，仅转换默认款式\n");named.clear();continue;}
             break;}
         List<Map<String,Integer>> kept=new ArrayList<>();Map<String,Integer> sigIndex=new LinkedHashMap<>();int[] sigOf=new int[var.runs.size()];
-        for(int i=0;i<var.runs.size();i++){Integer c=sigIndex.get(sig[i]);if(c==null){c=kept.size();sigIndex.put(sig[i],c);kept.add(var.runs.get(i));}sigOf[i]=c;}
+        List<Integer> order=new ArrayList<>();for(int i=0;i<var.runs.size();i++)order.add(i);
+        if(sparse){
+            final List<Map<String,Integer>> runs=var.runs;
+            order.subList(1,order.size()).sort((a,b)->{
+                for(String v:condVars){int c=Integer.compare(runs.get(a).get(v),runs.get(b).get(v));if(c!=0)return c;}return 0;
+            });
+        }
+        for(int i:order){Integer c=sigIndex.get(sig[i]);if(c==null){c=kept.size();sigIndex.put(sig[i],c);kept.add(var.runs.get(i));}sigOf[i]=c;}
+        timer.mark("款式分析与绘制去重");
         dest=dest.getCanonicalFile();File parent=dest.getParentFile();check(parent.isDirectory()||parent.mkdirs(),"无法创建输出根目录");check(o.replace||!dest.exists(),"输出目录已存在："+dest);
         check(!dest.getName().isEmpty()&&dest.getName().getBytes(StandardCharsets.UTF_8).length<=255,"模型名过长："+dest.getName());
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
@@ -2725,6 +2863,7 @@ public final class ModelConverter {
                 if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
                 else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
             }
+            timer.mark("绘制逻辑预演");
             memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&(driven==null||o.resourceOnly);b.resourceOnly=o.resourceOnly;
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
             if(projected!=null)collectRuntimeDraws(ini,projected,src,bones,map,b,kept.size(),o.fallback,log);
@@ -2744,7 +2883,7 @@ public final class ModelConverter {
                 Group gate=new Group(null,"replacement");
                 for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
                 if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown).get(0),"replacement").get("when");}
-            catch(Entangled e){log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
+            catch(Entangled e){if(sparse){ini.coreDraws=null;return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null,false);}log.append("款式变量之间相互影响（有绘制段同时取决于几组变量），无法分组处理，只转换默认款式\n");shown.clear();
                 check(sig[0].startsWith("replace\n"),"初始款式关闭替换，且其关联款式无法分组；不能把关闭状态转换成空模型");
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}
@@ -2770,6 +2909,7 @@ public final class ModelConverter {
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
             Resource face=faceTexture(ini,src,var.runs,log);List<Object> swaps=face==null?null:faceSwap(face,b);
             Map<String,Resource> effectAssets=shaderAssets(ini,src,log);
+            timer.mark("网格、权重与款式校验");
             String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
             Map<String,Object> manifest=Json.of("format","gibox-model","version",independentLayers?5:2,"name",dest.getName(),"generation",generation,
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
@@ -2801,11 +2941,14 @@ public final class ModelConverter {
                 check(manifest.containsKey("logic"),"运行时几何缺少实时 INI");
                 log.append("运行时几何：按原始 INI 执行 ").append(ini.runtimeDraws.size()).append(" 条已打包的绘制，无需枚举款式或预演动画帧\n");
             }
+            timer.mark("实时逻辑与着色器打包");
             Map<String,Object> data=emit(tmp,b,kept.size(),decoder,effectAssets,presentAssets(ini,src),log);if(swaps!=null)data.put("textures",swaps);
+            timer.mark("贴图与模型数据写入");
             manifest.putAll(data);
             if(replaceWhen!=null){if(!independentLayers)manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
             if(!o.sharedIni&&!o.gpuScene)MenuPackage.attach(ini,src,tmp,manifest,projected!=null,log);
+            timer.mark("逻辑、菜单与按键打包");
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.
             write(tmp,"model.json",text(Json.write(manifest)));

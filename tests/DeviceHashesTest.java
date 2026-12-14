@@ -56,6 +56,25 @@ public final class DeviceHashesTest {
   table=DeviceHashes.load(shared);
   ok("pupil".equals(table.renderers(10000135,null).get("36f018fc"))&&"Pupil".equals(table.renderers(10000007,outfit).get("36f018fc")),
       "TPS capture must retain the bundled skin's Pupil mapping");
-  ModelConverter.remove(base);System.out.println("Bundled rig and eye hashes: PASS (playable prefab links, TPS and costume scope, Pupil palette, capture overlays)");
+  table.renderers(10000135,null).clear();ok(!table.renderers(10000135,null).isEmpty(),"caller changed cached renderers");
+  Map<String,Object> first=offline.mesh(0);String key=first.get("mesh")+"|"+first.get("vertices");
+  Map<Integer,Map<String,Object>> selected=offline.matchingMeshes(Collections.singleton(key));
+  ok(selected.get(0).equals(first)&&selected.equals(offline.matchingMeshes(Collections.singleton(key))),"cached scene mesh lookup");
+  Map<String,Object> capturedDoor=Json.of("ib","708a8fef","mesh","partial","bones",0,"submeshes",Arrays.asList(1));
+  Map<String,Object> skiff=Json.of("ib","ddcd0f8b","mesh","Skiff_Normal_01_Model_Lod0","renderer","Boat","vertices",17,"bones",0,"submeshes",Arrays.asList(1));
+  Files.write(new File(shared,"hash-map.json").toPath(),Json.write(Json.of("meshes",Arrays.asList(capturedDoor,skiff))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  SceneModels.Selection scene=SceneModels.select(shared,Arrays.asList("708a8fef","ddcd0f8b"));
+  ok(scene.targets.size()==2&&Json.obj(scene.targets.get(0),"door").containsKey("bindposeCrc32")&&SceneModels.otherTargets(scene.targets),"incomplete capture replaced the bundled door or dropped the skiff");
+  File pcDir=new File(base,"pc-only");pcDir.mkdirs();Path pc=new File(pcDir,"pc-hashes.json").toPath();
+  String db=Json.write(Json.of("characters",Collections.singletonList(Json.of("avatar",10000007,"name","Lumine","components",Collections.singletonList(Json.of("ib","AAAAAAAA","indexes",Collections.singletonList(7),"textures",Collections.singletonList(Collections.singletonList(Arrays.asList("Diffuse","12345678")))))))));
+  Files.write(pc,db.getBytes(java.nio.charset.StandardCharsets.UTF_8));DeviceHashes.observe("first");
+  DeviceHashes.pcTextures(pcDir).get("12345678").get(0)[0]="changed";
+  ok(Arrays.equals(DeviceHashes.pcTextures(pcDir).get("12345678").get(0),new String[]{"aaaaaaaa","7","diffuse"}),"caller changed cached texture");
+  ok(DeviceHashes.load(pcDir).pcOutfits("aaaaaaaa").contains("Lumine"),"missing PC outfit");
+  java.nio.file.attribute.FileTime before=Files.getLastModifiedTime(pc);
+  Files.write(pc,db.replace("AAAAAAAA","BBBBBBBB").getBytes(java.nio.charset.StandardCharsets.UTF_8));Files.setLastModifiedTime(pc,before);
+  DeviceHashes.observe("next");
+  ok("bbbbbbbb".equals(DeviceHashes.pcTextures(pcDir).get("12345678").get(0)[0]),"stale same-time database");
+  ModelConverter.remove(base);System.out.println("Bundled rig and eye hashes: PASS (playable prefab links, TPS and costume scope, Pupil palette, capture overlays, indexed lookups)");
  }
 }

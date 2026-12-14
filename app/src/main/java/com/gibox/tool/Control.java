@@ -73,6 +73,16 @@ public final class Control {
         if (a != null) for (int i = 0; i < a.length(); i++) { String n = a.optString(i); if (n.equals(from)) { n = to; hit = true; } out.put(n); }
         if (hit) { j.put("selected", out); save(pkg, j); }
     }
+    static java.util.Set<String> activeMods(JSONObject control) {
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        if (!control.optBoolean("enabled", false)) return names;
+        JSONArray a = control.optJSONArray("selected");
+        if (a != null) for (int i = 0; i < a.length(); i++) {
+            String name = a.optString(i);
+            if (name != null && !name.isEmpty()) names.add(name);
+        }
+        return names;
+    }
     public static boolean selected(String pkg, String model) {
         JSONArray a = load(pkg).optJSONArray("selected"); if (a != null) for (int i = 0; i < a.length(); i++) if (model.equals(a.optString(i))) return true; return false;
     }
@@ -148,6 +158,12 @@ public final class Control {
     public static synchronized void setVariable(String pkg, String model, String var, int value) throws Exception {
         setVariables(pkg, model, java.util.Collections.singletonMap(var, value));
     }
+    static synchronized void overlayVariables(String pkg, String model, java.util.Map<String,Integer> values) throws Exception {
+        JSONObject j = load(pkg);
+        if (!activeMods(j).contains(model)) return;
+        updateVariables(j, model, values);
+        save(pkg, j);
+    }
     /** Several variables of one model in one write (显示替换 can change more than one). */
     public static synchronized void setVariables(String pkg, String model, java.util.Map<String, Integer> values) throws Exception {
         JSONObject j = load(pkg);
@@ -176,9 +192,14 @@ public final class Control {
     public static synchronized long keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
         return keyInputWithVariables(pkg, model, file, section, back, select, hold, java.util.Collections.emptyMap());
     }
-    public static synchronized long keyInputWithVariables(String pkg, String model, int file, String section, boolean back,
-            int select, String hold, java.util.Map<String,Integer> values) throws Exception {
+    public static synchronized long keyInputWithVariables(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values) throws Exception {
+        return saveKey(pkg, model, file, section, back, select, hold, values, load(pkg));
+    }
+    static synchronized void overlayKey(String pkg, String model, KeyBinds.LogicAction act, java.util.Map<String,Integer> values) throws Exception {
         JSONObject j = load(pkg);
+        if (activeMods(j).contains(model)) saveKey(pkg, model, act.file, act.section, act.back, act.select, act.hold, values, j);
+    }
+    private static long saveKey(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values, JSONObject j) throws Exception {
         updateVariables(j, model, values);
         long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();

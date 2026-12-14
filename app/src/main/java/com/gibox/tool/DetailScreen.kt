@@ -126,7 +126,8 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 names.forEachIndexed { i, variable ->
                     if (i != 0 || showReplacing) Divider()
                     val values = variants.values[variable].orEmpty()
-                    val selectedValue = state.pendingVariant(name, variable) ?: choices.getValue(variable)
+                    val selectedValue = (state.pendingVariant(name, variable) ?: choices[variable])
+                        ?.takeIf { it in values } ?: values.firstOrNull() ?: return@forEachIndexed
                     if (Characters.isLoading(mod.id) && variable == "\$skip_ui") {
                         ChoiceRow("隐藏加载提示", selectedValue, values.map { it to if (it == 1) "开" else "关" }) {
                             state.setVariable(mod, variable, it)

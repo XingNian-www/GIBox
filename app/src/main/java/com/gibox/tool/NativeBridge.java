@@ -9,19 +9,22 @@ public final class NativeBridge {
     public static synchronized void loadModule(String absoluteLibrary) {
         if (!loaded) { System.load(absoluteLibrary); loaded=true; }
     }
-    public static synchronized byte[] decodeTexture(byte[] image) {
+    private static synchronized void ensureLoaded() {
+        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+    }
+    public static byte[] decodeTexture(byte[] image) {
         if (image.length >= 8 && image[0] == (byte)137 && image[1] == 80 && image[2] == 78 && image[3] == 71
             && image[4] == 13 && image[5] == 10 && image[6] == 26 && image[7] == 10) return decodePng(image);
-        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        ensureLoaded();
         return decodeDds(image);
     }
-    static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace) {
+    static byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace) {
         return decodeModelTexture(image, linear, colorSpace, 1024);
     }
-    static synchronized byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace, int limit) {
+    static byte[] decodeModelTexture(byte[] image, boolean linear, int colorSpace, int limit) {
         if (image.length < 4 || image[0] != 'D' || image[1] != 'D' || image[2] != 'S' || image[3] != ' ')
             return decodeTexture(image);
-        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
+        ensureLoaded();
         if (limit != 1024) return decodeModelDdsLimited(image, linear, colorSpace, limit);
         return decodeModelDds(image, linear, colorSpace);
     }

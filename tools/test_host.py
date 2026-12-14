@@ -49,6 +49,8 @@ run([java,'com.sun.tools.javac.Main','--release','8','-d',stubclasses,*stubs])
 sources=sorted((root/'app/src/main/java').rglob('*.java'))
 run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
+run([java,'-cp',classes,'com.gibox.tool.TextureCacheTest'])
+run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ConversionIndexTest'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
 for test in ('KeyboardCacheTest','KeyboardWindowTest','GameMenuTest','TextureLimitTest'):
     run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.'+test,out/'core_test'])

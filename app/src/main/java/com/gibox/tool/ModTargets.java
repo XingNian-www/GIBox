@@ -149,6 +149,7 @@ public final class ModTargets {
     }
     private static String cacheKey="";
     private static Index cached;
+    static synchronized void invalidate() { cached=null; }
     static synchronized Index index(File shared) {
         StringBuilder stamp=new StringBuilder(shared.getAbsolutePath());
         for(String file:new String[]{"pc-hashes.json","device-hashes.json","hash-map.json","outfits.json","offline-skeletons.json"}){
