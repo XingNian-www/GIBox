@@ -8,6 +8,16 @@ import java.util.*;
 public final class ConversionIndexTest {
     private static void ok(boolean pass, String reason) { if (!pass) throw new AssertionError(reason); }
     public static void main(String[] args) throws Exception {
+        ok(Control.astcQuality(new org.json.JSONObject())==1,"balanced if unset");
+        for(final int mode : new int[]{-1,0,1,2,3,4}) {
+            org.json.JSONObject control = new org.json.JSONObject(){
+                @Override public int optInt(String key,int fallback){return key.equals("astcQuality") ? mode : fallback;}
+            };
+            ok(Control.astcQuality(control)==(mode>=0&&mode<=3?mode:1),"ASTC preference " + mode);
+        }
+        java.lang.reflect.Method encode = NativeBridge.class.getDeclaredMethod("encodeGpuTexture",byte[].class,
+            boolean.class,boolean.class,int.class,int.class,boolean.class,boolean.class,float.class,int.class,int.class);
+        ok(java.lang.reflect.Modifier.isNative(encode.getModifiers())&&encode.getReturnType()==byte[].class,"quality JNI ABI");
         File base = Files.createTempDirectory("conversion-index").toFile();
         File cache = new File(base,"cache"), bones = new File(base,"skeletons"), source = new File(base,"mod");
         File output = new File(base,"model"), second = new File(base,"client");
@@ -17,7 +27,7 @@ public final class ConversionIndexTest {
         Files.write(ini.toPath(),new byte[]{1,2});
         List<File> outputs = Arrays.asList(output,second);
         for (File f : outputs) Files.write(new File(f,"model.bin").toPath(),new byte[]{9});
-        ConversionIndex index = new ConversionIndex(cache,bones,"app1",true,"auto");
+        ConversionIndex index = new ConversionIndex(cache,bones,"app1",true,"auto",GpuTextures.BALANCED);
         StringBuilder log = new StringBuilder();
         ConversionIndex.Ticket auto = index.inspect(source,0,log);
         auto.save(output,log);
@@ -50,8 +60,12 @@ public final class ConversionIndexTest {
         Files.write(new File(second,"learned.json").toPath(),new byte[]{1});
         ok(index.inspect(source,10000007,log).matches(outputs),"runtime data ignored: " + log);
         ok(!index.inspect(source,10000005,log).matches(outputs),"different target");
-        for (ConversionIndex other : Arrays.asList(new ConversionIndex(cache,bones,"app1",true,"4096"),
-                new ConversionIndex(cache,bones,"app2",true,"auto"),new ConversionIndex(cache,bones,"app1",false,"auto")))
+        for (int quality = 0; quality <= 3; ++quality) {
+            ConversionIndex other = new ConversionIndex(cache,bones,"app1",true,"auto",quality);
+            ok(other.inspect(source,10000007,log).matches(outputs) == (quality == 1),"ASTC quality receipt " + quality);
+        }
+        for (ConversionIndex other : Arrays.asList(new ConversionIndex(cache,bones,"app1",true,"4096",GpuTextures.BALANCED),
+                new ConversionIndex(cache,bones,"app2",true,"auto",GpuTextures.BALANCED),new ConversionIndex(cache,bones,"app1",false,"auto",GpuTextures.BALANCED)))
             ok(!other.inspect(source,10000007,log).matches(outputs),"changed converter, settings or resolution");
         Files.write(blob.toPath(),new byte[]{8});
         ok(!first.matches(outputs),"damaged remote output");
@@ -70,6 +84,44 @@ public final class ConversionIndexTest {
         next = index.inspect(source,10000007,log); next.save(output,log);
         ModLibrary.setOverride(source,"outfit","test");
         ok(!index.inspect(source,10000007,log).matches(outputs),"changed outfit");
+        roundTrip(new File(base,"integration"));
         System.out.println("Conversion index: PASS");
+    }
+
+    private static void roundTrip(File files) throws Exception {
+        File mods=Control.mods(files), game=new File(files,"game"), other=new File(files,"other");
+        File models=new File(game,"models"), bones=new File(game,"skeletons"), cache=new File(files,"receipts");
+        Files.createDirectories(mods.toPath());
+        File src=GimiPatternsTest.mod(mods,"Sample",GimiPatternsTest.ini("global $creditinfo = 0\n","","",""));
+        Map<String,File> games=new LinkedHashMap<>();games.put("a",game);games.put("b",other);
+        SharedMods shared=new SharedMods(files,games);
+        shared.initialize("a");
+        StringBuilder log=new StringBuilder();
+        ModelConverter.TextureDecoder decoder=bytes->new byte[]{1,0,0,0,1,0,0,0,1,2,3,-1};
+        ConversionIndex index=new ConversionIndex(cache,bones,"app",false,"1024",GpuTextures.BALANCED);
+        ConversionIndex.Ticket ticket=index.inspect(src,0,log);
+        Importer.Result result=Importer.convertAuto(src,models,bones,decoder,log,false);
+        ok(shared.publish(result.model).isEmpty(),"publish");
+        ticket.save(result.model,log);
+        shared.prepare("a");
+        Importer.Mod mod=Importer.list(mods,models).get(0);
+        ok(!mod.outdated && mod.converted,"relisted model");
+        List<File> copies=shared.outputs(mod.name);
+        ConversionIndex fresh=new ConversionIndex(cache,bones,"app",false,"1024",GpuTextures.BALANCED);
+        ok(fresh.inspect(mod.source,0,log).matches(copies),"first smart build: "+log);
+        KeyBinds.load(mod.model,mod.source);
+        ok(new File(mod.model,KeyBinds.FILE).isFile(),"keyboard refresh");
+        ok(fresh.inspect(mod.source,0,log).matches(copies),"smart build after keyboard refresh");
+        Files.write(new File(copies.get(2),"morph-input.json").toPath(),new byte[]{1});
+        ok(fresh.inspect(mod.source,0,log).matches(copies),"smart build after menu edit");
+        Files.write(new File(copies.get(2),"model.bin").toPath(),new byte[]{1});
+        ConversionIndex.Ticket repair=fresh.inspect(mod.source,0,log);
+        ok("转换产物内容变化".equals(repair.missReason(copies,log)) && log.toString().contains(copies.get(2).getPath()),
+                "damaged client must rebuild with diagnostic");
+        Importer.Result rebuilt=Importer.reconvert(mod,models,bones,decoder,log,false);
+        ok(shared.publish(rebuilt.model).isEmpty(),"republish");
+        repair.save(rebuilt.model,log);
+        KeyBinds.load(rebuilt.model,mod.source);
+        ok(index.inspect(mod.source,0,log).matches(copies),"reuse after rebuild");
     }
 }

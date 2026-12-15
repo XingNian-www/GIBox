@@ -256,6 +256,65 @@ public final class CompatibilityTest {
             Process nativeLoad=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
             ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
         }
+        // Identical IB and PS bindings. Only a material captured inside the non-default
+        // frame distinguishes these two original-INI draws.
+        String frames=GimiPatternsTest.ini("global $frame = 0\n","","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\n"
+                +"if $frame == 0\ndrawindexed = 3,0,0\nelse\nResource\\GIMI\\Diffuse = ref ResourceCitlaliHeadDiffuse\n"
+                +"run = CommandList\\GIMI\\SetTextures\ndrawindexed = 3,0,0\nendif\n")
+            +"\n[Present]\n$frame = ($frame + 1) % 2\n";
+        File mat=GimiPatternsTest.mod(base,"runtime-material",frames),packed=new File(base,"runtime-material-out");
+        ModelConverter.convert(mat,null,packed,10000107,options,DECODE,new StringBuilder());
+        Set<String> bodyKeys=new HashSet<>();
+        for(Object row:Json.arr(Fixtures.part(packed,0).get("runtimeDraws"),"draws",3,3))
+            for(Object raw:Json.arr(Json.obj(row,"row").get("resourceKeys"),"keys",1,32))
+                if(raw.toString().contains("ib=file:citlalibody.ib"))bodyKeys.add(raw.toString());
+        ok(bodyKeys.size()==2&&bodyKeys.stream().anyMatch(key->key.contains("mat-diffuse=file:citlaliheaddiffuse.dds")),
+            "captured material in non-default frame must remain selectable: "+bodyKeys);
+        // SetTextures consumes its inputs. A projected branch must rebind even
+        // unchanged light and normal maps across each diffuse and index range.
+        String shared=GimiPatternsTest.ini("global $look = 0\n","","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","Resource\\GIMI\\LightMap = ref ResourceCitlaliBodyDiffuse\n"
+                +"Resource\\GIMI\\NormalMap = ref ResourceCitlaliHeadDiffuse\n"
+                +"if $look == 0\nResource\\GIMI\\Diffuse = ref ResourceCitlaliBodyDiffuse\n"
+                +"else\nResource\\GIMI\\Diffuse = ref ResourceCitlaliHeadDiffuse\nendif\n"
+                +"run = CommandList\\GIMI\\SetTextures\ndrawindexed = 3,0,0\ndrawindexed = 3,3,0\n");
+        File variants=GimiPatternsTest.mod(base,"runtime-shared-maps",shared),sharedOut=new File(base,"runtime-shared-maps-out");
+        GimiPatternsTest.put(variants,"CitlaliBody.ib",ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(3).putInt(4).putInt(5).putInt(5).putInt(4).putInt(3).array());
+        ModelConverter.convert(variants,null,sharedOut,10000107,options,DECODE,new StringBuilder());
+        bodyKeys.clear();
+        for(Object row:Json.arr(Fixtures.part(sharedOut,0).get("runtimeDraws"),"draws",5,5))
+            for(Object raw:Json.arr(Json.obj(row,"row").get("resourceKeys"),"keys",1,32))
+                if(raw.toString().contains("ib=file:citlalibody.ib"))bodyKeys.add(raw.toString());
+        ok(bodyKeys.size()==4&&bodyKeys.stream().allMatch(key->key.contains("mat-lightmap=file:citlalibodydiffuse.dds;")
+                &&key.contains("mat-normalmap=file:citlaliheaddiffuse.dds;")),"shared maps lost during projection: "+bodyKeys);
+        sharedSource(base);
+    }
+    static void sharedSource(File base)throws Exception{
+        String second="[TextureOverrideCitlaliAccent]\nhash = 44444444\nmatch_first_index = 3\nib = ResourceCitlaliBodyIB\n"
+            +"ps-t0 = ResourceCitlaliBodyDiffuse\nif $show == 1\ndrawindexed = 3,3,0\nendif\n";
+        String text=GimiPatternsTest.ini("global $show = 1\n","","drawindexed = 3,0,0\n","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")+second;
+        File src=GimiPatternsTest.mod(base,"same-source",text),out=new File(base,"same-source-out");
+        GimiPatternsTest.put(src,"CitlaliBody.ib",ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(3).putInt(4).putInt(5).putInt(5).putInt(4).putInt(3).array());
+        ModelConverter.Options options=new ModelConverter.Options().variants(true);
+        options.indexedVulkan=true;options.resourceOnly=true;options.sharedIni=true;
+        ModelConverter.convert(src,null,out,10000107,options,DECODE,new StringBuilder());
+        Map<String,Object> logic=Json.obj(Fixtures.manifest(out).get("logic"),"logic");
+        Json.arr(logic.get("passes"),"one skin, head and shared body",3,3);
+        Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"both body draws and head",3,3);
+        ok(ModConfig.source(new File(out,"logic/0.ini")).equals(text),"both command lists preserved");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace(second,second+"match_index_count = 6\n"));
+        StringBuilder log=new StringBuilder();boolean refused=false;
+        try{ModelConverter.convert(src,null,new File(base,"different-source"),10000107,options,DECODE,log);}
+        catch(IllegalArgumentException ex){refused=log.toString().contains("hash / match_first_index");}
+        ok(refused,"distinct source predicates must not be collapsed: "+log);
     }
     private static void staticBackend(File base)throws Exception{
         if(nativeChecker==null)return;ModelConverter.CoreDraws core=r->runNative("--draws",r,base);

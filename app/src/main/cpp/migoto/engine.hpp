@@ -616,6 +616,8 @@ public:
  // Only the latest App event drives UI feedback. Several INI sections may share the same chord.
  enum class KeyResult {Rejected,Blocked,Applied,Expired};
  uint64_t appSeq=0;KeyResult appResult=KeyResult::Rejected;
+ // Compiled targets of unconditional Present post resets, never inferred from key names.
+ std::set<Var*> frameSignals;
  bool sampleKeyGuards=false;
  void appRequest(uint64_t seq,bool expired=false){
   if(!seq)return;
@@ -1122,7 +1124,7 @@ inline DrawUndo::~DrawUndo(){
 inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,CommandList& pre,CommandList& post){
  if(explicitList)explicitList->commands.push_back(c);else if(sensible)sensible->commands.push_back(c);else{pre.commands.push_back(c);post.commands.push_back(c);}}
 
-struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
+struct Assign:Command {Kind kind()const override{return Kind::Assign;}bool literalZero=false;Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
  void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
    if(s.e.captureQuads && (index==87||index==88) && (comp=='x'||comp=='y'))s.e.menuParamBank=index;
   const auto old=s.e.params.find(k);
@@ -2212,7 +2214,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    }
    Var* v=resolver(ns,&scope)(name);if(!v)return false;
    if(v->flags&VarLocked){warning(where,"对锁定变量赋值："+name);return true;}
-   auto a=std::make_shared<Assign>();a->var=v;a->where=where;a->line=line.raw;a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
+   auto a=std::make_shared<Assign>();a->var=v;a->literalZero=val=="0"||val=="0.0";a->where=where;a->line=line.raw;a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
  // Flow control: if / elif / else if / else / endif (never with an explicit pre/post).
  if(!explicitList){
   auto openIf=[&](size_t prefix,bool elseIf){auto c=std::make_shared<If>();c->elseIf=elseIf;c->where="["+ls.name+"]";c->line=trim(raw);
@@ -2880,6 +2882,16 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
     if(parsed&&observationCommands(*group)&&!group->pre.commands.empty()){publicCpuPresent.push_back(std::move(group));}
    }
    start=end;
+  }
+ }
+ if(const auto present=lists.find("present");vulkanShaders&&present!=lists.end()){
+  for(const auto& command:present->second->post.commands){
+   if(command->kind()!=Kind::Assign)continue;
+   const auto& reset=static_cast<const Assign&>(*command);
+   auto* var=reset.var;
+   if(!reset.literalZero||!var||!(var->flags&VarGlobal)||(var->flags&(VarPersist|VarLocked)))continue;
+   const auto own=globals.find(var->name);
+   if(own!=globals.end() && &own->second==var)frameSignals.insert(var);
   }
  }
  for(auto* section:ini.withPrefix("Key")){

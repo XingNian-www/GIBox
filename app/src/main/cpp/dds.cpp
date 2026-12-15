@@ -1,5 +1,7 @@
 #include "core.hpp"
 #include <array>
+#include <atomic>
+#include <thread>
 #define BCDEC_IMPLEMENTATION
 #include "bcdec.h"
 namespace ms {
@@ -65,55 +67,129 @@ uint64_t ddsLevelSize(const DdsInfo& d,unsigned w,unsigned h,unsigned level){
  const unsigned stride=level==0?d.pitch:(d.pitch>original&&d.pitch==(original+3u)/4*4?(row+3u)/4*4:row);
  return uint64_t(stride)*h;
 }
-Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned level,size_t off){
+// The app can already decode two textures concurrently. Share at most two more
+// helpers across all images. Small mips and thread creation failures stay local.
+std::atomic<unsigned> available{2};
+template<class F> void rows(unsigned count,unsigned pixels,F fn){
+ if(pixels<(1u<<20)||count<32||!available.load()){fn(0,count);return;}
+ std::atomic<unsigned> next{0};
+ const unsigned chunk=(count+31)/32;
+ auto work=[&](){for(;;){
+  unsigned first=next.fetch_add(chunk,std::memory_order_relaxed);
+  if(first>=count)return;
+  fn(first,std::min(count,first+chunk));
+ }};
+ std::thread helpers[2];
+ for(auto& t:helpers){
+  unsigned n=available.load();
+  if(!n||!available.compare_exchange_strong(n,n-1))break;
+  try{t=std::thread(work);}catch(const std::exception&){++available;break;}
+ }
+ work();
+ for(auto& t:helpers)if(t.joinable()){t.join();++available;}
+}
+struct SrgbTables {
+ std::array<float,256> linear{};
+ std::array<uint8_t,65536> encoded{};
+ SrgbTables(){
+  for(unsigned i=0;i<linear.size();i++){
+   const float v=i/255.f;linear[i]=v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055f,2.4f);
+  }
+  for(unsigned i=0;i<encoded.size();i++){
+   const float v=i/65535.f;encoded[i]=uint8_t(std::lround(255*(v<=.0031308f?12.92f*v:1.055f*std::pow(v,1/2.4f)-.055f)));
+  }
+ }
+};
+const SrgbTables& tables(){static const SrgbTables t;return t;}
+// Keep the original sample order and sRGB rounding. The fourth channel is linear.
+inline void box2(const uint8_t* a,const uint8_t* b,uint8_t* dst,const SrgbTables* t){
+ if(t){
+  for(unsigned c=0;c<3;c++){
+   const float sum=t->linear[a[c]]+t->linear[a[4+c]]+t->linear[b[c]]+t->linear[b[4+c]];
+   dst[c]=t->encoded[size_t(std::lround(sum*(65535.f/4)))];
+  }
+  dst[3]=uint8_t((a[3]+a[7]+b[3]+b[7]+2)>>2);
+ }else for(unsigned c=0;c<4;c++)dst[c]=uint8_t((a[c]+a[4+c]+b[c]+b[4+c]+2)>>2);
+}
+Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned level,size_t off,bool half=false,bool srgb=false){
  const auto len=ddsLevelSize(d,w,h,level);require(off<=b.size()&&len<=b.size()-off,"DDS mipmap 数据不完整");
- Bytes pixels(4ull*w*h);
+ if(half)require(d.format!=DdsFormat::RGB&&w%4==0&&h%4==0,"DDS 缩图需要完整压缩块");
+ Bytes pixels((half?1ull:4ull)*w*h);
  if(d.format==DdsFormat::RGB){
   const auto stride=len/h;
   std::array<PixelChannel,4> masks{};for(unsigned c=0;c<4;c++)masks[c]=pixelChannel(d.masks[c]);
-  for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++){
-   const auto* p=b.data()+off+stride*y+(d.bits/8)*x;
-   unsigned v=unsigned(p[0])|(unsigned(p[1])<<8)|(unsigned(p[2])<<16);if(d.bits==32)v|=unsigned(p[3])<<24;
-   auto* dst=pixels.data()+4ull*(y*w+x);for(unsigned c=0;c<4;c++)dst[c]=component(v,masks[c],c==3?255:0);
-  }
+  const bool rgba=d.bits==32&&d.masks==std::array<unsigned,4>{0xff,0xff00,0xff0000,0xff000000};
+  const bool bgra=d.bits==32&&d.masks==std::array<unsigned,4>{0xff0000,0xff00,0xff,0xff000000};
+  rows(h,w*h,[&](unsigned first,unsigned end){
+   for(unsigned y=first;y<end;y++){
+    const auto* p=b.data()+off+stride*y;
+    auto* dst=pixels.data()+4ull*y*w;
+    if(rgba){std::memcpy(dst,p,4*w);continue;}
+    if(bgra){
+     for(unsigned x=0;x<w;x++,p+=4,dst+=4){dst[0]=p[2];dst[1]=p[1];dst[2]=p[0];dst[3]=p[3];}
+     continue;
+    }
+    for(unsigned x=0;x<w;x++,p+=d.bits/8,dst+=4){
+     unsigned v=unsigned(p[0])|(unsigned(p[1])<<8)|(unsigned(p[2])<<16);if(d.bits==32)v|=unsigned(p[3])<<24;
+     for(unsigned c=0;c<4;c++)dst[c]=component(v,masks[c],c==3?255:0);
+    }
+   }
+  });
   return pixels;
  }
  const auto block=ddsBlock(d.format),bx=(w+3)/4,by=(h+3)/4;
- for(unsigned y=0;y<by;y++)for(unsigned x=0;x<bx;x++){
-  // DDS payloads need not be aligned to the loads used by bcdec.
-  alignas(8) uint8_t input[16];std::memcpy(input,b.data()+off+(uint64_t(y)*bx+x)*block,block);
-  alignas(8) uint8_t rgba[64]={};uint8_t rg[32]={};float rgb[48]={};
-  switch(d.format){
-   case DdsFormat::RGB:break;
-   case DdsFormat::BC1:bcdec_bc1(input,rgba,16);break;
-   case DdsFormat::BC2:bcdec_bc2(input,rgba,16);break;
-   case DdsFormat::BC3:bcdec_bc3(input,rgba,16);break;
-   case DdsFormat::BC4:bcdec_bc4(input,rg,4);for(int k=0;k<16;k++){rgba[k*4]=rg[k];rgba[k*4+3]=255;}break;
-   case DdsFormat::BC5:bcdec_bc5(input,rg,8);for(int k=0;k<16;k++){rgba[k*4]=rg[k*2];rgba[k*4+1]=rg[k*2+1];rgba[k*4+3]=255;}break;
-   case DdsFormat::BC6U:case DdsFormat::BC6S:bcdec_bc6h_float(input,rgb,12,d.format==DdsFormat::BC6S);for(int k=0;k<16;k++){for(int c=0;c<3;c++)rgba[k*4+c]=uint8_t(std::round(std::clamp(rgb[k*3+c],0.f,1.f)*255));rgba[k*4+3]=255;}break;
-   case DdsFormat::BC7:bcdec_bc7(input,rgba,16);break;
+ const auto* t=half&&srgb?&tables():nullptr;
+ rows(by,w*h,[&](unsigned first,unsigned end){
+  for(unsigned y=first;y<end;y++)for(unsigned x=0;x<bx;x++){
+   // DDS payloads need not be aligned to the loads used by bcdec.
+   alignas(8) uint8_t input[16];std::memcpy(input,b.data()+off+(uint64_t(y)*bx+x)*block,block);
+   alignas(8) uint8_t rgba[64]={};uint8_t rg[32];float rgb[48];
+   switch(d.format){
+    case DdsFormat::RGB:break;
+    case DdsFormat::BC1:bcdec_bc1(input,rgba,16);break;
+    case DdsFormat::BC2:bcdec_bc2(input,rgba,16);break;
+    case DdsFormat::BC3:bcdec_bc3(input,rgba,16);break;
+    case DdsFormat::BC4:bcdec_bc4(input,rg,4);for(int k=0;k<16;k++){rgba[k*4]=rg[k];rgba[k*4+3]=255;}break;
+    case DdsFormat::BC5:bcdec_bc5(input,rg,8);for(int k=0;k<16;k++){rgba[k*4]=rg[k*2];rgba[k*4+1]=rg[k*2+1];rgba[k*4+3]=255;}break;
+    case DdsFormat::BC6U:case DdsFormat::BC6S:bcdec_bc6h_float(input,rgb,12,d.format==DdsFormat::BC6S);for(int k=0;k<16;k++){for(int c=0;c<3;c++)rgba[k*4+c]=uint8_t(std::round(std::clamp(rgb[k*3+c],0.f,1.f)*255));rgba[k*4+3]=255;}break;
+    case DdsFormat::BC7:bcdec_bc7(input,rgba,16);break;
+   }
+   if(half){
+    // Aligned BC blocks each contribute exactly four output texels. Avoid
+    // materializing the oversized RGBA level (256 MiB at 8192 square).
+    auto* dst=pixels.data()+4ull*(y*w+x*2);
+    box2(rgba,rgba+16,dst,t);box2(rgba+8,rgba+24,dst+4,t);
+    box2(rgba+32,rgba+48,dst+2*w,t);box2(rgba+40,rgba+56,dst+2*w+4,t);
+   }else{
+    const unsigned width=std::min(4u,w-x*4);
+    for(unsigned j=0;j<4&&y*4+j<h;j++)std::memcpy(pixels.data()+4ull*((y*4+j)*w+x*4),rgba+16*j,4*width);
+   }
   }
-  for(unsigned j=0;j<4&&y*4+j<h;j++)for(unsigned i=0;i<4&&x*4+i<w;i++)std::memcpy(pixels.data()+4ull*((y*4+j)*w+x*4+i),rgba+4*(j*4+i),4);
- }
+ });
  return pixels;
 }
 Bytes filterMip(const uint8_t* src,unsigned w,unsigned h,bool srgb){
  const unsigned nw=std::max(1u,w/2),nh=std::max(1u,h/2);
- static const auto linear=[](){std::array<float,256> values{};for(unsigned i=0;i<256;i++){
-  const float v=i/255.f;values[i]=v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055f,2.4f);
- }return values;}();
- static const auto encoded=[](){std::array<uint8_t,65536> values{};for(unsigned i=0;i<values.size();i++){
-  const float v=i/65535.f;values[i]=uint8_t(std::lround(255*(v<=.0031308f?12.92f*v:1.055f*std::pow(v,1/2.4f)-.055f)));
- }return values;}();
+ const auto* t=srgb?&tables():nullptr;
  Bytes next(4ull*nw*nh);
+ if(!(w%2||h%2)){
+  rows(nh,w*h,[&](unsigned first,unsigned end){
+   for(unsigned y=first;y<end;y++){
+    const auto* a=src+8ull*y*w;
+    auto* dst=next.data()+4ull*y*nw;
+    for(unsigned x=0;x<nw;x++,a+=8,dst+=4)box2(a,a+4*w,dst,t);
+   }
+  });
+  return next;
+ }
  for(unsigned y=0;y<nh;y++)for(unsigned x=0;x<nw;x++){
   const unsigned x0=x*w/nw,x1=(x+1)*w/nw,y0=y*h/nh,y1=(y+1)*h/nh,count=(x1-x0)*(y1-y0);
   float samples[4]{};
   for(unsigned j=y0;j<y1;j++)for(unsigned i=x0;i<x1;i++)for(unsigned c=0;c<4;c++){
-   const auto v=src[4ull*(j*w+i)+c];samples[c]+=srgb&&c!=3?linear[v]:v;
+   const auto v=src[4ull*(j*w+i)+c];samples[c]+=t&&c!=3?t->linear[v]:v;
   }
   for(unsigned c=0;c<4;c++)next[4ull*(y*nw+x)+c]=srgb&&c!=3?
-   encoded[size_t(std::lround(samples[c]/count*65535.f))]:uint8_t(std::lround(samples[c]/count));
+   t->encoded[size_t(std::lround(samples[c]/count*65535.f))]:uint8_t(std::lround(samples[c]/count));
  }
  return next;
 }
@@ -169,7 +245,9 @@ Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor
  for(unsigned level=0;level<d.levels;level++){
   const auto size=ddsLevelSize(d,w,h,level);require(offset<=b.size()&&size<=b.size()-offset,"DDS mipmap 数据不完整");
   if((w<=limit&&h<=limit)||level+1==d.levels){
-   auto pixels=ddsLevel(b,d,w,h,level,offset);
+   const bool half=(w>limit||h>limit)&&!(w%4||h%4)&&d.format!=DdsFormat::RGB;
+   auto pixels=ddsLevel(b,d,w,h,level,offset,half,srgb);
+   if(half){w/=2;h/=2;}
    while(w>limit||h>limit){pixels=filterMip(pixels.data(),w,h,srgb);w=std::max(1u,w/2);h=std::max(1u,h/2);}
    if(!out.mips){out.w=w;out.h=h;out.pixels.reserve(textureBytes(w,h,textureMipCount(w,h)));}
    last=out.pixels.size();out.pixels.insert(out.pixels.end(),pixels.begin(),pixels.end());out.mips++;

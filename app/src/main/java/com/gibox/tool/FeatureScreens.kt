@@ -175,6 +175,18 @@ internal fun SettingsScreen(state: AppState, target: String?) {
                 "新导入或重新转换时生效。模型贴图和纯贴图的回退图默认上限 1K，高分辨率会增加内存和存储占用",
                 modifier = focusRow("MOD 贴图分辨率", target), change = state::setTextureResolution)
             Divider()
+            val quality = remember(state.game, revision) { state.astcQuality() }
+            ChoiceRow("ASTC 贴图压缩", quality,
+                listOf(GpuTextures.HIGH to "高质量", GpuTextures.BALANCED to "均衡（默认）",
+                    GpuTextures.FAST to "极速", GpuTextures.OFF to "关闭"),
+                when (quality) {
+                    GpuTextures.HIGH -> "严格控制压缩误差，转换可能较慢"
+                    GpuTextures.FAST -> "优先转换速度，细节和光照可能变化"
+                    GpuTextures.OFF -> "不生成 ASTC，保留原有 BC 或 RGBA，显存占用可能增加"
+                    else -> "允许轻微压缩误差，兼顾画质和转换速度"
+                } + "。新导入或重新转换时生效",
+                enabled = state.busy == null, modifier = focusRow("ASTC 贴图压缩", target), change = state::setAstcQuality)
+            Divider()
             ActionRow("清理转换缓存", "贴图缓存上限 512 MiB，空间不足时自动跳过写入。清理不影响已安装的 MOD。",
                 enabled = state.busy == null, modifier = focusRow("清理转换缓存", target), click = state::clearConversionCache)
             Divider()

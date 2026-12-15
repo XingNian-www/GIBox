@@ -126,7 +126,10 @@ inline void remap(Skin& s,const std::vector<int>& map){
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
 std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
-std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
+// Matches the JNI quality setting. Existing native callers default to high quality.
+enum class AstcQuality : unsigned { High=0, Balanced=1, Fast=2, Off=3 };
+std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit,
+                                  AstcQuality quality=AstcQuality::High,bool model=false);
 Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role,unsigned limit=1024);
 std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);

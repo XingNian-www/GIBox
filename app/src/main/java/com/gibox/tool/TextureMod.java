@@ -99,6 +99,7 @@ final class TextureMod {
             if(manifest.isFile()){
                 Map<String,Object> old=Json.obj(Json.read(manifest,2L<<20),FILE);
                 if(old.get("gpuComponent") instanceof Number&&((Number)old.get("gpuComponent")).intValue()==1&&
+                    old.get("astcQuality") instanceof Number&&((Number)old.get("astcQuality")).intValue()==decoder.astcQuality()&&
                     signature.equals(old.get("librarySignature")))return;
             }
             buildComponents(root,output,null,null,false,decoder,log);
@@ -233,7 +234,11 @@ final class TextureMod {
             manifest.put("format", "gibox-texture-mod"); manifest.put("version", VERSION); manifest.put("name", dest.getName());
             manifest.put("generation", "t" + System.currentTimeMillis() + "-" + generation.incrementAndGet()); manifest.put("character", Json.of("id", id));
             if (o.sourcePath != null) manifest.put("source", Json.of("path", o.sourcePath, "signature", o.sourceSignature == null ? "" : o.sourceSignature));
-            if(component){ini.writeComponent(tmp,manifest,log);manifest.put("librarySignature",o.sourceSignature);}
+            if(component){
+                ini.writeComponent(tmp,manifest,log);
+                manifest.put("librarySignature",o.sourceSignature);
+                manifest.put("astcQuality",decoder.astcQuality());
+            }
             else if(ini!=null)ini.write(tmp,manifest,log);
             check(!textures.isEmpty()||manifest.containsKey("gpuBuffers")||manifest.containsKey("gpuShaderVersion")||
                 (ini!=null&&ini.hasExternalCalls()),"没有可打包的 INI GPU 资源");

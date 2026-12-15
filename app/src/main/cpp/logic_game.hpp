@@ -98,7 +98,32 @@ public:
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
                   std::vector<size_t> packedSignatureEnds{};};
  using Bindings=std::map<std::string,migoto::Ref>;
- struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
+ // Keep only values actually written by executed INI commands. Recording is not
+ // submission: a command may be rejected, submitted after Present or replayed.
+ struct FrameWrites {
+  std::weak_ptr<migoto::Engine> owner;
+  std::vector<std::pair<migoto::Var*,float>> values;
+  void apply(migoto::DrawUndo* transaction=nullptr)const{
+   if(values.empty())return;
+   auto engine=owner.lock();if(!engine)return;
+   if(transaction)transaction->begin(*engine);
+   for(const auto& [var,value]:values){
+    if(transaction)transaction->vars.try_emplace(var,var->value);
+    var->value=value;
+   }
+  }
+ };
+ FrameWrites frameWrites(const migoto::DrawUndo& transaction,bool defer=false)const{
+  FrameWrites writes;
+  if(transaction.engine!=&engine||engine.frameSignals.empty())return writes;
+  for(const auto& [var,prior]:transaction.vars)if(engine.frameSignals.count(var)){
+   writes.values.emplace_back(var,var->value);
+   if(defer)var->value=prior;
+  }
+  if(!writes.values.empty())writes.owner=state;
+  return writes;
+ }
+ struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};FrameWrites signals{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
  // Refuses logic data it cannot match by (spec.unsupported); the runtime then keeps FrameLoop and logs why.
  // persisted: the persist variables saved for this model, by full name (persistent()); others are ignored, as upstream

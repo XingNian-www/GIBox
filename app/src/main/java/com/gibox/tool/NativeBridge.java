@@ -32,9 +32,10 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return packDdsBlocks(image);
     }
-    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) {
-        if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
-        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
+    static byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int quality) {
+        // The native encoder serializes Vulkan access. Keep CPU preparation and repair independent.
+        ensureLoaded();
+        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit,quality);
     }
     static synchronized byte[] graphicsShader(String root,String source,String bundled,String managed,String libraries,int stage) {
         System.loadLibrary("gibox_shader");
@@ -66,10 +67,23 @@ public final class NativeBridge {
         try {
             if (bitmap.getWidth() != w || bitmap.getHeight() != h) throw new IllegalArgumentException("PNG 纹理尺寸不一致");
             java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(8 + 4 * w * h).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            out.putInt(w).putInt(h); int[] row = new int[w];
-            for (int y = 0; y < h; y++) {
-                bitmap.getPixels(row, 0, w, 0, y, w, 1);
-                for (int argb : row) out.put((byte)(argb >>> 16)).put((byte)(argb >>> 8)).put((byte)argb).put((byte)(argb >>> 24));
+            out.putInt(w).putInt(h);
+            // Android ARGB_8888 uses RGBA byte order on little-endian devices. Raw copy
+            // is equivalent to getPixels only for unpremultiplied, tightly packed sRGB.
+            if (bitmap.getConfig() == android.graphics.Bitmap.Config.ARGB_8888 && !bitmap.isPremultiplied()
+                    && bitmap.getRowBytes() == w * 4 && bitmap.getColorSpace() != null && bitmap.getColorSpace().isSrgb()
+                    && java.nio.ByteOrder.nativeOrder() == java.nio.ByteOrder.LITTLE_ENDIAN) {
+                bitmap.copyPixelsToBuffer(out);
+            } else {
+                int[] rows = new int[w * Math.min(32,h)];
+                for (int y = 0; y < h; y += 32) {
+                    int count = Math.min(32,h-y);
+                    bitmap.getPixels(rows, 0, w, 0, y, w, count);
+                    for (int i = 0; i < w * count; i++) {
+                        int argb = rows[i];
+                        out.putInt((argb & 0xff00ff00) | ((argb >>> 16) & 255) | ((argb & 255) << 16));
+                    }
+                }
             }
             return out.array();
         } finally { bitmap.recycle(); }
@@ -103,5 +117,5 @@ public final class NativeBridge {
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
     private static native byte[] decodeModelDdsLimited(byte[] dds, boolean linear, int colorSpace, int limit);
     private static native byte[] packDdsBlocks(byte[] dds);
-    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit);
+    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int quality);
 }

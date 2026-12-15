@@ -10,6 +10,8 @@ final class GpuTextures {
     static final int VERSION=1;
     static final int MODEL_VERSION=2;
     static final int COLOR=0,NORMAL=1,EXACT=2,UI=3;
+    // Persisted settings and NativeBridge.encodeGpuTexture ABI.
+    static final int HIGH=0, BALANCED=1, FAST=2, OFF=3;
     private GpuTextures() {}
 
     static int use(String role) {
@@ -62,7 +64,7 @@ final class GpuTextures {
     }
 
     static void writeModel(File root,String key,Map<String,Object> row,ModelConverter.TextureDecoder decoder,
-                           byte[] source,boolean dds,byte[] pixels,int width,int height,int mips,
+                           byte[] source,boolean dds,byte[] pixels,int offset,int width,int height,int mips,
                            int color,boolean linear,int use,boolean flip) throws Exception {
         if(!dds&&color==0)color=pngColor(source,0);
         if(color!=0)row.put("colorSpace",color==1?"linear":"srgb");
@@ -73,12 +75,17 @@ final class GpuTextures {
                 appendModel(root,key,row,variants,decoder.packDdsBlocks(source),width,height,color);
             }
         }
-        if(use!=EXACT){
-            ByteBuffer bounded=ByteBuffer.allocate(16+pixels.length).order(ByteOrder.LITTLE_ENDIAN);
-            bounded.putInt(width).putInt(height).putInt(mips).putInt(color).put(pixels);
+        // Only the model path already owns the complete transformed RGBA mip chain.
+        if(use!=EXACT && decoder.astcQuality()!=OFF){
+            // DDS decoder output already has the exact model header consumed by JNI.
+            byte[] bounded=pixels;
+            if(offset!=16||ByteBuffer.wrap(pixels).order(ByteOrder.LITTLE_ENDIAN).getInt(12)!=color){
+                bounded=ByteBuffer.allocate(16+pixels.length-offset).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(width).putInt(height).putInt(mips).putInt(color).put(pixels,offset,pixels.length-offset).array();
+            }
             try{
                 appendModel(root,key,row,variants,
-                    decoder.encodeGpu(bounded.array(),false,linear,color,use,false,false,0,-1),width,height,0);
+                    decoder.encodeGpu(bounded,false,linear,color,use,false,false,0,-1),width,height,0);
             }catch(IllegalArgumentException ignored){
                 // model.bin already contains the bounded RGBA mip chain.
             }

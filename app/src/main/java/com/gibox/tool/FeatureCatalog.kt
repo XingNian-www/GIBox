@@ -22,6 +22,7 @@ internal val features = listOf(
     Feature("hash 模式","匹配 采集 完整诊断",Screen.Settings,Glyph.Wrench),
     Feature("不使用 3DMigoto 转换","INI 逻辑 按键",Screen.Debug,Glyph.Wrench),
     Feature("一键重新编译","一键重新转换 全部 MOD 批量 更新 重编译 智能编译 强制全部",Screen.Mods,Glyph.Refresh),
+    Feature("ASTC 贴图压缩","GPU 压缩质量 高质量 均衡 极速 关闭 纹理 画质 转换速度",Screen.Settings,Glyph.Wrench),
     Feature("清理转换缓存","释放空间 贴图 无损加速 智能编译",Screen.Settings,Glyph.Refresh),
     Feature("导出当前角色骨骼","导出 骨骼",Screen.Debug,Glyph.Person),
     Feature("手动转换","旧流程 骨骼 映射",Screen.Manual,Glyph.Wrench),

@@ -79,7 +79,19 @@ public final class TextureCacheTest {
         };
         File gpuDir=new File(root,"gpu-cache");
         TextureCache gpuCache=new TextureCache(gpuDir,gpuRaw,false);
+        // Seed a checksum-valid v2 encode entry. Decoder and BC keys stay at v2.
+        java.security.MessageDigest sha=java.security.MessageDigest.getInstance("SHA-256");
+        sha.update(ByteBuffer.allocate(40).putInt(2).putInt(4).putInt(1).putInt(0).putInt(2)
+            .putInt(GpuTextures.COLOR).putInt(0).putInt(0).putInt(0).putInt(-1).array());
+        byte[] oldKey=sha.digest(a),oldPayload=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(4).putInt(4).putInt(1).putInt(2).putInt(9).array();
+        StringBuilder oldName=new StringBuilder();
+        for(byte value:oldKey)oldName.append(String.format(Locale.ROOT,"%02x",value));
+        sha.update(oldKey);
+        Files.createDirectories(gpuDir.toPath());
+        Files.write(new File(gpuDir,oldName+".gpu").toPath(),ByteBuffer.allocate(68).put(sha.digest(oldPayload)).put(oldPayload).array());
         byte[] encoded=gpuCache.encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,0f,-1);
+        check(!Arrays.equals(encoded,oldPayload),"old GPU decision bypassed");
         check(encoded!=null&&gpuCalls.get()==1,"initial GPU encode");
         check(Arrays.equals(new TextureCache(gpuDir,gpuRaw,false).encodeGpu(a,true,false,2,GpuTextures.COLOR,false,false,-0.0f,-1),encoded)&&gpuCalls.get()==1,"persistent GPU hit");
         check(!Arrays.equals(gpuCache.encodeGpu(a,true,true,2,GpuTextures.COLOR,false,false,0f,-1),encoded)&&gpuCalls.get()==2,"GPU linear flag isolated");
@@ -117,12 +129,93 @@ public final class TextureCacheTest {
         check(new TextureCache(fbDir,fallbackRaw,false).encodeGpu(mipInput,false,false,2,GpuTextures.COLOR,false,false,0f,-1)==null&&fallbackCalls.get()==1,"format==0 sentinel hit avoids re-encoding");
         File[] fbFiles=fbDir.listFiles((p,n)->n.endsWith(".gpu"));
         check(fbFiles!=null&&fbFiles.length==1&&fbFiles[0].length()==52,"sentinel file is 32B checksum + 20B header");
+        // Native compact returns are valid only for untransformed model mip inputs.
+        AtomicInteger compactCalls=new AtomicInteger();
+        byte[] compact=ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(4).putInt(4).putInt(1).putInt(2).putInt(0).array();
+        byte[] full=Arrays.copyOf(compact,84);full[83]=42;
+        byte[] png=ByteBuffer.allocate(72).order(ByteOrder.LITTLE_ENDIAN).putInt(4).putInt(4).array();
+        ModelConverter.TextureDecoder compactRaw=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] data){return data;}
+            @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                              boolean flip,boolean circle,float aspect,int fit){
+                compactCalls.incrementAndGet();
+                return data==mipInput&&!flip?compact:full;
+            }
+        };
+        File compactDir=new File(root,"compact");
+        TextureCache compactCache=new TextureCache(compactDir,compactRaw,false);
+        for(int i=0;i<2;i++){
+            check(compactCache.encodeGpu(mipInput,false,false,2,0,false,false,0,-1)==null,"compact model return");
+            check(Arrays.equals(full,compactCache.encodeGpu(png,false,false,2,0,false,false,0,-1)),"raw png RGBA retained");
+            check(Arrays.equals(full,compactCache.encodeGpu(a,true,false,2,0,false,false,0,-1)),"raw DDS RGBA retained");
+            check(Arrays.equals(full,compactCache.encodeGpu(mipInput,false,false,2,0,true,false,0,-1)),"transformed RGBA retained");
+        }
+        check(compactCalls.get()==4&&compactCache.stats().contains("GPU 缓存命中 4（含模型回退 1）")&&
+            compactCache.stats().contains("产出 ASTC 0，RGBA 4"),"cache hits and actual payloads counted separately");
+        check(gpuCache.stats().contains("产出 ASTC 5，RGBA 0，无结果 1")&&gpuCache.stats().contains("打包成功/调用 2/3"),"BC and ASTC counters");
         File fa=new File(root,"a.dds"),fb=new File(root,"b.dds"),fc=new File(root,"huge.dds");
         Files.write(fa.toPath(),a);Files.write(fb.toPath(),b);Files.write(fc.toPath(),dds(3,8192));
+        check(cache.astcQuality()==1,"balanced by default");
+        File qualityDir=new File(root,"quality");
+        AtomicInteger variants=new AtomicInteger(),transforms=new AtomicInteger(),decodes=new AtomicInteger(),packs=new AtomicInteger();
+        for(int pass=0;pass<2;++pass)for(int quality=0;quality<=3;++quality){
+            final int mode=quality;
+            TextureCache q=new TextureCache(qualityDir,new ModelConverter.TextureDecoder(){
+                @Override public int astcQuality(){return mode;}
+                @Override public byte[] decode(byte[] data){decodes.incrementAndGet();return pixels(data);}
+                @Override public byte[] packDdsBlocks(byte[] data){packs.incrementAndGet();return packed;}
+                @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                                  boolean flip,boolean circle,float aspect,int fit){
+                    if(fit>=0){
+                        check(mode==3&&flip&&circle&&aspect==1&&data==png,"disabled ASTC preserves ordinary transform input");
+                        transforms.incrementAndGet();return full;
+                    }
+                    variants.incrementAndGet();
+                    return mode==0||mode==3 ? compact : encoded;
+                }
+            },false);
+            check(q.astcQuality()==mode,"forwarded quality");
+            check(Arrays.equals(q.decode(a),pixels(a))&&Arrays.equals(q.packDdsBlocks(a),packed),"quality-independent inputs");
+            byte[] output=q.encodeGpu(mipInput,false,false,2,GpuTextures.COLOR,false,false,0,-1);
+            check((output==null)==(mode==0||mode==3),"quality-specific ASTC and fallback decisions");
+            if(mode==3){
+                Map<String,Object> row=new HashMap<>();
+                GpuTextures.write(root,"ui-off",row,q,a,png,false,2,GpuTextures.UI,true,true,1,false);
+                check(((List<?>)row.get("gpu")).size()==3,"RGBA fit variants retained");
+                GpuTextures.writeModel(root,"m-off",new HashMap<>(),q,a,false,png,8,4,4,1,2,false,GpuTextures.NORMAL,false);
+            }
+        }
+        check(variants.get()==4&&transforms.get()==3&&decodes.get()==1&&packs.get()==1,"quality keys, model bypass, shared RGBA and BC cache");
+        ModelConverter.TextureJob deferred=new ModelConverter.TextureJob(fa,false,1024,false);
+        File deferredBlob=new File(root,"deferred");
+        Callable<Void> finish;
+        try(ModelConverter.BlobWriter out=new ModelConverter.BlobWriter(deferredBlob)){
+            out.put(new byte[]{7});
+            finish=deferred.prepareWrite(new byte[][]{a,mips},out,new ModelConverter.TextureDecoder(){
+                @Override public byte[] decode(byte[] data){return data;}
+                @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                                  boolean flip,boolean circle,float aspect,int fit){
+                    check(data==mips,"native mip chain reused without repacking");
+                    return null;
+                }
+            });
+            check(deferred.pixelBytes==20&&out.size==36&&deferred.view.isEmpty(),"prepare writes only aligned pixels");
+        }
+        finish.call();
+        check(deferred.view.get("data").equals(Arrays.asList(16L,20L))&&
+            Arrays.equals(Arrays.copyOfRange(Files.readAllBytes(deferredBlob.toPath()),16,36),Arrays.copyOfRange(mips,16,36)),
+            "deferred view and header-free bytes");
         ModelConverter.TextureJob j1=new ModelConverter.TextureJob(fa,true,1024,false);
         ModelConverter.TextureJob j2=new ModelConverter.TextureJob(fb,false,1024,false);
         ModelConverter.TextureJob huge=new ModelConverter.TextureJob(fc,false,1024,false);
         check(huge.cost()>(256L<<20),"large source cannot run in parallel");
+        File fourK=new File(root,"4k.dds");
+        Files.write(fourK.toPath(),dds(4,4096));
+        try(RandomAccessFile data=new RandomAccessFile(fourK,"rw")){data.setLength((16L<<20)+128);}
+        long reduced=new ModelConverter.TextureJob(fourK,true,2048,false).cost();
+        check(reduced*2<(192L<<20)&&reduced>(64L<<20),"bounded 4K to 2K pair");
+        check(new ModelConverter.TextureJob(fourK,true,4096,false).cost()*2>(256L<<20),"two full 4K chains must serialize");
         Runtime rt=Runtime.getRuntime();
         boolean parallel=rt.availableProcessors()>1&&rt.maxMemory()-rt.totalMemory()+rt.freeMemory()>(32L<<20);
         CyclicBarrier barrier=new CyclicBarrier(2);

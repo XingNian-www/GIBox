@@ -129,6 +129,17 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) x = new JSONObject();
         x.put(key, value); j.put("experiments", x); save(pkg, j);
     }
+    static int astcQuality(JSONObject control) {
+        int quality = control.optInt("astcQuality", GpuTextures.BALANCED);
+        return quality >= GpuTextures.HIGH && quality <= GpuTextures.OFF ? quality : GpuTextures.BALANCED;
+    }
+    static synchronized void setAstcQuality(String pkg, int quality) throws Exception {
+        if (quality < GpuTextures.HIGH || quality > GpuTextures.OFF) throw new IllegalArgumentException("ASTC 压缩档位无效");
+        JSONObject j = load(pkg);
+        if (quality == GpuTextures.BALANCED) j.remove("astcQuality");
+        else j.put("astcQuality", quality);
+        save(pkg, j);
+    }
     static String textureResolution(JSONObject control) {
         String mode = control.optString("textureResolution", "auto");
         return mode.equals("1024") || mode.equals("2048") || mode.equals("4096") ? mode : "auto";

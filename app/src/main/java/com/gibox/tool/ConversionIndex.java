@@ -13,10 +13,10 @@ final class ConversionIndex {
     private String tablesStamp, tablesDigest;
     private final byte[] buffer = new byte[128 * 1024];
 
-    ConversionIndex(File root, File bones, String revision, boolean use3dm, String textureResolution) {
+    ConversionIndex(File root, File bones, String revision, boolean use3dm, String textureResolution, int astcQuality) {
         this.root = root;
         this.bones = bones.getAbsoluteFile();
-        options = "v3:" + revision + ":" + use3dm + ":" + textureResolution;
+        options = "v4:" + revision + ":" + use3dm + ":" + textureResolution + ":" + astcQuality;
     }
 
     private final class Hash {
@@ -62,7 +62,13 @@ final class ConversionIndex {
                 if (children == null) throw new IOException("无法列出：" + file);
                 Arrays.sort(children);
                 for (File child : children) {
-                    if (output && SharedMods.runtime(child.getName())) continue;
+                    if (output) {
+                        String name = child.getName();
+                        if (SharedMods.runtime(name)) continue;
+                        // A client can create these after publish. Keep distribution and source hashing unchanged.
+                        if ((name.equals(KeyBinds.FILE) || name.equals("morph-input.json")) &&
+                                Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS) && ModelManifest.exists(file)) continue;
+                    }
                     tree(child, content, output, depth + 1);
                 }
                 add("end");
@@ -142,13 +148,27 @@ final class ConversionIndex {
             return stamp.equals(after.finish()) && tables.equals(dependencies(source, false));
         }
         boolean matches(List<File> outputs) {
+            return missReason(outputs, new StringBuilder()) == null;
+        }
+        String missReason(List<File> outputs, StringBuilder log) {
             try {
-                if (outputs.isEmpty() || receipt.length() != 128) return false;
+                if (outputs.isEmpty()) return "没有分发目标";
+                if (!receipt.isFile()) return "没有编译记录";
+                if (receipt.length() != 128) return "编译记录损坏";
                 String text = new String(Files.readAllBytes(receipt.toPath()), StandardCharsets.US_ASCII);
-                if (!text.startsWith(key)) return false;
-                for (File model : outputs) if (!text.substring(64).equals(output(model))) return false;
-                return stable();
-            } catch (Exception ignored) { return false; }
+                if (!text.startsWith(key)) return "源文件、设置、版本或依赖库变化";
+                String expected = text.substring(64);
+                for (File model : outputs) {
+                    if (!model.isDirectory() || !expected.equals(output(model))) {
+                        log.append("校验未通过：").append(model).append('\n');
+                        return model.isDirectory() ? "转换产物内容变化" : "缺少转换产物";
+                    }
+                }
+                return stable() ? null : "校验期间输入变化";
+            } catch (Exception e) {
+                log.append("复用校验异常：").append(e).append('\n');
+                return "读取编译记录或产物失败";
+            }
         }
         void save(File model, StringBuilder log) {
             try {

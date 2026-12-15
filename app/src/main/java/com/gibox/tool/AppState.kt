@@ -294,13 +294,14 @@ class AppState private constructor(private val context: Context) {
     }
 
     // APK installs may keep the same public version code. Never reuse an older converter's output.
-    private fun conversionIndex(use3dm: Boolean, resolution: String): ConversionIndex {
+    private fun conversionIndex(use3dm: Boolean, resolution: String, quality: Int): ConversionIndex {
         val apk = File(context.applicationInfo.sourceDir)
         val revision = "${apk.absolutePath}:${apk.lastModified()}:${apk.length()}"
-        return ConversionIndex(File(context.cacheDir, "conversion-index"), boneRoot, revision, use3dm, resolution)
+        return ConversionIndex(File(context.cacheDir, "conversion-index"), boneRoot, revision, use3dm, resolution, quality)
     }
 
     private fun convertShared(index: ConversionIndex, log: StringBuilder, candidate: Importer.Mod?, force: Boolean,
+                              onMiss: (String) -> Unit = {},
                               job: ((File, Int) -> Unit) -> Importer.Result): Pair<Importer.Result, List<String>>? {
         val pkg = game
         installDefaultLibraries(pkg)
@@ -311,10 +312,20 @@ class AppState private constructor(private val context: Context) {
             if (candidate != null) {
                 val src = candidate.source
                 val target = if (ModLibrary.overrides(src).containsKey("id")) candidate.id else 0
-                ticket = index.inspect(src, target, log)
-                if (!force && !candidate.outdated && ticket?.matches(shared.outputs(candidate.name)) == true) {
-                    timer.mark("校验并复用")
-                    return@convert null
+                val inspected = index.inspect(src, target, log)
+                ticket = inspected
+                if (!force) {
+                    val reason = when {
+                        candidate.outdated -> "模型过期或目标不匹配"
+                        inspected == null -> "无法校验输入"
+                        else -> inspected.missReason(shared.outputs(candidate.name), log)
+                    }
+                    if (reason == null) {
+                        timer.mark("校验并复用")
+                        return@convert null
+                    }
+                    log.append("智能编译未复用，$reason\n")
+                    onMiss(reason)
                 }
             }
             val result = job { src, target -> ticket = index.inspect(src, target, log) }
@@ -879,10 +890,12 @@ class AppState private constructor(private val context: Context) {
     fun setTextureResolution(value: String) = savePreference("保存 MOD 贴图分辨率") { pkg ->
         Control.setTextureResolution(pkg, value)
     }
-    private fun conversionDecoder(): ModelConverter.TextureDecoder {
-        val limit = textureResolution().toIntOrNull() ?: return decoder
-        return if (limit == 1024) decoder else createDecoder(limit)
+    fun astcQuality(): Int = Control.astcQuality(currentControl)
+    fun setAstcQuality(quality: Int) = savePreference("保存 ASTC 贴图压缩设置") { pkg ->
+        Control.setAstcQuality(pkg, quality)
     }
+    private fun conversionDecoder(resolution: String = textureResolution()): ModelConverter.TextureDecoder =
+        createDecoder(resolution.toIntOrNull() ?: 1024, astcQuality())
     fun hashMode(): String = Control.hashMode(currentControl)
     fun setHashMode(mode: String) = savePreference("保存 hash 模式") { pkg ->
         Control.setHashMode(pkg, mode)
@@ -1070,11 +1083,11 @@ class AppState private constructor(private val context: Context) {
                            job: (StringBuilder, Boolean, ModelConverter.TextureDecoder, (File, Int) -> Unit) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
         val resolution = textureResolution()
-        val base = conversionDecoder()
+        val base = conversionDecoder(resolution)
         work("转换", "正在转换...", { log ->
             val textures = TextureCache(File(context.cacheDir, "decoded-textures"), base, false)
             try {
-                checkNotNull(convertShared(conversionIndex(use3dm, resolution), log, mod, true) { inspect ->
+                checkNotNull(convertShared(conversionIndex(use3dm, resolution, base.astcQuality()), log, mod, true) { inspect ->
                     job(log, use3dm, textures, inspect)
                 })
             } finally {
@@ -1124,17 +1137,18 @@ class AppState private constructor(private val context: Context) {
             if (busy != null || !libraryReady || client != game) return
             val use3dm = !experiment("skip3dmConversion")
             val texRes = textureResolution()
-            val base = conversionDecoder()
-            AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，强制 $force")
+            val base = conversionDecoder(texRes)
+            AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，ASTC 档位 ${base.astcQuality()}，强制 $force")
             work("重新编译", "正在准备 ${list.size} 个 MOD…", { _ ->
                 val started = System.nanoTime()
                 val prepTextures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
                 val prepLog = StringBuilder()
                 TextureMod.prepareComponents(boneRoot.absoluteFile.parentFile, prepTextures, prepLog)
                 if (prepLog.isNotEmpty()) AppLog.debug(game, "converter", "prepare-components\n" + prepLog.toString().trim())
-                val index = conversionIndex(use3dm, texRes)
+                val index = conversionIndex(use3dm, texRes, base.astcQuality())
                 val failed = ArrayList<String>()
                 val distribution = ArrayList<String>()
+                val misses = linkedMapOf<String, Int>()
                 var reused = 0
                 list.forEachIndexed { position, mod ->
                     val name = label(mod.name)
@@ -1142,7 +1156,9 @@ class AppState private constructor(private val context: Context) {
                     val log = StringBuilder()
                     try {
                         val textures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
-                        val compiled = convertShared(index, log, mod, force) {
+                        val compiled = convertShared(index, log, mod, force, onMiss = { reason ->
+                            misses[reason] = (misses[reason] ?: 0) + 1
+                        }) {
                             Importer.reconvert(mod, modelsRoot, boneRoot, textures, log, use3dm)
                         }
                         log.append(textures.stats())
@@ -1160,6 +1176,10 @@ class AppState private constructor(private val context: Context) {
                 AppLog.info(game, LOGGER, "reconvert-done $summary 分发异常 ${distribution.size} 个")
                 buildString {
                     append(summary)
+                    if (misses.isNotEmpty()) {
+                        append("\n\n未复用原因")
+                        for ((reason, count) in misses) append("\n$reason $count 个")
+                    }
                     if (failed.isNotEmpty()) append("\n\n编译失败\n" + failed.joinToString("\n"))
                     if (distribution.isNotEmpty()) append("\n\n已编译，但部分客户端分发失败\n" + distribution.joinToString("\n"))
                 }
@@ -1336,9 +1356,10 @@ class AppState private constructor(private val context: Context) {
     })
 
     // ---------------------------------------------------------------- background work, errors
-    private val decoder = createDecoder(1024)
-    private fun createDecoder(limit: Int): ModelConverter.TextureDecoder = object : ModelConverter.TextureDecoder {
+    private val decoder get() = createDecoder(1024, astcQuality())
+    private fun createDecoder(limit: Int, quality: Int): ModelConverter.TextureDecoder = object : ModelConverter.TextureDecoder {
         override fun modelTextureLimit() = limit
+        override fun astcQuality() = quality
         override fun decodeMaterial(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
             NativeBridge.decodeModelTexture(image, linear, colorSpace, limit)
         override fun decode(image: ByteArray): ByteArray = NativeBridge.decodeTexture(image)
@@ -1347,8 +1368,9 @@ class AppState private constructor(private val context: Context) {
         override fun packDdsBlocks(image: ByteArray): ByteArray? = NativeBridge.compressedTexture(image)
         override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
                                flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? {
-            if (gameRenderingRecently()) return null
-            return NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
+            // OFF still needs the native RGBA transform, without launching an ASTC workload.
+            if (quality != GpuTextures.OFF && gameRenderingRecently()) return null
+            return NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit, quality)
         }
     }
     private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {

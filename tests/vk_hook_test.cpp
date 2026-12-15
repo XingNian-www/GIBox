@@ -5214,6 +5214,52 @@ static void skinSubmissionTrial(){
  state.queues.erase(queue);state.queues.erase(otherQueue);state.devices.erase(device);
  std::cout<<"Vulkan skin submit selection: PASS (ordered and swapped batches, previous pose, secondary, replay, overwrite and fallback)\n";
 }
+static void skinFrameSignalTrial(){
+ using namespace ms;
+ LogicSpec spec;spec.mainNs="Mods\\one.ini";
+ spec.files={{spec.mainNs,"logic/0.ini",R"ini([Constants]
+ global $visible = 0
+ global $menu = 0
+ global persist $choice = 0
+ [TextureOverridePosition]
+ hash = 1569d000
+ run = CommandListActivate
+ [CommandListActivate]
+ $visible = 2
+ [KeySwap]
+ condition = $visible == 2 && $menu == 1
+ key = 5
+ type = cycle
+ $choice = 0,1
+ [Present]
+ $menu = $visible == 2
+ post $visible = 0
+ )ini"},{"Mods\\two.ini","logic/1.ini","[Constants]\nglobal $visible = 0\n[Present]\npost $visible = 0\n"}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ auto& core=driver.core();auto* visible=core.privateGlobal("$visible",spec.mainNs);
+ auto* other=core.privateGlobal("$visible","Mods\\two.ini");
+ assert(visible&&other&&visible!=other);
+ migoto::DrawInfo pos;pos.live=true;pos.checks={"vb0"};pos.bindings["vb0"]=migoto::Ref::game(0x1569d000);
+ migoto::DrawUndo undo;driver.observe(pos,&undo);assert(visible->value==2);
+ auto signals=driver.frameWrites(undo,true);undo.commit();assert(visible->value==0);
+ TintCmd cmd;cmd.skinGates=std::make_unique<SkinGateRecording>();cmd.skinGates->gates.emplace_back();
+ cmd.recordSignals({4,7,1,signals});
+ cmd.submitSignals(4,{7});assert(!visible->value);
+ auto& gate=cmd.skinGates->gates.front();gate.replacement=true;
+ cmd.submitSignals(3,{7});cmd.submitSignals(4,{8});assert(!visible->value);
+ const auto press=[&](int seq,bool expected){
+  assert(core.appKey(core.keys.front(),migoto::Engine::KeyInput::Press,-1,seq));
+  driver.present(seq);
+  assert(core.appResult==(expected?migoto::Engine::KeyResult::Applied:migoto::Engine::KeyResult::Blocked));
+  assert(!visible->value&&!other->value);
+ };
+ press(1,false);cmd.submitSignals(4,{7});assert(visible->value==2&&!other->value);press(2,true);
+ cmd.skinGates->submitted=true;cmd.submitSignals(4,{7});press(3,false);
+ TintCmd direct;direct.recordSignals({4,7,0,signals});direct.submitSignals(4,{7});press(4,true);
+ {migoto::DrawUndo speculative;signals.apply(&speculative);assert(visible->value==2);}
+ assert(!visible->value);
+ std::cout<<"Vulkan frame signals: PASS (deferred selection, stale catalog, namespace, menu, input and post reset)\n";
+}
 static void startupTextureBudgetTrial(){
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
@@ -5242,6 +5288,31 @@ static void startupTextureBudgetTrial(){
  dev.warmDirty=true;refreshWarmSelection(dev);
  assert((dev.upload.presentWarm==std::set<unsigned>{5,6}));
  assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.oversizedSkins==Profiles{0});
+ const ms::Bytes emptyPixels;
+ for(auto format:{VK_FORMAT_ASTC_6x6_SRGB_BLOCK,VK_FORMAT_ASTC_6x6_UNORM_BLOCK,VK_FORMAT_ASTC_4x4_UNORM_BLOCK}){
+  SampledUpload upload{emptyPixels,2048,1024,12,format,VK_IMAGE_TYPE_2D,4,16};
+  uint64_t bytes=0;
+  for(unsigned i=0;i<12;i++)bytes+=upload.levelBytes(2048u>>i,std::max(1u,1024u>>i));
+  assert(bytes==ms::textureBytes(2048,1024,12,format==VK_FORMAT_ASTC_4x4_UNORM_BLOCK?ms::TextureStorage::Astc4x4:ms::TextureStorage::Astc6x6));
+ }
+ VkPhysicalDeviceMemoryProperties heaps{};
+ heaps.memoryHeapCount=2;
+ heaps.memoryHeaps[0]={8ull<<30,0};
+ heaps.memoryHeaps[1]={3ull<<30,VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+ assert(ModelBudget::fromMemory(heaps).total==256ull<<20);
+ heaps.memoryHeaps[1].size=8ull<<30;
+ dev.modelBudget=ModelBudget::fromMemory(heaps);
+ assert(dev.modelBudget.total==512ull<<20&&dev.modelBudget.textures==384ull<<20);
+ const auto used=dev.upload.imageBytes;
+ dev.upload.imageBytes=dev.modelBudget.total-(5824ull<<10);
+ const uint64_t poseBytes=166482ull*40+65536;
+ assert(!geometryRoom(dev,poseBytes));
+ assert(geometryRoom(dev,65536)&&dev.upload.meshDemand==poseBytes);
+ dev.upload.imageBytes=used;
+ assert(geometryRoom(dev,poseBytes)&&!dev.upload.meshDemand);
+ assert(dev.modelBudget.imageRoom(153ull<<20)==359ull<<20&&dev.modelBudget.imageRoom(520ull<<20)==0);
+ dev.warmDirty=true;refreshWarmSelection(dev);
+ assert(dev.oversizedSkins.empty()&&dev.upload.warm.count(0)&&dev.upload.warm.count(1));
  SkinImage model;
  model.ref={1024,1024,0,ms::textureBytes(1024,1024,11),11,ms::TextureColor::Srgb};
  model.ref.gpu={{"gpu/full-rgba.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::Rgba8}};
@@ -5468,6 +5539,24 @@ $choice = $choice + 1
  SkinSource live;live.bones=4;live.vertices=10;
  live.restIdentity.hash=0x12345678u;live.blendIdentity.hash=0x34567890u;
  assert(skinFits(identified,live,0));
+ {
+  const auto original=identified.pcSkinInputs;
+  const vkcap::D3D11BufferDesc restDesc{400,1,1},weightDesc{320,0,0x89};
+  const auto pair=std::make_pair(vkcap::crc32c(*live.restIdentity.hash,&restDesc,sizeof restDesc),
+                                 vkcap::crc32c(*live.blendIdentity.hash,&weightDesc,sizeof weightDesc));
+  identified.pcSkinInputs=pair;
+  const auto previous=pcSkinProfiles;
+  pcSkinProfiles.clear();pcSkinProfiles[pair].insert(0);
+  assert(skinFits(identified,live,0));
+  assert(identifySkinInputs(0,live,Profiles{0},nullptr)==Profiles{0});
+  ++live.vertices;
+  assert(!skinFits(identified,live,0));
+  assert(identifySkinInputs(0,live,Profiles{0},nullptr).empty());
+  --live.vertices;
+  live.restIdentity.hash.reset();assert(!skinFits(identified,live,0));
+  live.restIdentity.hash=original->first;
+  pcSkinProfiles=previous;identified.pcSkinInputs=original;
+ }
  live.blendIdentity.hash=0x34567891u;
  assert(!skinFits(identified,live,0));
  assert(T().skinMisses[unsigned(vkcap::SkinMiss::InputEvidence)].load()>0);
@@ -5542,6 +5631,7 @@ int main(){
  immutableIniParamsTrial();
  selectedSkinVerticesTrial();
  skinSubmissionTrial();
+ skinFrameSignalTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();
  sharedBundleIniTrial();

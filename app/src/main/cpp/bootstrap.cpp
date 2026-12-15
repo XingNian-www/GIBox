@@ -260,12 +260,14 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeM
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_decodeModelDdsLimited(JNIEnv* env,jclass,jbyteArray input,jboolean linear,jint color,jint limit){
  return decodeDdsPayload(env,input,true,linear,static_cast<ms::TextureColor>(std::clamp(color,0,2)),limit);
 }
-static jbyteArray gpuTexturePayload(JNIEnv* env,const ms::Texture& packed){
+static jbyteArray gpuTexturePayload(JNIEnv* env,const ms::Texture& packed,bool modelFallback=false){
  const uint32_t values[]={packed.w,packed.h,packed.mips,unsigned(packed.color),unsigned(packed.storage)};
  std::array<uint8_t,20> header{};for(size_t i=0;i<std::size(values);i++){ms::put32(header.data()+4*i,values[i]);}
- auto out=env->NewByteArray(jsize(header.size()+packed.pixels.size()));if(!out)return nullptr;
+ // Only the model path already wrote these exact pixels into model.bin.
+ const bool headerOnly=modelFallback&&packed.storage==ms::TextureStorage::Rgba8;
+ auto out=env->NewByteArray(jsize(header.size()+(headerOnly?0:packed.pixels.size())));if(!out)return nullptr;
  env->SetByteArrayRegion(out,0,jsize(header.size()),reinterpret_cast<const jbyte*>(header.data()));
- env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed.pixels.size()),reinterpret_cast<const jbyte*>(packed.pixels.data()));
+ if(!headerOnly&&!env->ExceptionCheck())env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed.pixels.size()),reinterpret_cast<const jbyte*>(packed.pixels.data()));
  return out;
 }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDdsBlocks(JNIEnv* env,jclass,jbyteArray input){try{
@@ -277,34 +279,45 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDds
  return gpuTexturePayload(env,*packed);
  }catch(const std::exception& e){exception(env,e);return nullptr;}}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
- JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit,jint quality){try{
  if(started.load(std::memory_order_acquire))return nullptr;
- ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
+ ms::require(input&&quality>=0&&quality<=3&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
              (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
  const auto n=env->GetArrayLength(input);
  ms::require(n>=8&&n<=(256<<20)+8,"GPU 贴图输入大小无效");
- ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
- if(env->ExceptionCheck())return nullptr;
  const auto colorSpace=ms::TextureColor(color);
  const auto use=ms::TextureUse(role);
  std::optional<ms::Texture> pixels;
- if(dds){pixels=ms::decodeGpuDds(data,colorSpace);}
- else{
-  auto w=ms::u32(data.data()),h=ms::u32(data.data()+4);
+ bool modelFallback=false;
+ if(dds){
+  ms::Bytes data(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(data.data()));
+  if(env->ExceptionCheck())return nullptr;
+  pixels=ms::decodeGpuDds(data,colorSpace);
+ }else{
+  uint8_t head[16]{};
+  const jsize headLen=n>=16?16:8;
+  env->GetByteArrayRegion(input,0,headLen,reinterpret_cast<jbyte*>(head));
+  if(env->ExceptionCheck())return nullptr;
+  auto w=ms::u32(head),h=ms::u32(head+4);
   ms::require(w&&h&&w<=8192&&h<=8192,"GPU RGBA 尺寸无效");
-  if(data.size()==8+4ull*w*h){
-   data.erase(data.begin(),data.begin()+8);
-   pixels=ms::Texture{w,h,std::move(data),1,colorSpace};
+  if(size_t(n)==8+4ull*w*h){
+   ms::Bytes raw(size_t(n)-8);
+   env->GetByteArrayRegion(input,8,n-8,reinterpret_cast<jbyte*>(raw.data()));
+   if(env->ExceptionCheck())return nullptr;
+   pixels=ms::Texture{w,h,std::move(raw),1,colorSpace};
    if(use!=ms::TextureUse::Exact){ms::buildTextureMips(*pixels,linear);}
   }else{
-   ms::require(data.size()>=16&&w<=4096&&h<=4096,"GPU 模型贴图尺寸无效");
-   const auto mips=ms::u32(data.data()+8);
-   ms::require(mips&&mips<=ms::textureMipCount(w,h)&&data.size()==16+ms::textureBytes(w,h,mips),"GPU 模型贴图 mipmap 数据无效");
-   data.erase(data.begin(),data.begin()+16);
-   pixels=ms::Texture{w,h,std::move(data),mips,colorSpace};
+   ms::require(n>=16&&w<=4096&&h<=4096,"GPU 模型贴图尺寸无效");
+   const auto mips=ms::u32(head+8);
+   ms::require(mips&&mips<=ms::textureMipCount(w,h)&&size_t(n)==16+ms::textureBytes(w,h,mips),"GPU 模型贴图 mipmap 数据无效");
+   ms::Bytes raw(size_t(n)-16);
+   env->GetByteArrayRegion(input,16,n-16,reinterpret_cast<jbyte*>(raw.data()));
+   if(env->ExceptionCheck())return nullptr;
+   pixels=ms::Texture{w,h,std::move(raw),mips,colorSpace};
+   modelFallback=!flip&&!circle&&aspect==0&&fit==-1;
   }
  }
  if(!pixels)return nullptr;
- auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);
- return result?gpuTexturePayload(env,*result):nullptr;
+ auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit,ms::AstcQuality(quality),modelFallback);
+ return result?gpuTexturePayload(env,*result,modelFallback):nullptr;
  }catch(const std::exception& e){exception(env,e);return nullptr;}}

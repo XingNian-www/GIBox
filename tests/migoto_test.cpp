@@ -1480,6 +1480,50 @@ endif
  probe.frame(0.02);
  CHECK(probe.appResult==Outcome::Applied);
  CHECK(!probe.appKey(probe.keys.front(),Engine::KeyInput::Select,99,43)&&probe.appResult==Outcome::Rejected);
+ {
+  const std::string model=R"ini([Constants]
+ global $active = 0
+ global persist $look = 0
+ [TextureOverridePosition]
+ hash = 11223344
+ $active = 1
+ [Present]
+ post $active = 0
+ [KeyA]
+ type = cycle
+ key = 5
+ condition = $active == 1
+ $look = 0,1
+ [KeyB]
+ type = cycle
+ key = 6
+ condition = $active == 1 && $look == 1
+ $look = 0,1
+ )ini";
+  Engine scoped;scoped.load({{"Mods/model.ini",model}},true);scoped.start();
+  CHECK(scoped.keys.size()==2);
+  auto& key=scoped.keys.front();auto* look=scoped.privateGlobal("$look",key.ns);
+  CHECK(look&&look->value==0);
+  scoped.keyDown(key.name);scoped.keyUp(key.name);scoped.frame(0);
+  CHECK(look->value==0);
+  scoped.sampleKeyGuards=true;
+  CHECK(scoped.appKey(key,Engine::KeyInput::Press,-1,1));scoped.frame(.005);
+  CHECK(scoped.appResult==Outcome::Blocked&&look->value==0&&scoped.keyStates()[0].available==0);
+  DrawInfo pos;pos.live=true;pos.checks={"vb0"};pos.bindings["vb0"]=Ref::game(0x11223344);
+  scoped.draw(pos);scoped.sampleKeyGuards=true;
+  CHECK(scoped.appKey(key,Engine::KeyInput::Press,-1,2));scoped.frame(.01);
+  CHECK(scoped.appResult==Outcome::Applied&&look->value==1);
+  CHECK(scoped.keyStates()[0].available==1&&scoped.keyStates()[1].available==0);
+  CHECK(scoped.privateGlobal("$active",key.ns)->value==0);
+  CHECK(scoped.appKey(scoped.keys[1],Engine::KeyInput::Press,-1,3));scoped.frame(.02);
+  CHECK(scoped.appResult==Outcome::Blocked&&look->value==1);
+  scoped.draw(pos);
+  CHECK(scoped.appKey(scoped.keys[1],Engine::KeyInput::Select,0,4));scoped.frame(.03);
+  CHECK(scoped.appResult==Outcome::Applied&&look->value==0);
+  Engine other;other.load({{"Mods/other.ini",model.substr(0,model.find("[Present]"))+model.substr(model.find("[KeyA]"))}},true);other.start();
+  CHECK(other.appKey(other.keys.front(),Engine::KeyInput::Press,-1,4));other.frame(0);
+  CHECK(other.appResult==Outcome::Blocked);
+ }
  auto app=loaded({{"",ini}}),keyboard=loaded({{"",ini}});
  using In=Engine::KeyInput;
  double time=0;

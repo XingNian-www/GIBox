@@ -4,7 +4,10 @@
 #include <astcenc.h>
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -39,25 +42,97 @@ Texture transformLevel(Texture level,bool flip,bool circle,unsigned width,unsign
  return fitted;
 }
 
-bool qualityAccepts(const uint8_t* source,const Bytes& decoded,TextureUse use){
- uint64_t colorError=0;
- for(size_t i=0;i<decoded.size();i+=4){
-  // Character albedo uses alpha as data. LDR compression is acceptable only if it round-trips.
-  if(use!=TextureUse::Ui&&source[i+3]!=decoded[i+3])return false;
-  if(use==TextureUse::Ui&&std::abs(int(source[i+3])-int(decoded[i+3]))>5)return false;
-  if(use==TextureUse::Normal){
-   for(unsigned c=0;c<3;c++)if(std::abs(int(source[i+c])-int(decoded[i+c]))>4)return false;
-  }else for(unsigned c=0;c<3;c++){
-   const int error=int(source[i+c])-int(decoded[i+c]);
-   if(std::abs(error)>64)return false;
-   colorError+=unsigned(error*error);
+// A context is exclusive to one caller. Keep only the last single- and multi-thread
+// configuration on each conversion thread. Never reuse a failed astcenc operation.
+struct CodecSlot {
+ std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> ctx{nullptr,astcenc_context_free};
+ unsigned threads=0,block=0;
+ astcenc_profile profile{};
+ float effort=0;
+ astcenc_context* get(const astcenc_config& cfg,unsigned n,float quality){
+  if(ctx&&threads==n&&block==cfg.block_x&&profile==cfg.profile&&effort==quality)return ctx.get();
+  ctx.reset();
+  astcenc_context* next=nullptr;
+  if(astcenc_context_alloc(&cfg,n,&next,nullptr)!=ASTCENC_SUCCESS)return nullptr;
+  ctx.reset(next);
+  threads=n;block=cfg.block_x;profile=cfg.profile;effort=quality;
+  return next;
+ }
+};
+
+// Reuse workers across strips and encode/decode passes. astcenc needs all N
+// participants, so start no codec work until every worker has been created.
+class CodecTeam {
+ std::mutex mutex;
+ std::condition_variable ready,done;
+ std::vector<std::thread> workers;
+ std::function<bool(unsigned)> task;
+ unsigned generation=0,pending=0;
+ bool stop=false,ok=true;
+ void worker(unsigned id){
+  unsigned seen=0;
+  std::unique_lock<std::mutex> lock(mutex);
+  for(;;){
+   ready.wait(lock,[&]{return stop||seen!=generation;});
+   if(stop)return;
+   seen=generation;
+   lock.unlock();
+   bool success=task(id);
+   lock.lock();
+   ok&=success;
+   if(--pending==0)done.notify_one();
   }
  }
- return colorError<=uint64_t(decoded.size()/4)*3*8*8;
+public:
+ ~CodecTeam(){
+  {std::lock_guard<std::mutex> lock(mutex);stop=true;}
+  ready.notify_all();
+  for(auto& thread:workers)thread.join();
+ }
+ template<class F> bool run(unsigned n,F fn){
+  if(n==1)return fn(0);
+  if(workers.empty()){
+   workers.reserve(n-1);
+   try{for(unsigned i=1;i<n;++i)workers.emplace_back(&CodecTeam::worker,this,i);}
+   catch(const std::system_error&){return false;}
+  }
+  if(workers.size()!=n-1)return false;
+  std::unique_lock<std::mutex> lock(mutex);
+  task=fn;ok=true;pending=n-1;++generation;
+  lock.unlock();ready.notify_all();
+  bool caller=fn(0);
+  lock.lock();done.wait(lock,[&]{return pending==0;});
+  task=nullptr;
+  return ok&&caller;
+ }
+};
+
+struct QualityLimits {
+ unsigned alpha,channel,rmse;
+ uint64_t budget(unsigned w,unsigned h)const{return uint64_t(w)*h*3*rmse*rmse;}
+ // Mirrors rejectTexel in vk_astc.comp. Preserve both endpoint classes and the 128 cutout.
+ bool accepts(const uint8_t* source,const uint8_t* decoded,uint64_t& colorError)const{
+  const int a=source[3],b=decoded[3];
+  if(a!=b&&(a==0||a==255||b==0||b==255||(a<128)!=(b<128)||std::abs(a-b)>int(alpha)))return false;
+  for(unsigned c=0;c<3;c++){
+   const int error=int(source[c])-int(decoded[c]);
+   if(std::abs(error)>int(channel))return false;
+   colorError+=unsigned(error*error);
+  }
+  return true;
+ }
+};
+QualityLimits limitsFor(TextureUse use,AstcQuality quality){
+ const unsigned q=unsigned(quality);
+ // Normal maps may carry unrelated data in alpha. Keep it exact at every setting.
+ if(use==TextureUse::Normal)return {0,4+4*q,4+4*q};
+ const unsigned alpha=use==TextureUse::Ui?(q==0?5u:4u+4*q):2*q;
+ return {alpha,64+16*q,8+4*q};
 }
 }
 
-std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,bool flip,bool circle,float aspect,int fit){
+static std::optional<Texture> encodePass(Texture input,bool roleLinear,TextureUse use,bool flip,bool circle,float aspect,int fit,AstcQuality quality,bool rescue){
+ require(quality<=AstcQuality::Off,"ASTC 质量档位无效");
  const auto levels=textureMipCount(input.w,input.h);
  require(input.storage==TextureStorage::Rgba8&&input.w&&input.h&&input.mips&&input.mips<=levels&&
          input.pixels.size()==textureBytes(input.w,input.h,input.mips),"ASTC 输入纹理无效");
@@ -84,165 +159,309 @@ std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,b
    offset+=bytes;w=std::max(1u,w/2);h=std::max(1u,h/2);ow=std::max(1u,ow/2);oh=std::max(1u,oh/2);
   }
  }else{rgba.pixels=std::move(input.pixels);}
- if(use==TextureUse::Exact)return rgba;
- const unsigned block=use==TextureUse::Color?6:4;
+ if(use==TextureUse::Exact||quality==AstcQuality::Off)return rgba;
+ const auto limits=limitsFor(use,quality);
+ const unsigned block=use==TextureUse::Color&&!rescue?6:4;
  const auto storage=block==6?TextureStorage::Astc6x6:TextureStorage::Astc4x4;
  Texture compressed{width,height,Bytes(textureBytes(width,height,mips,storage)),mips,rgba.color,storage};
  if(compressed.pixels.size()>=rgba.pixels.size())return rgba;
  astcenc_config config{};
  const auto profile=rgba.linear(roleLinear)?ASTCENC_PRF_LDR:ASTCENC_PRF_LDR_SRGB;
- const auto effort=use==TextureUse::Normal?ASTCENC_PRE_MEDIUM:ASTCENC_PRE_FAST;
+ const float effort=rescue||quality==AstcQuality::Fast?ASTCENC_PRE_FASTEST:
+                    quality==AstcQuality::High&&use==TextureUse::Normal?ASTCENC_PRE_MEDIUM:ASTCENC_PRE_FAST;
  if(astcenc_config_init(profile,block,block,1,effort,0,&config)!=ASTCENC_SUCCESS)return rgba;
  const unsigned hw=std::thread::hardware_concurrency();
  const unsigned mtThreads=width*height>=256u*256u?std::clamp(hw?hw:2u,1u,4u):1u;
- std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> mtOwner(nullptr,astcenc_context_free);
- std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> stOwner(nullptr,astcenc_context_free);
- auto ensureStContext=[&]()->astcenc_context*{
-  if(!stOwner){
-   astcenc_context* single=nullptr;
-   if(astcenc_context_alloc(&config,1,&single,nullptr)!=ASTCENC_SUCCESS)return nullptr;
-   stOwner.reset(single);
-  }
-  return stOwner.get();
- };
- auto ensureMtContext=[&]()->astcenc_context*{
-  if(mtThreads<=1)return ensureStContext();
-  if(!mtOwner){
-   astcenc_context* multi=nullptr;
-   if(astcenc_context_alloc(&config,mtThreads,&multi,nullptr)!=ASTCENC_SUCCESS)return nullptr;
-   mtOwner.reset(multi);
-  }
-  return mtOwner.get();
- };
+ thread_local CodecSlot slots[3];
+ astcenc_config repairConfig{};
+ if(rescue&&astcenc_config_init(profile,4,4,1,ASTCENC_PRE_MEDIUM,0,&repairConfig)!=ASTCENC_SUCCESS)return rgba;
+ CodecTeam team;
  constexpr astcenc_swizzle swizzle{ASTCENC_SWZ_R,ASTCENC_SWZ_G,ASTCENC_SWZ_B,ASTCENC_SWZ_A};
- auto runParallel=[&](unsigned threads,auto&& task){
-  if(threads<=1)return task(0u);
-  std::atomic<bool> ok{true};
-  std::vector<std::thread> workers;
-  workers.reserve(threads-1);
-  for(unsigned t=1;t<threads;++t){
-   workers.emplace_back([&,t]{if(!task(t))ok.store(false,std::memory_order_relaxed);});
+ auto roundTrip=[&](unsigned w,unsigned h,unsigned threads,void* src,uint8_t* dst,size_t bytes,Bytes& check,bool repair=false){
+  auto& slot=slots[repair?2:threads>1];
+  auto* ctx=slot.get(repair?repairConfig:config,threads,repair?ASTCENC_PRE_MEDIUM:effort);
+  if(!ctx)return false;
+  check.resize(size_t(w)*h*4);
+  void* out=check.data();
+  astcenc_image image{w,h,1,ASTCENC_TYPE_U8,&src};
+  astcenc_image decoded{w,h,1,ASTCENC_TYPE_U8,&out};
+  if(!team.run(threads,[&](unsigned t){
+       return astcenc_compress_image(ctx,&image,&swizzle,dst,bytes,t)==ASTCENC_SUCCESS;
+     })||astcenc_compress_reset(ctx)!=ASTCENC_SUCCESS||
+     !team.run(threads,[&](unsigned t){
+       return astcenc_decompress_image(ctx,dst,bytes,&decoded,&swizzle,t)==ASTCENC_SUCCESS;
+     })||astcenc_decompress_reset(ctx)!=ASTCENC_SUCCESS){
+   slot.ctx.reset();
+   return false;
   }
-  if(!task(0u))ok.store(false,std::memory_order_relaxed);
-  for(auto& worker:workers)worker.join();
-  return ok.load(std::memory_order_relaxed);
+  return true;
  };
  const bool isSrgb=!rgba.linear(roleLinear);
- size_t rawOffset=0,encodedOffset=0;
- unsigned w=width,h=height;
- for(unsigned mip=0;mip<mips;mip++){
-  const auto rawBytes=textureLevelBytes(w,h,TextureStorage::Rgba8);
-  const auto encodedBytes=textureLevelBytes(w,h,storage);
-  auto* sliceBytes=rgba.pixels.data()+rawOffset;
-  void* slice=sliceBytes;
-  auto* destination=compressed.pixels.data()+encodedOffset;
-  bool mipDone=false;
 
-  // Offline GPU Vulkan Compute ASTC fast path (with per-block CPU astcenc fixup for hard blocks).
-  if(use!=TextureUse::Normal&&w*h>=64u*64u){
-   const uint32_t blocksX=(w+block-1u)/block;
-   const uint32_t blocksY=(h+block-1u)/block;
-   const uint32_t totalBlocks=blocksX*blocksY;
-   const uint32_t maxRejectCap=std::min<uint32_t>(totalBlocks,std::max<uint32_t>(64u,totalBlocks/8u));
-   const auto gpuRes=gpuEncodeAstcLevel(sliceBytes,w,h,block,isSrgb,use!=TextureUse::Ui,
-                                        use==TextureUse::Ui?5u:0u,destination,encodedBytes,maxRejectCap);
-   if(gpuRes.ok&&gpuRes.rejectedCount<=maxRejectCap){
-    uint64_t totalError=gpuRes.acceptedColorError;
-    bool patchOk=true;
-    if(gpuRes.rejectedCount>0){
-     astcenc_context* patchCtx=ensureStContext();
-     if(!patchCtx){
-      patchOk=false;
-     }else{
-      constexpr uint32_t kChunk=1024u;
-      Bytes stripIn,stripOut,stripDec;
-      for(uint32_t off=0;off<gpuRes.rejectedCount&&patchOk;off+=kChunk){
-       const uint32_t n=std::min<uint32_t>(kChunk,gpuRes.rejectedCount-off);
-       const unsigned stripW=n*block;
-       stripIn.resize(size_t(stripW)*block*4u);
-       stripOut.resize(size_t(n)*16u);
-       stripDec.resize(size_t(stripW)*block*4u);
-       for(uint32_t i=0;i<n;i++){
-        const uint32_t packed=gpuRes.rejected[off+i];
-        const uint32_t bx=packed&0xFFFFu,by=packed>>16;
-        const unsigned x0=bx*block,y0=by*block;
-        const unsigned validW=std::min(block,w-x0),validH=std::min(block,h-y0);
-        for(unsigned y=0;y<block;y++){
-         const unsigned sy=y0+std::min(y,validH-1u);
-         for(unsigned x=0;x<block;x++){
-          const unsigned sx=x0+std::min(x,validW-1u);
-          std::memcpy(stripIn.data()+(size_t(y)*stripW+size_t(i)*block+x)*4u,
-                      sliceBytes+(size_t(sy)*w+sx)*4u,4u);
-         }
-        }
-       }
-       void* inPtr=stripIn.data();
-       void* decPtr=stripDec.data();
-       astcenc_image inImg{stripW,block,1,ASTCENC_TYPE_U8,&inPtr};
-       astcenc_image decImg{stripW,block,1,ASTCENC_TYPE_U8,&decPtr};
-       if(astcenc_compress_image(patchCtx,&inImg,&swizzle,stripOut.data(),stripOut.size(),0)!=ASTCENC_SUCCESS||
-          astcenc_compress_reset(patchCtx)!=ASTCENC_SUCCESS||
-          astcenc_decompress_image(patchCtx,stripOut.data(),stripOut.size(),&decImg,&swizzle,0)!=ASTCENC_SUCCESS||
-          astcenc_decompress_reset(patchCtx)!=ASTCENC_SUCCESS){
-        patchOk=false;break;
-       }
-       for(uint32_t i=0;i<n&&patchOk;i++){
-        const uint32_t packed=gpuRes.rejected[off+i];
-        const uint32_t bx=packed&0xFFFFu,by=packed>>16;
-        const unsigned x0=bx*block,y0=by*block;
-        const unsigned validW=std::min(block,w-x0),validH=std::min(block,h-y0);
-        for(unsigned y=0;y<validH&&patchOk;y++){
-         for(unsigned x=0;x<validW;x++){
-          const size_t sOff=(size_t(y)*stripW+size_t(i)*block+x)*4u;
-          const uint8_t* sp=stripIn.data()+sOff;
-          const uint8_t* dp=stripDec.data()+sOff;
-          if(use!=TextureUse::Ui&&sp[3]!=dp[3]){patchOk=false;break;}
-          if(use==TextureUse::Ui&&std::abs(int(sp[3])-int(dp[3]))>5){patchOk=false;break;}
-          for(unsigned c=0;c<3;c++){
-           const int err=int(sp[c])-int(dp[c]);
-           if(std::abs(err)>64){patchOk=false;break;}
-           totalError+=unsigned(err*err);
-          }
-          if(!patchOk)break;
-         }
-        }
-        if(patchOk){
-         std::memcpy(destination+(size_t(by)*blocksX+bx)*16u,stripOut.data()+size_t(i)*16u,16u);
-        }
+
+ // Pre-compute mip layout so we can batch all GPU-eligible mips (>= 64x64) in one single Vulkan submit.
+ struct MipLayout {
+  unsigned w=0,h=0;
+  size_t rawOffset=0,rawBytes=0;
+  size_t encodedOffset=0,encodedBytes=0;
+ };
+ std::vector<MipLayout> mipInfo(mips);
+ {
+  size_t ro=0,eo=0;
+  unsigned mw=width,mh=height;
+  for(unsigned i=0;i<mips;i++){
+   const auto rb=textureLevelBytes(mw,mh,TextureStorage::Rgba8);
+   const auto eb=textureLevelBytes(mw,mh,storage);
+   mipInfo[i]={mw,mh,ro,rb,eo,eb};
+   ro+=rb;eo+=eb;mw=std::max(1u,mw/2);mh=std::max(1u,mh/2);
+  }
+ }
+
+ std::vector<GpuAstcMipJob> gpuJobs;
+ size_t gpuSrcBytes=0,gpuDstBytes=0;
+ for(unsigned i=0;i<mips;i++){
+  if(rescue||mipInfo[i].w*mipInfo[i].h<64u*64u)break;
+  const uint32_t bx=(mipInfo[i].w+block-1u)/block;
+  const uint32_t by=(mipInfo[i].h+block-1u)/block;
+  const uint32_t totalBlocks=bx*by;
+  // Limit CPU work after successful GPU submissions. Vulkan failures
+  // still fall back to astcenc regardless of quality.
+  uint32_t cap=std::max(64u,totalBlocks/4u);
+  if(quality==AstcQuality::Balanced)cap=std::clamp(totalBlocks/8u,64u,8192u);
+  if(quality==AstcQuality::Fast)cap=std::clamp(totalBlocks/32u,16u,512u);
+  cap=std::min(totalBlocks,cap);
+  gpuJobs.push_back({mipInfo[i].w,mipInfo[i].h,block,isSrgb,limits.alpha,limits.channel,
+                     mipInfo[i].rawOffset,mipInfo[i].encodedOffset,cap,unsigned(quality)});
+  gpuSrcBytes=mipInfo[i].rawOffset+mipInfo[i].rawBytes;
+  gpuDstBytes=mipInfo[i].encodedOffset+mipInfo[i].encodedBytes;
+ }
+
+ using Clock=std::chrono::steady_clock;
+ const auto start=Clock::now();
+ auto elapsed=[](Clock::time_point t){return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-t).count();};
+ long long gpuUs=0,patchUs=0,cpuUs=0;
+ unsigned gpuLevels=0,cpuLevels=0,patched=0,rejected=0,submittedBlocks=0;
+ auto finish=[&](Texture& result,const char* reason,unsigned level)->std::optional<Texture>{
+#ifdef __ANDROID__
+  GIBOX_ASTC_LOG("%ux%u use=%u quality=%u mips=%u result=%s level=%u gpuMips=%u cpuMips=%u rejected=%u/%u patched=%u gpuUs=%lld patchUs=%lld cpuUs=%lld totalUs=%lld",
+   width,height,unsigned(use),unsigned(quality),mips,reason,level,gpuLevels,cpuLevels,rejected,submittedBlocks,patched,
+   gpuUs,patchUs,cpuUs,static_cast<long long>(elapsed(start)));
+#else
+  (void)start;(void)reason;(void)level;(void)gpuLevels;(void)cpuLevels;(void)rejected;(void)submittedBlocks;
+  (void)patched;(void)gpuUs;(void)patchUs;(void)cpuUs;
+#endif
+  return std::move(result);
+ };
+ // Stripe boundaries coincide with ASTC block rows. Preserve the whole mip's
+ // SSE budget while bounding decode scratch and stopping on the first bad stripe.
+ Bytes checked;
+ auto cpuLevel=[&](const MipLayout& ml){
+  ++cpuLevels;
+  uint64_t error=0,alphaError=0;
+  const uint64_t limit=limits.budget(ml.w,ml.h);
+  const unsigned stride=(ml.w+block-1)/block;
+  const unsigned rows=block*std::max(1u,8192u/stride);
+  for(unsigned y=0;y<ml.h;y+=rows){
+   const unsigned h=std::min(rows,ml.h-y);
+   auto* src=rgba.pixels.data()+ml.rawOffset+size_t(y)*ml.w*4;
+   auto* dst=compressed.pixels.data()+ml.encodedOffset+size_t(y/block)*stride*16;
+   const auto bytes=textureLevelBytes(ml.w,h,storage);
+   if(!roundTrip(ml.w,h,bytes>=4096?mtThreads:1,src,dst,bytes,checked))return false;
+   if(rescue){
+    const bool normal=use==TextureUse::Normal;
+    // Refit sparse cutout failures in isolation. Nudge only the encoder's working
+    // copy. Every decoded candidate is compared with the untouched original.
+    Bytes tile(64),decoded,encoded(16);
+    auto outside=[&](size_t k){
+     if((src[k]<128)!=(checked[k]<128)||std::abs(int(src[k])-checked[k])>(normal?1:64))return true;
+     for(unsigned c=1;c<=3;c++)if(std::abs(int(src[k-c])-checked[k-c])>(normal?16:80))return true;
+     return false;
+    };
+    unsigned retries=0;
+    for(unsigned by=0;by<h;by+=4)for(unsigned bx=0;bx<ml.w;bx+=4){
+     const unsigned tw=std::min(4u,ml.w-bx),th=std::min(4u,h-by);
+     const auto base=4ull*(by*ml.w+bx);
+     bool fix=false;
+     for(unsigned j=0;j<th&&!fix;j++)for(unsigned x=0;x<tw;x++){
+      const auto k=base+4*(j*ml.w+x)+3;
+      if(outside(k)){fix=true;break;}
+     }
+     if(!fix)continue;
+     if(normal||++retries>128)return false;
+     for(unsigned j=0;j<th;j++)std::memcpy(tile.data()+4*j*tw,src+base+4*j*ml.w,tw*4);
+     for(int attempt=0;fix;attempt++){
+      if(attempt==6)return false;
+      for(unsigned j=0;j<th;j++)for(unsigned x=0;x<tw;x++){
+       const auto k=base+4*(j*ml.w+x)+3;
+       auto& a=tile[4*(j*tw+x)+3];
+       if((src[k]<128)!=(checked[k]<128))a=uint8_t(std::clamp(int(a)+(src[k]<128?-1:1)*(4<<attempt),0,255));
+       else if(std::abs(int(src[k])-checked[k])>64)a=uint8_t(std::clamp(int(a)+(int(src[k])-checked[k])/3,0,255));
+      }
+      if(!roundTrip(tw,th,1,tile.data(),encoded.data(),16,decoded,true))return false;
+      fix=false;
+      for(unsigned j=0;j<th;j++){
+       std::memcpy(checked.data()+base+4*j*ml.w,decoded.data()+4*j*tw,tw*4);
+       for(unsigned x=0;x<tw;x++){
+        const auto k=base+4*(j*ml.w+x)+3;
+        if(outside(k))fix=true;
        }
       }
      }
+     std::memcpy(dst+16*(by/4*stride+bx/4),encoded.data(),16);
     }
-    if(patchOk&&totalError<=uint64_t(w)*h*3u*8u*8u){
-     mipDone=true;
-    }else if(!patchOk){
-     // A block failed even CPU astcenc qualityAccepts (e.g. non-round-tripping alpha): match CPU behavior -> RGBA.
-     return rgba;
+    for(size_t i=0;i<checked.size();i+=4){
+     const int a=src[i+3],b=checked[i+3];
+     if((a<128)!=(b<128)||std::abs(a-b)>(normal?1:64))return false;
+     alphaError+=(a-b)*(a-b);
+     for(unsigned c=0;c<3;c++){
+      const int diff=int(src[i+c])-checked[i+c];
+      if(std::abs(diff)>(normal?16:80))return false;
+      error+=diff*diff;
+     }
     }
-   }
+    if(alphaError>uint64_t(ml.w)*ml.h*64)return false;
+   }else for(size_t i=0;i<checked.size();i+=4)if(!limits.accepts(src+i,checked.data()+i,error))return false;
+   if(error>limit)return false;
   }
-
-  if(!mipDone){
-   astcenc_image image{w,h,1,ASTCENC_TYPE_U8,&slice};
-   const bool useMt=mtThreads>1&&w*h>=256u*256u;
-   astcenc_context* context=useMt?ensureMtContext():ensureStContext();
-   if(!context)return rgba;
-   const unsigned threads=useMt?mtThreads:1u;
-   if(!runParallel(threads,[&](unsigned t){
-        return astcenc_compress_image(context,&image,&swizzle,destination,encodedBytes,t)==ASTCENC_SUCCESS;
-      })||astcenc_compress_reset(context)!=ASTCENC_SUCCESS)return rgba;
-   {
-    Bytes checked(rawBytes);
-    void* output=checked.data();
-    astcenc_image decoded{w,h,1,ASTCENC_TYPE_U8,&output};
-    if(!runParallel(threads,[&](unsigned t){
-         return astcenc_decompress_image(context,destination,encodedBytes,&decoded,&swizzle,t)==ASTCENC_SUCCESS;
-       })||astcenc_decompress_reset(context)!=ASTCENC_SUCCESS||
-       !qualityAccepts(static_cast<const uint8_t*>(slice),checked,use))return rgba;
-   }
-  }
-  rawOffset+=rawBytes;encodedOffset+=encodedBytes;w=std::max(1u,w/2);h=std::max(1u,h/2);
+  return true;
+ };
+ // All levels below the GPU threshold have the same CPU path regardless of
+ // GPU availability. Reject an unsuitable tail before uploading the large mips.
+ for(unsigned i=mips;i>gpuJobs.size();--i){
+  const bool ok=cpuLevel(mipInfo[i-1]);
+  cpuUs=elapsed(start);
+  if(!ok)return finish(rgba,"rgba-tail",i-1);
  }
- return compressed;
+
+ auto patchRejectedBlocks=[&](const MipLayout& ml,const uint32_t* blocks,uint32_t count,
+                              uint64_t& totalError,bool writeBack)->bool{
+  const uint8_t* sliceBytes=rgba.pixels.data()+ml.rawOffset;
+  uint8_t* destination=compressed.pixels.data()+ml.encodedOffset;
+  const uint32_t blocksX=(ml.w+block-1u)/block;
+  constexpr uint32_t kChunk=2048u;
+  Bytes stripIn,stripOut,stripDec;
+  for(uint32_t off=0;off<count;){
+   // Try a small first strip before committing thousands of hard blocks to astcenc.
+   const uint32_t n=std::min(count-off,off==0&&count>kChunk?64u:kChunk);
+   const unsigned patchThreads=n>=256u?mtThreads:1u;
+   const unsigned stripW=n*block;
+   stripIn.resize(size_t(stripW)*block*4u);
+   stripOut.resize(size_t(n)*16u);
+   for(uint32_t i=0;i<n;i++){
+    const uint32_t packed=blocks[off+i];
+    const uint32_t bx=packed&0xFFFFu,by=packed>>16;
+    if(bx>=blocksX||by>=(ml.h+block-1)/block)return false;
+    const unsigned x0=bx*block,y0=by*block;
+    const unsigned validW=std::min(block,ml.w-x0),validH=std::min(block,ml.h-y0);
+    for(unsigned y=0;y<block;y++){
+     const unsigned sy=y0+std::min(y,validH-1u);
+     auto* dst=stripIn.data()+(size_t(y)*stripW+size_t(i)*block)*4;
+     auto* src=sliceBytes+(size_t(sy)*ml.w+x0)*4;
+     std::memcpy(dst,src,validW*4);
+     for(unsigned x=validW;x<block;++x)std::memcpy(dst+x*4,src+(validW-1)*4,4);
+    }
+   }
+   if(!roundTrip(stripW,block,patchThreads,stripIn.data(),stripOut.data(),stripOut.size(),stripDec))return false;
+   for(uint32_t i=0;i<n;i++){
+    const uint32_t packed=blocks[off+i];
+    const uint32_t bx=packed&0xFFFFu,by=packed>>16;
+    const unsigned x0=bx*block,y0=by*block;
+    const unsigned validW=std::min(block,ml.w-x0),validH=std::min(block,ml.h-y0);
+    for(unsigned y=0;y<validH;y++){
+     for(unsigned x=0;x<validW;x++){
+      const size_t sOff=(size_t(y)*stripW+size_t(i)*block+x)*4u;
+      const uint8_t* sp=stripIn.data()+sOff;
+      const uint8_t* dp=stripDec.data()+sOff;
+      if(!limits.accepts(sp,dp,totalError))return false;
+     }
+    }
+    if(writeBack){
+     std::memcpy(destination+(size_t(by)*blocksX+bx)*16u,stripOut.data()+size_t(i)*16u,16u);
+    }
+   }
+   off+=n;
+   if(writeBack)patched+=n;
+  }
+  return true;
+ };
+
+ // The shader's 6x6 RGBA mode has a 4x4 weight grid. Along the first column,
+ // the first two texels are 10/16 of a grid step apart, so their weights can
+ // differ by at most 40/64. Even with rounding, alpha cannot jump by >161.
+ // Check a bounded set of these guaranteed rejects with the real CPU codec.
+ if(use==TextureUse::Color&&!gpuJobs.empty()&&width>=256&&height>=256){
+  const auto beforeProbe=Clock::now();
+  std::array<uint32_t,8> probe{};
+  unsigned n=0;
+  for(unsigned j=0;j<8&&n<probe.size();++j)for(unsigned i=0;i<8&&n<probe.size();++i){
+   const unsigned bx=i*(width/block-1)/7,by=j*(height/block-1)/7;
+   const auto* a=rgba.pixels.data()+4ull*(size_t(by)*width+bx)*block+3;
+   if(std::abs(int(*a)-int(a[4*width]))>161+2*int(limits.alpha))probe[n++]=(by<<16)|bx;
+  }
+  uint64_t error=0;
+  const bool ok=!n||patchRejectedBlocks(mipInfo.front(),probe.data(),n,error,false);
+  patchUs+=elapsed(beforeProbe);
+  if(!ok)return finish(rgba,"rgba-alpha",0);
+ }
+ std::vector<GpuAstcResult> gpuResults;
+ const auto gpuStart=Clock::now();
+ const bool gpuBatchOk=!gpuJobs.empty()&&
+  gpuEncodeAstcBatch(rgba.pixels.data(),gpuSrcBytes,compressed.pixels.data(),gpuDstBytes,gpuJobs,gpuResults);
+ gpuUs=elapsed(gpuStart);
+ if(gpuBatchOk)for(size_t i=0;i<gpuResults.size();++i){
+  rejected+=gpuResults[i].rejectedCount;
+  submittedBlocks+=mipInfo[i].encodedBytes/16;
+ }
+ for(size_t left=gpuJobs.size();left>0;--left){
+  const unsigned mip=unsigned(left-1);
+  const auto& ml=mipInfo[mip];
+  if(gpuBatchOk&&mip<gpuResults.size()&&gpuResults[mip].ok){
+   const auto& gpuRes=gpuResults[mip];
+   const uint32_t cap=gpuJobs[mip].maxRejectCap;
+   const auto patchStart=Clock::now();
+   const uint64_t limit=limits.budget(ml.w,ml.h);
+   uint64_t error=gpuRes.acceptedColorError;
+   if(gpuRes.rejectedCount<=cap&&gpuRes.rejected.size()==gpuRes.rejectedCount&&error<=limit){
+    const bool ok=gpuRes.rejectedCount==0||
+      patchRejectedBlocks(ml,gpuRes.rejected.data(),gpuRes.rejectedCount,error,true);
+    patchUs+=elapsed(patchStart);
+    if(!ok)return finish(rgba,"rgba-patch",mip);
+    if(error<=limit){++gpuLevels;continue;}
+    if(quality!=AstcQuality::High)return finish(rgba,"rgba-error",mip);
+   }else if(quality!=AstcQuality::High){
+    return finish(rgba,"rgba-budget",mip);
+   }else if(!gpuRes.rejected.empty()){
+    // Probe interior blocks using the exact CPU configuration before full re-encoding.
+
+    std::vector<uint32_t> probe;
+    probe.reserve(64);
+    for(uint32_t packed:gpuRes.rejected){
+     const uint32_t bx=packed&0xFFFFu,by=packed>>16;
+     if((bx+1u)*block<=ml.w&&(by+1u)*block<=ml.h){
+      probe.push_back(packed);
+      if(probe.size()>=64u)break;
+     }
+    }
+    if(!probe.empty()){
+     uint64_t dummyErr=0;
+     const bool ok=patchRejectedBlocks(ml,probe.data(),uint32_t(probe.size()),dummyErr,false);
+     patchUs+=elapsed(patchStart);
+     if(!ok)return finish(rgba,"rgba-probe",mip);
+    }
+   }
+  }
+  const auto cpuStart=Clock::now();
+  const bool ok=cpuLevel(ml);
+  cpuUs+=elapsed(cpuStart);
+  if(!ok)return finish(rgba,"rgba-cpu",mip);
+ }
+ return finish(compressed,rescue?"astc-model-retry":gpuLevels?"astc-gpu":"astc-cpu",0);
+}
+std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,bool flip,bool circle,float aspect,int fit,AstcQuality quality,bool model){
+ auto first=encodePass(std::move(input),roleLinear,use,flip,circle,aspect,fit,quality,false);
+ if(model&&first&&first->storage==TextureStorage::Rgba8&&(use==TextureUse::Color||use==TextureUse::Normal)&&
+    (quality==AstcQuality::Balanced||quality==AstcQuality::Fast))
+  return encodePass(std::move(*first),roleLinear,use,false,false,0,-1,quality,true);
+ return first;
 }
 }
