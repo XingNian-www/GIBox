@@ -107,6 +107,28 @@ public final class Control {
         control.put("gimiGuideRequest", control.optLong("gimiGuideRequest", 0) + 1);
         save(pkg, control);
     }
+    public static synchronized long requestLodDiag(String pkg) throws Exception {
+        JSONObject control = load(pkg);
+        long next = control.optLong("lodDiagRequest", 0) + 1;
+        control.put("lodDiagRequest", next);
+        save(pkg, control);
+        return next;
+    }
+    public static synchronized long requestLodForcePin(String pkg) throws Exception {
+        JSONObject control = load(pkg);
+        long next = control.optLong("lodForcePinRequest", 0) + 1;
+        control.put("lodForcePinRequest", next);
+        save(pkg, control);
+        return next;
+    }
+    public static File lodDiagFile(String pkg) { return new File(shared(pkg), "lod-diag.txt"); }
+    public static String readLodDiag(String pkg) {
+        try {
+            File f = lodDiagFile(pkg);
+            if (!f.isFile()) return "";
+            return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        } catch (Exception ignored) { return ""; }
+    }
     /** Log file verbosity, as in XXMI: disabled / warning / info / debug (control.json "logLevel", read by the game too). */
     public static final String[] LOG_LEVELS = {"disabled", "warning", "info", "debug"};
     public static final String[] LOG_LEVEL_LABELS = {"禁用", "警告", "信息", "调试"};
@@ -229,6 +251,7 @@ public final class Control {
     /** status.json written by the game side (runtime / bootstrap). loaded=false: no file yet (game not started with the module). */
     public static final class Status {
         public boolean loaded; public String state = "", detail = "", scan = "", model = ""; public int characterId; public final List<String> models = new ArrayList<>();
+        public final List<String> keyboardSkins = new ArrayList<>();
         public long boneRefreshRequest; public int boneRefreshCharacter; public String boneRefreshState = "", boneRefreshDetail = "";
         /** Per model the logic core runs, its keys in model.json order: see KeyState. */
         public final java.util.Map<String, Long> keySequences = new java.util.HashMap<>();
@@ -253,23 +276,65 @@ public final class Control {
         @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices); }
     }
     static Status keyboardStatus(String pkg) {
-        long age = System.currentTimeMillis() - new File(shared(pkg), "status.json").lastModified();
-        return age >= 0 && age < 15000 ? status(pkg) : new Status();
+        File dir = shared(pkg);
+        long now = System.currentTimeMillis();
+        if (hasRecentHeartbeat(dir, now)) return status(pkg);
+        long age = now - new File(dir, "status.json").lastModified();
+        return age >= 0 && age < 15_000L ? status(pkg) : new Status();
     }
-    public static Status status(String pkg) {
+    public static Status status(String pkg) { return status(shared(pkg), null, 0); }
+
+    static boolean recentStatus(long writtenAt, long modified, long now) {
+        long published = writtenAt == 0 ? modified : writtenAt;
+        return published > 0 && published <= now && now - published < 15_000L;
+    }
+
+    // Atomic replacement on Android shared storage can expose stale metadata.
+    // Only a producer timestamp is evidence of a running game. AppState also
+    // checks visible processes for versions without a heartbeat.
+    static boolean hasRecentHeartbeat(File directory, long now) {
+        return freshHeartbeat(new File(directory, "status.json"), now)
+            || freshHeartbeat(new File(directory, "vulkan-status.json"), now);
+    }
+
+    private static boolean freshHeartbeat(File file, long now) {
+        if (!file.isFile()) return false;
+        try {
+            Object stamp = Json.obj(Json.read(file, 8L << 20), "status").get("writtenAtMs");
+            return stamp != null && recentStatus(Json.integer(stamp, "writtenAtMs", 1, Long.MAX_VALUE), 0, now);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static Status status(File directory, String pendingModel, long pendingSeq) {
         Status st = new Status();
         JSONObject j = new JSONObject();
         try {
-            j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
+            j = new JSONObject(new String(Files.readAllBytes(new File(directory, "status.json").toPath()), StandardCharsets.UTF_8));
             st.loaded = true; st.state = j.optString("state", ""); st.detail = j.optString("detail", ""); st.scan = j.optString("scan", ""); st.model = j.optString("model", ""); st.characterId = j.optInt("characterId", 0);
             JSONArray a = j.optJSONArray("models"); if (a != null) for (int i = 0; i < a.length(); i++) st.models.add(a.optString(i));
+            JSONArray skins = j.optJSONArray("keyboardSkins");
+            if (skins != null) for (int i = 0; i < skins.length(); i++) st.keyboardSkins.add(skins.optString(i));
             st.boneRefreshRequest = j.optLong("boneRefreshRequest", 0); st.boneRefreshCharacter = j.optInt("boneRefreshCharacter", 0);
             st.boneRefreshState = j.optString("boneRefreshState", ""); st.boneRefreshDetail = j.optString("boneRefreshDetail", "");
         } catch (Exception ignored) {}
         try {
-            File vulkan = new File(shared(pkg), "vulkan-status.json");
-            if (System.currentTimeMillis() - vulkan.lastModified() < 15_000L)
-                j = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+            File vulkan = new File(directory, "vulkan-status.json");
+            JSONObject snapshot = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+            long writtenAt = snapshot.optLong("writtenAtMs", 0);
+            if (recentStatus(writtenAt, writtenAt == 0 ? vulkan.lastModified() : 0, System.currentTimeMillis())) {
+                j = snapshot;
+            } else if (writtenAt == 0 && pendingModel != null && pendingSeq > 0) {
+                // Older runtimes have no heartbeat. Accept only the receipt
+                // for this press, never the stale live variables or presets.
+                JSONObject results = snapshot.optJSONObject("keyResults");
+                JSONObject result = results == null ? null : results.optJSONObject(pendingModel);
+                if (result != null && result.optLong("seq", 0) == pendingSeq) {
+                    st.keySequences.put(pendingModel, pendingSeq);
+                    st.keyResults.put(pendingModel, result.optString("result", ""));
+                }
+            }
         } catch (Exception ignored) {}
         try {
             JSONObject keys = j.optJSONObject("keys");

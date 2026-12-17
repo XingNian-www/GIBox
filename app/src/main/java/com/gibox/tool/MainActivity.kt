@@ -25,7 +25,8 @@ import kotlinx.coroutines.launch
 
 private const val PAGE = "com.gibox.tool.PAGE"
 private const val TARGET = "com.gibox.tool.TARGET"
-internal val zipTypes = arrayOf("application/zip", "application/x-zip-compressed", "application/x-zip")
+internal val zipTypes = arrayOf("application/zip", "application/x-zip-compressed", "application/x-zip",
+    "application/x-7z-compressed", "application/7z", "application/x-7z", "application/octet-stream")
 
 class MainActivity : PageActivity() {
     // The exported launcher always opens Home, including for externally supplied intents.

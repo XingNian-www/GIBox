@@ -20,8 +20,60 @@ public final class TextureCacheTest {
         for(int i=0;i<4;i++)b.putInt(image[127]*100+i);
         return b.array();
     }
+    private static File sparse(File dir, int key, String suffix, int size, long stamp)throws Exception {
+        File file=new File(dir,String.format(Locale.ROOT,"%064x%s",key,suffix));
+        try(RandomAccessFile raf=new RandomAccessFile(file,"rw")){raf.setLength((long)size<<20);}
+        check(file.setLastModified(stamp),"cache fixture age");
+        return file;
+    }
+    private static void diskTrial(File root)throws Exception {
+        final long mib=1L<<20;
+        check(TextureDiskStore.limit(0,256*mib,0)==0,"low-space protection");
+        check(TextureDiskStore.limit(4096,300*mib,100*mib)==144*mib,"manual cap under pressure");
+        check(TextureDiskStore.limit(0,8192*mib,256*mib)==1024*mib,"auto cap");
+        check(TextureDiskStore.limit(0,100000*mib,0)==8192*mib,"auto maximum");
+        File dir=Files.createDirectory(root.toPath().resolve("disk")).toFile();
+        long now=System.currentTimeMillis();
+        File expensive=sparse(dir,1,".gpu",64,now-3600000);
+        File cold=sparse(dir,2,".rgba",64,now-900000);
+        File hot=sparse(dir,3,".rgba",64,now-1200000);
+        for(int k=4;k<=9;k++)sparse(dir,k,".rgba",64,now-600000);
+        TextureCache.configure(dir,1024);
+        check(TextureCache.usage(dir)==576*mib,"legacy files indexed");
+        TextureDiskStore.get(dir).touched(hot,hot.length());
+        TextureCache.configure(dir,512);
+        check(TextureCache.budget(dir)==512*mib&&TextureCache.usage(dir)==512*mib,"budget shrink");
+        check(hot.exists()&&!cold.exists()&&expensive.exists(),"GPU priority and recent hit");
+        File unrelated=new File(dir,"other.rgba");Files.write(unrelated.toPath(),new byte[]{123});
+        check(TextureCache.clear(dir)==512*mib&&TextureCache.usage(dir)==0&&unrelated.isFile(),"safe clear");
+        TextureCache.configure(dir,-1);
+        AtomicInteger calls=new AtomicInteger();
+        TextureCache cache=new TextureCache(dir,data->{calls.incrementAndGet();return pixels(data);},false);
+        for(int k=0;k<2;k++)cache.decode(dds(8,2));
+        check(calls.get()==2&&TextureCache.budget(dir)==0&&TextureCache.usage(dir)==0,"disabled writes");
+        TextureCache.configure(dir,0);
+        ExecutorService pool=Executors.newFixedThreadPool(4);
+        try {
+            List<Future<byte[]>> tasks=new ArrayList<>();
+            for(int k=0;k<64;k++){
+                final int id=k%16;
+                tasks.add(pool.submit(()->cache.decode(dds(id,2))));
+            }
+            for(int k=0;k<tasks.size();k++)check(Arrays.equals(tasks.get(k).get(),pixels(dds(k%16,2))),"parallel cache values");
+        }finally{pool.shutdownNow();}
+        check(calls.get()==18&&TextureCache.usage(dir)==16*56,"concurrent coalescing");
+        TextureCache.configure(dir,-1);cache.decode(dds(8,2));
+        check(calls.get()==19&&TextureCache.usage(dir)==16*56,"disabled reads keep cache");
+        TextureCache.configure(dir,512);
+        new TextureCache(dir,cache,true).decode(dds(8,2));
+        check(TextureCache.clear(dir)==16*56,"replace does not double count");
+        TextureCache clearing=new TextureCache(dir,data->{TextureCache.clear(dir);return pixels(data);},false);
+        check(Arrays.equals(clearing.decode(dds(9,2)),pixels(dds(9,2)))&&TextureCache.usage(dir)==0,"clear during decode");
+        System.out.println("Texture disk store: PASS (auto/manual, pressure, legacy, hot/cold, GPU, concurrent, disabled, clear)");
+    }
     public static void main(String[] args)throws Exception {
         File root=Files.createTempDirectory("texture-cache-test").toFile();
+        diskTrial(root);
         File dir=new File(root,"cache");
         byte[] a=dds(1,2),b=dds(2,2);
         AtomicInteger calls=new AtomicInteger();

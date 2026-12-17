@@ -48,6 +48,10 @@ final class KeyboardModLabels {
     // A frame may contain several avatars, effects and UI mods. Never use list order as identity.
     String match(Control.Status state) {
         if (!state.loaded) return "";
+        // A preview can draw a different avatar while the world manager retains the party leader.
+        // Only an unambiguous indexed skin match can override the world hint.
+        if (state.keyboardSkins.size() == 1 && targets.containsKey(state.keyboardSkins.get(0)))
+            return state.keyboardSkins.get(0);
         java.util.Set<String> recent = new java.util.LinkedHashSet<>(state.models);
         recent.add(state.model);
         recent.retainAll(targets.keySet());

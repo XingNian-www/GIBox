@@ -30,12 +30,12 @@ internal fun ExternalLibrariesScreen(state: AppState) {
         if (!state.storage) state.needStorage()
         else {
             update = name
-            if (directory) folder.launch(null) else zip.launch(zipTypes + "application/octet-stream")
+            if (directory) folder.launch(null) else zip.launch(zipTypes)
         }
     }
     PreferencePage("第三方公共库", state::back) {
         Group {
-            ActionRow("导入 ZIP") { choose(null, false) }
+            ActionRow("导入 ZIP / 7z") { choose(null, false) }
             Divider()
             ActionRow("导入文件夹") { choose(null, true) }
         }
@@ -43,7 +43,7 @@ internal fun ExternalLibrariesScreen(state: AppState) {
             Group {
                 ActionRow(name)
                 Divider()
-                ActionRow("从 ZIP 更新") { choose(name, false) }
+                ActionRow("从 ZIP / 7z 更新") { choose(name, false) }
                 Divider()
                 ActionRow("从文件夹更新") { choose(name, true) }
                 Divider()

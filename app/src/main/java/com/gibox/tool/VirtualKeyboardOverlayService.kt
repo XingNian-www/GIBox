@@ -112,6 +112,7 @@ class VirtualKeyboardOverlayService : Service() {
     private val activeHoldsByMod: MutableMap<String, MutableSet<String>> = HashMap()
 
     private var expanded = false
+    private val diagnostics = KeyboardDiagnostics()
     private val panel = KeyboardPanel.State()
     private val opacity = KeyboardSurface.Opacity()
     private var feedback = "点击按键切换款式 · 拖动左上角移动键盘"
@@ -455,6 +456,12 @@ class VirtualKeyboardOverlayService : Service() {
             { feedback = "刷新 MOD 列表"; reloadModsAsync() },
             { expanded = false; rebuildView() })
         attachDrag(ui.header)
+        if (panel.settings) {
+            val client = pkg
+            return ui.settings(diagnostics, client, worker, mainHandler) {
+                running && expanded && panel.settings && pkg == client
+            }
+        }
         loadedMods.forEachIndexed { index, mod ->
             ui.chip(modLabels.title(mod.name), index == activeModIndex) {
                 activeModIndex = index

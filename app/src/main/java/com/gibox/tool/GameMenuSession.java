@@ -94,6 +94,7 @@ final class GameMenuSession {
         if(guide)return file("menu2d/guide.dds");
         String low=key.toLowerCase(Locale.ROOT);Object path=resources.get(low);
         if(path==null && low.contains("\\"))path=resources.get("resource"+low.substring(low.lastIndexOf('\\')+1));
+        if(path==null)return null; // Optional artwork can be absent from the source archive.
         return file(Json.str(path,key,512));
     }
     interface Engine { String run(String input) throws Exception; }
@@ -127,7 +128,7 @@ final class GameMenuSession {
                 else for(String k:b.members)if(raw.containsKey(k))seed.put(k,raw.get(k));
             }
         }
-        request.put("vars",seed);request.put("autoOpen",false);
+        request.put("vars",seed);request.put("autoOpen",first && actions.isEmpty() && openFromPanel);
         request.put("actions",actions);
         request.put("settle",morphInput!=null && !actions.isEmpty() &&
             Arrays.asList("click","release").contains(Json.obj(actions.get(0),"action").get("type")));
@@ -139,6 +140,7 @@ final class GameMenuSession {
         Json.check(Boolean.TRUE.equals(result.get("ok")),String.valueOf(result.get("reason")));
         return result;
     }
+    boolean openFromPanel;
     // Never apply unrelated changes caused by an automatic Present or by opening a guide.
     Map<String,Integer> accept(Map<String,Object> result,boolean click){
         Map<String,Object> raw=Json.obj(result.get("vars"),"vars");

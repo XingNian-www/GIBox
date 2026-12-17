@@ -51,6 +51,20 @@ public class ImporterTest {
   try{Importer.stage(evil,mods,"evil",log);ok(false,"zip slip accepted");}catch(IllegalArgumentException e){ok(e.getMessage().contains("压缩包路径越界")&&!new File(mods,"evil.txt").exists()&&!new File(mods,".pending/evil.txt").exists()&&!new File(mods,"evil").exists()&&!new File(mods,".pending/evil").exists(),"zip slip: "+e.getMessage());}
   File good=new File(download,"hutao_v1.zip");zip(good,hutao,"HuTao Mod/",false);File hz=Importer.stage(good,mods,Importer.suggestName(good),log);
   ok(hz.getName().equals("hutao_v1")&&ModLibrary.modRoot(hz).getName().equals("HuTao Mod"),"zip unpacked");
+  for(boolean unsafe:new boolean[]{false,true}){
+   File archive=new File(download,unsafe?"unsafe.7z":"hutao_v2.7Z");
+   try(org.apache.commons.compress.archivers.sevenz.SevenZOutputFile z=new org.apache.commons.compress.archivers.sevenz.SevenZOutputFile(archive)){
+    for(File f:hutao.listFiles())if(f.isFile()){
+     z.putArchiveEntry(z.createArchiveEntry(f,unsafe?"../escape.txt":"胡桃/"+f.getName()));
+     z.write(Files.readAllBytes(f.toPath()));z.closeArchiveEntry();if(unsafe)break;
+    }
+   }
+   try{
+    File pending=Importer.prepare(Importer.file(archive),mods,log);
+    ok(!unsafe&&pending.getName().equals("hutao_v2")&&ModLibrary.modRoot(pending).getName().equals("胡桃"),"7z unpacked");
+    Importer.discard(pending);
+   }catch(ModLibrary.Rejected e){ok(unsafe&&e.getMessage().contains("路径越界")&&!new File(mods,".pending/escape.txt").exists()&&!new File(mods,".pending/unsafe").exists(),"7z path guard");}
+  }
   File notMod=new File(download,"empty");notMod.mkdirs();try{Importer.stage(notMod,mods,"empty",log);ok(false,"folder without INI accepted");}catch(IllegalArgumentException e){ok(!new File(mods,"empty").exists(),"nothing staged");}
   // System file picker flow: prepare (Mods/.pending, invisible to the list) → character confirmed → commit; or discard.
   final File src=renamed(download,"Picked Klee","Klee");Importer.Source picked=new Importer.Source(){public String name(){return "Klee Summer.zip";}public void copyTo(File d,StringBuilder l)throws Exception{for(File f:src.listFiles())Files.copy(f.toPath(),new File(d,f.getName()).toPath());}};

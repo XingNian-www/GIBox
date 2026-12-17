@@ -102,6 +102,7 @@ final class InGameMenu {
             if(closed)return;
             try{
                 session=new GameMenuSession(new File(Control.models(pkg),name),keys,variants,initial);
+                session.openFromPanel=code==null;
                 if(session.guide && code!=null){main.post(this::close);return;}
                 render(null,code,mods);
             }
@@ -221,11 +222,16 @@ final class InGameMenu {
                 picture=Bitmap.createBitmap(Math.max(1,Math.round(box.width()*scale)),Math.max(1,Math.round(box.height()*scale)),Bitmap.Config.ARGB_8888);
                 Canvas c=new Canvas(picture);c.scale(picture.getWidth()/box.width(),picture.getHeight()/box.height());c.translate(-box.left,-box.top);
                 Paint p=new Paint(Paint.FILTER_BITMAP_FLAG);
+                boolean painted=false;
                 for(int i=0;i<quads.size();i++){
                     if(closed)return;
                     String key=Json.str(Json.obj(quads.get(i),"quad").get("texture"),"texture",1024);
-                    c.drawBitmap(load(session.texture(key)),null,rects.get(i),p);
+                    File layer=session.texture(key);
+                    if(layer==null)continue;
+                    c.drawBitmap(load(layer),null,rects.get(i),p);
+                    painted=true;
                 }
+                Json.check(painted,"未找到菜单图层，请检查 MOD 资源");
                 updates=session.accept(result,click!=null);
                 if(!closed&&!updates.isEmpty())Control.overlayVariables(pkg,name,updates);
             }

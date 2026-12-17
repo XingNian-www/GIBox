@@ -15,6 +15,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1] / "third_party/gimi-libraries"
 TEXT_BACKEND = Path(__file__).resolve().parent / "shaders/gimi_text.hlsl"
+SHADER_ALIASES = Path(__file__).resolve().with_name("public_shader_aliases.json")
 TEXTURE_ALIASES = Path(__file__).resolve().with_name("public_texture_aliases.json")
 TEXT_RENDER = "customshader\\gimiv8\\rendertext"
 
@@ -44,6 +45,128 @@ def public_texture_aliases():
             raise ValueError(f"Ambiguous or redundant texture alias {item['android']}")
         seen.add(item["android"])
     return entries
+
+
+def check_atlas(item, whole):
+    vs = item["vertex"]
+    for field, digits in ((item["android"], 8), (item["sha256"], 64),
+                          (vs["android"], 8), (vs["crc32"], 8)):
+        if not re.fullmatch("[0-9a-f]{%d}" % digits, field):
+            raise ValueError("Invalid public atlas identity")
+    if (not item["evidence"] or item["android"] in whole or not vs["entry"]
+            or not 20 <= vs["bytes"] <= 4 << 20 or vs["bytes"] % 4
+            or not 0 <= vs["location"] < 32 or not 1 <= len(item["rects"]) <= 64
+            or item["mips"] != 1 or not 0 < item["format"] <= 0x7fffffff):
+        raise ValueError("Invalid or ambiguous public atlas")
+    for x, y, w, h in item["rects"]:
+        if (not all(type(v) is int for v in (x, y, w, h))
+                or not 0 <= x < x+w <= item["width"] <= 65536
+                or not 0 <= y < y+h <= item["height"] <= 65536):
+            raise ValueError("Invalid public atlas rectangle")
+
+
+def public_shader_aliases():
+    # Only reviewed captures enter the default pack. One PC shader may have
+    # multiple device variants, but an Android module cannot pick two rules.
+    catalog = json.loads(SHADER_ALIASES.read_text(encoding="utf-8"))
+    entries = catalog["fragments"]
+    if catalog["version"] != 1 or not isinstance(entries, list) or len(entries) > 512:
+        raise ValueError("Invalid public shader aliases")
+    seen = set()
+    for item in entries:
+        for field, digits in (("android", 8), ("crc32", 8), ("pc", 16)):
+            if not re.fullmatch(r"[0-9a-f]+", item[field]) or len(item[field]) != digits:
+                raise ValueError(f"Invalid shader alias {field}")
+        if (item["android"] in seen or not item["evidence"] or not item["entry"]
+                or not 20 <= item["bytes"] <= 4 << 20 or item["bytes"] % 4):
+            raise ValueError("Invalid or ambiguous public shader evidence")
+        seen.add(item["android"])
+        slots = set()
+        for texture in item["textures"]:
+            if texture["slot"] in slots or texture["region"] != "full":
+                raise ValueError("Ambiguous slot or unverified atlas")
+            for field, limit in (("slot", 127), ("set", 7), ("binding", 65535), ("element", 65535)):
+                if type(texture[field]) is not int or not 0 <= texture[field] <= limit:
+                    raise ValueError(f"Invalid texture binding {field}")
+            for pc in texture.get("observe", []):
+                if not re.fullmatch("[0-9a-f]{8}", pc):
+                    raise ValueError("Invalid sampled TextureOverride hash")
+            slots.add(texture["slot"])
+        if "byTexture" in item:
+            # Some Android material variants share one PS. The sampled
+            # texture must select exactly one original ShaderOverride.
+            routes = item["byTexture"]
+            if len(slots) != 1 or item.get("fields") or not 1 <= len(routes) <= 64:
+                raise ValueError("Ambiguous public shader texture selection")
+            hashes = set()
+            for row in routes:
+                if (not re.fullmatch("[0-9a-f]{8}", row["hash"]) or row["hash"] in hashes
+                        or not re.fullmatch("[0-9a-f]{16}", row["shader"])):
+                    raise ValueError("Invalid or duplicate public shader texture selector")
+                hashes.add(row["hash"])
+            if item["pc"] not in {row["shader"] for row in routes}:
+                raise ValueError("Missing primary shader texture selector")
+            if any("atlas" in row for row in routes):
+                whole = hashes | {t["android"] for t in public_texture_aliases()}
+                for row in routes:
+                    if "atlas" in row:
+                        check_atlas(row["atlas"], whole)
+                        whole.add(row["atlas"]["android"])
+        fields = set()
+        for field in item.get("fields", []):
+            key = (field["slot"], field["element"])
+            paired = field["predicate"] == "paired-horizontal-mask"
+            if (key in fields or (not paired and field["predicate"] != "normalized-threshold") or field["byte"] % 4
+                    or not field["orderEvidence"]):
+                raise ValueError("Invalid or ambiguous uniform field evidence")
+            if paired:
+                mask = field["mask"]
+                vertex = mask["vertex"]
+                if (slots or len(item["fields"]) != 1 or field["byte"] % 16 != 4 or not vertex["entry"]
+                        or not all(re.fullmatch("[0-9a-f]{8}", vertex[k]) for k in ("android", "crc32"))
+                        or not 20 <= vertex["bytes"] <= 4 << 20 or vertex["bytes"] % 4
+                        or mask["byte"] % 16 or not 0 <= mask["byte"] <= 65472):
+                    raise ValueError("Invalid ordered mask interface")
+                for name, lo, hi in (("set", 0, 7), ("binding", 0, 65535), ("aspectMilli", 1000, 100000),
+                                     ("translationYMilli", 1, 1000000)):
+                    if type(mask[name]) is not int or not lo <= mask[name] <= hi:
+                        raise ValueError(f"Invalid ordered mask {name}")
+            for name, limit in (("slot", 13), ("element", 16383), ("set", 7), ("binding", 65535), ("byte", 65532)):
+                if type(field[name]) is not int or not 0 <= field[name] <= limit:
+                    raise ValueError(f"Invalid uniform field {name}")
+            for name in ("active", "count", "total", "adjust"):
+                if not field[name].startswith("$\\") or len(field[name]) > 256:
+                    raise ValueError("Missing ordered public variable")
+            fields.add(key)
+        if (not fields and not slots) or len(slots) > 16 or len(fields) > 8:
+            raise ValueError("Missing public shader resource contract")
+    return entries
+
+
+def offset_groups():
+    groups = json.loads(SHADER_ALIASES.read_text(encoding="utf-8")).get("offsetGroups", [])
+    seen = set()
+    if not isinstance(groups, list) or len(groups) > 64:
+        raise ValueError("Invalid Offset families")
+    for group in groups:
+        if (group["complete"] is not True or not group["name"] or not group["evidence"]
+                or not 1 <= len(group["passes"]) <= 32):
+            raise ValueError("Missing complete Offset family evidence")
+        for entry in group["passes"]:
+            if (not entry["entry"] or not entry["pc"] or not entry["evidence"] or entry["android"] in seen
+                    or not all(re.fullmatch("[0-9a-f]{8}", entry[h]) for h in ("android", "crc32"))
+                    or not 20 <= entry["bytes"] <= 4 << 20 or entry["bytes"] % 4
+                    or not 1 <= len(entry["transforms"]) <= 2):
+                raise ValueError("Invalid Offset pass")
+            seen.add(entry["android"])
+            for index, tr in enumerate(entry["transforms"]):
+                if (not 0 <= tr["input"] < 64 or tr["model"] == tr["view"] or
+                        bool(index) != ("historyOutput" in tr) or not 0 <= tr.get("historyOutput", 0) < 64):
+                    raise ValueError("Ambiguous Offset transform")
+                for block in (tr["model"], tr["view"]):
+                    if not 0 <= block["set"] < 8 or not 0 <= block["binding"] < 65536 or not 0 <= block["member"] < 4096:
+                        raise ValueError("Invalid Offset transform layout")
+    return groups
 
 
 def tool(variable, *names):
@@ -300,6 +423,20 @@ def package(output):
         # The game loads the same component format it uses for the external Libraries directory.
         identity = hashlib.sha256(b"gibox-public-components-v2\0")
         aliases = public_texture_aliases()
+        shader_aliases = public_shader_aliases()
+        # Capture hints only. No PC filter, override or shader route is implied.
+        probes = json.loads(SHADER_ALIASES.read_text(encoding="utf-8")).get("validationTextures", {})
+        if not isinstance(probes, dict) or len(probes) > 128 or any(
+                not re.fullmatch(r"[0-9a-f]{8}", key) or not isinstance(label, str) or not label
+                for key, label in probes.items()):
+            raise ValueError("Invalid validation texture catalog")
+        if probes:
+            identity.update(b"validationTextures\0" + json.dumps(sorted(probes)).encode())
+        groups = offset_groups()
+        if groups:
+            identity.update(json.dumps(groups, sort_keys=True, separators=(",", ":")).encode())
+        if shader_aliases:
+            identity.update(json.dumps(shader_aliases, sort_keys=True, separators=(",", ":")).encode())
         identity.update(json.dumps(aliases, sort_keys=True, separators=(",", ":")).encode())
         for entry in sorted(path for path in pack.rglob("*") if path.is_file()):
             identity.update(entry.relative_to(pack).as_posix().encode() + b"\0")
@@ -314,6 +451,9 @@ def package(output):
             "gpuShaderSources": shader_sources,
             "giboxCpuText": 1,
             "gpuTextureAliases": aliases,
+            **({"gpuValidationTextures": sorted(probes)} if probes else {}),
+            **({"gpuOffsetGroups": groups} if groups else {}),
+            **({"gpuShaderAliases": shader_aliases} if shader_aliases else {}),
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],
         })

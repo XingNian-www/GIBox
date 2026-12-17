@@ -54,7 +54,12 @@ final class KeyboardPanel {
     private final Context context;
     private final State state;
     private final Runnable refresh;
-    final LinearLayout root, header, strip, keys, tools, pages;
+    private KeyboardDiagnostics diagnostics;
+    private KeyboardDiagnostics.Page page;
+    private TextView settingsTitle;
+    private final KeyboardSurface.Opacity opacity;
+    private final Runnable reload;
+    final LinearLayout root, header, strip, keys, tools, pages, settingsBox;
     private final HorizontalScrollView mods;
     private final int width;
     private final ScrollView scroll;
@@ -121,28 +126,42 @@ final class KeyboardPanel {
     }
     KeyboardPanel(Context c, State s, int width, KeyboardSurface.Opacity opacity, Runnable refresh, Runnable reload, Runnable close) {
         context = c; colors = new Palette(c); state = s; this.width = width; this.refresh = refresh;
+        this.opacity = opacity; this.reload = reload;
         root = group(true); header = group(false); strip = group(false); keys = group(true);
         GradientDrawable card = shape(c, colors.surface, 20); card.setStroke(dp(1), colors.outline);
         root.setBackground(card); root.setPadding(dp(9), dp(8), dp(9), dp(6));
         TextView handle = label("⠿", colors.secondary, 14, true);
         handle.setContentDescription("拖动键盘"); handle.setMinimumWidth(dp(30));
         handle.setMinimumHeight(dp(34)); add(header, handle, 0, 4);
-        String[] tabs = width >= dp(360) ? new String[]{"智能键位", "PC 键盘", "小键盘"} : new String[]{"智能", "全键", "数字"};
-        for (int i = 0; i < tabs.length; i++) {
-            final int mode = i;
-            add(header, button(tabs[i], s.mode == i, false, () -> {
-                if (s.mode != mode) { s.mode = mode; s.y = 0; refresh.run(); }
+        if (s.settings) {
+            add(header, button("返回", false, false, () -> {
+                if (page != null && diagnostics.materialPage) { page.leaveMaterial(); return; }
+                if (diagnostics != null) diagnostics.cancel();
+                s.settings = false; refresh.run();
             }), 1, 5);
+            settingsTitle = label("设置与诊断", colors.text, 13, true);
+            add(header, settingsTitle, 2, 5);
+        } else {
+            String[] tabs = width >= dp(360) ? new String[]{"智能键位", "PC 键盘", "小键盘"} : new String[]{"智能", "全键", "数字"};
+            for (int i = 0; i < tabs.length; i++) {
+                final int mode = i;
+                add(header, button(tabs[i], s.mode == i, false, () -> {
+                    if (s.mode != mode) { s.mode = mode; s.y = 0; refresh.run(); }
+                }), 1, 5);
+            }
+            add(header, button("设置", false, false, () -> { s.settings = true; refresh.run(); }), .72f, 5);
         }
-        add(header, button("设置", s.settings, false, () -> { s.settings = !s.settings; refresh.run(); }), .72f, 5);
-        TextView minimize = button("—", false, false, close);
+        TextView minimize = button("—", false, false, () -> {
+            if (diagnostics != null) diagnostics.cancel();
+            close.run();
+        });
         minimize.setContentDescription("收起键盘"); minimize.setMinimumWidth(dp(36)); add(header, minimize, 0, 0);
         line(root, header, 6);
-        if (s.settings) opacity.addSlider(root, c);
+        settingsBox = group(true);
         mods = new HorizontalScrollView(c); mods.setHorizontalScrollBarEnabled(false); mods.addView(strip);
         tools = group(false); pages = group(false);
-        if (s.settings) action("刷新", reload);
-        final int maxKeysHeight = dp(s.mode == 0 ? 3 * 47 : 270);
+        final boolean settingsPage = s.settings;
+        final int maxKeysHeight = dp(settingsPage ? 310 : s.mode == 0 ? 3 * 47 : 270);
         scroll = new ScrollView(c) {
             @Override protected void onMeasure(int w, int h) {
                 int limit = MeasureSpec.getMode(h) == MeasureSpec.UNSPECIFIED ? maxKeysHeight
@@ -150,14 +169,87 @@ final class KeyboardPanel {
                 super.onMeasure(w, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST));
             }
             @Override protected void onScrollChanged(int x, int y, int oldX, int oldY) {
-                super.onScrollChanged(x,y,oldX,oldY); s.y = y;
+                super.onScrollChanged(x,y,oldX,oldY);
+                if (!settingsPage) s.y = y;
             }
         };
+    }
+    View settings(KeyboardDiagnostics diagnostics, String pkg, java.util.concurrent.Executor worker,
+                  android.os.Handler main, java.util.function.BooleanSupplier visible) {
+        this.diagnostics = diagnostics;
+        diagnostics.bind(pkg);
+        page = diagnostics.new Page(context, pkg, worker, main, visible, refresh);
+        if (!diagnostics.materialPage) opacity.addSlider(root, context);
+        scroll.addView(settingsBox);
+        line(root, scroll, 0);
+        if (diagnostics.materialPage) {
+            settingsTitle.setText("材质诊断");
+            page.onMaterialPage();
+            TextView part = label(diagnostics.selection(), colors.text, 12, true);
+            part.setMaxLines(3);
+            line(settingsBox, part, 5);
+            settingRow(new String[]{"上一部件", "下一部件", "刷新"}, null, new Runnable[]{
+                () -> page.choose(-1), () -> page.choose(1), () -> page.loadMaterial(false)});
+            settingRow(new String[]{"原版法线", "原版光照"}, null, new Runnable[]{() -> page.apply(1), () -> page.apply(2)});
+            settingRow(new String[]{"原版法线＋光照", "原版颜色"}, null, new Runnable[]{() -> page.apply(3), () -> page.apply(5)});
+            settingRow(new String[]{"隐藏该段", "恢复"}, null, new Runnable[]{() -> page.apply(4), () -> page.apply(0)});
+            settingRow(new String[]{"复制材质报告", "三张原版贴图"}, null, new Runnable[]{() -> page.loadMaterial(true), () -> page.apply(6)});
+            settingPreview(diagnostics.message, null);
+            settingPreview(diagnostics.materialStatus(), null);
+            line(settingsBox, label("收起观察 · 返回恢复 · 60 秒自动过期", colors.secondary, 11, false), 4);
+            return root;
+        }
+        add(tools, button("刷新列表", false, false, reload), 1, 5);
+        line(settingsBox, tools, 5);
+        add(tools, button("复制性能", false, false,
+            () -> page.report("性能报告", () -> PerformanceReport.all(pkg))), 1, 0);
+        settingRow(new String[]{"抓取并复制 LOD", "复制上次 LOD"},
+            new boolean[]{false, !diagnostics.snapshot.isEmpty()}, new Runnable[]{page::capture, page::copyLast});
+        line(settingsBox, label("近期日志 · 点按复制", colors.secondary, 11, true), 5);
+        settingRow(new String[]{"渲染", "导入转换"}, null, new Runnable[]{
+            () -> page.report("渲染日志", () -> PerformanceReport.logs(pkg, "render")),
+            () -> page.report("导入转换日志", () -> PerformanceReport.logs(pkg, "import"))});
+        settingRow(new String[]{"键盘菜单", "异常"}, null, new Runnable[]{
+            () -> page.report("键盘菜单日志", () -> PerformanceReport.logs(pkg, "input")),
+            () -> page.report("异常日志", () -> PerformanceReport.logs(pkg, "error"))});
+        settingRow(new String[]{"材质诊断  ›"}, null, new Runnable[]{page::openMaterial});
+        settingPreview(diagnostics.message, null);
+        if (!diagnostics.snapshot.isEmpty()) settingPreview(diagnostics.snapshot.substring(0,
+            Math.min(320, diagnostics.snapshot.length())), page::copyLast);
+        return root;
     }
     void action(String name, Runnable click) {
         TextView v = button(name, false, false, click);
         v.setPadding(dp(10), 0, dp(10), 0);
         add(tools, v, 0, 5);
+    }
+    void settingRow(String[] labels, boolean[] active, Runnable[] clicks) {
+        if (!state.settings || labels == null || labels.length == 0) return;
+        LinearLayout row = group(false);
+        for (int i = 0; i < labels.length; i++) {
+            boolean on = active != null && i < active.length && active[i];
+            Runnable cb = clicks != null && i < clicks.length ? clicks[i] : () -> {};
+            TextView btn = button(labels[i], on, false, cb);
+            btn.setPadding(dp(6), 0, dp(6), 0);
+            add(row, btn, 1f, i + 1 < labels.length ? 5 : 0);
+        }
+        line(settingsBox, row, 5);
+    }
+    void settingPreview(String text, Runnable click) {
+        if (!state.settings || text == null || text.isEmpty()) return;
+        TextView tv = new TextView(context);
+        tv.setText(text);
+        tv.setTextColor(colors.secondary);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setMaxLines(6);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = shape(context, colors.card, 10);
+        bg.setStroke(dp(1), colors.outline);
+        tv.setBackground(bg);
+        if (click != null) tv.setOnClickListener(v -> click.run());
+        line(settingsBox, tv, 4);
     }
     void chip(String name, boolean active, Runnable click) {
         TextView v = button(shortName(name), active, false, click);
@@ -169,6 +261,7 @@ final class KeyboardPanel {
         add(strip, v, 0, 5);
     }
     View finish(String status, KeyBinds.KeySet set, Set<String> holds, Fire fire) {
+        if (state.settings) return root;
         if (strip.getChildCount() > 0) add(tools, mods, 1, 0);
         if (tools.getChildCount() > 0) line(root, tools, 5);
         TextView message = label(set == null ? "暂无快捷键，请启用带按键的 MOD" : status, colors.secondary, 11, false);

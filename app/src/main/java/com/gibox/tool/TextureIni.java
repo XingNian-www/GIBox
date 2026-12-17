@@ -74,6 +74,8 @@ final class TextureIni {
         private final Map<String,Set<String>> edges=new HashMap<>();
         private final Set<String> roots=new HashSet<>(),dynamic=new HashSet<>();
         private final Set<String> packed=new HashSet<>(),inputs=new HashSet<>();
+        private final Set<String> modelCalls=new HashSet<>();
+        private final Map<String,Set<String>> commandStreams=new HashMap<>();
         void packedInputs(Object passes){
             if(!(passes instanceof List))return;
             for(Object pass:(List<?>)passes)if(pass instanceof Map){
@@ -115,11 +117,18 @@ final class TextureIni {
                 if(line.isEmpty())continue;
                 if(line.startsWith("[")){
                     if(uses!=null&&(!section.startsWith("textureoverride")||!packed.contains(hash))) {
-                        // Suppress only the stream assignments already converted to model geometry.
-                        // A command list invoked by the very same hash can still consume other resources.
-                        if(!section.startsWith("textureoverride")||(!mesh&&!inputs.contains(hash)))uses.addAll(streams);
-                        if(command)edges.computeIfAbsent(id,k->new HashSet<>()).addAll(uses);
-                        else roots.addAll(uses);
+                        if(section.startsWith("textureoverride")&&(mesh||inputs.contains(hash))){
+                            // Follow nested lists in the same packed draw context. Their other bindings
+                            // (including copies, compute inputs and shader resources) are still needed.
+                            modelCalls.addAll(uses);
+                        }else if(command){
+                            if(section.startsWith("commandlist")&&!streams.isEmpty())
+                                commandStreams.computeIfAbsent(id,k->new HashSet<>()).addAll(streams);
+                            else uses.addAll(streams);
+                            edges.computeIfAbsent(id,k->new HashSet<>()).addAll(uses);
+                        }else{
+                            roots.addAll(uses);roots.addAll(streams);
+                        }
                     }
                     int end=line.indexOf(']');
                     section=line.substring(1,end<0?line.length():end).trim();
@@ -132,17 +141,30 @@ final class TextureIni {
                 String key=eq<0?"":line.substring(0,eq).trim();
                 if(key.equals("hash"))hash=line.substring(eq+1).trim();
                 if(key.equals("filename")||key.equals("data"))continue;
-                boolean stream=(key.equals("ib")||key.matches("vb[0-9]+"))&&!lower(line).contains(" copy ");
+                // Suppress only a plain binding, never copy/copy_desc or a computed expression.
+                boolean stream=(key.equals("ib")||key.matches("vb[012]"))&&
+                    line.substring(eq+1).trim().matches("(?:ref\\s+)?resource[^$*=]*");
                 refs(line,ns,stream?streams:uses);
             }
         }
         Set<String> reachable(){
             for(String ns:dynamic)for(String key:edges.keySet())if(key.startsWith("resource\\"+ns+"\\")||ns.isEmpty())roots.add(key);
+            ArrayDeque<String> packedPending=new ArrayDeque<>(modelCalls);
+            while(!packedPending.isEmpty()){
+                String ref=packedPending.removeFirst();
+                if(!ref.startsWith("commandlist")){roots.add(ref);continue;}
+                for(String target:edges.getOrDefault(ref,Collections.emptySet()))
+                    if(modelCalls.add(target))packedPending.add(target);
+            }
+            // An ordinary entry point (e.g. Present) can also call the same list.
+            // Its traversal must retain the original VB/IB in addition to the packed model.
             ArrayDeque<String> pending=new ArrayDeque<>(roots);
             while(!pending.isEmpty()){
                 String ref=pending.removeFirst();
                 for(String target:edges.getOrDefault(ref,Collections.emptySet()))if(roots.add(target))pending.add(target);
+                for(String target:commandStreams.getOrDefault(ref,Collections.emptySet()))if(roots.add(target))pending.add(target);
             }
+            roots.addAll(modelCalls);
             return roots;
         }
     }

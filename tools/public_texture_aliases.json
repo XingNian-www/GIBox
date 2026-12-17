@@ -16,5 +16,11 @@
   {"pc": "5352112f", "android": "b016ca9b", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_NodKrai", "sha256": "ed5f6361685b83a73469e94a607d4374c753a42523f22bfab065f91b9a26b39b"},
   {"pc": "cb3097a8", "android": "5046c60a", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Firmament", "sha256": "c026581c9ea2640fbbd4e5e17416653d45230b46004370bf14f7a1764d958bbb"},
   {"pc": "35708c77", "android": "4ec6aa0c", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_MoonCanon", "sha256": "602abe9ae6001a30c9cf425954fde0cb069c895b5720e57c3eba75c0797a4aa2"},
-  {"pc": "e59a0109", "android": "f662d9cc", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Snezhnaya", "sha256": "c0fd5cc8066f526e3bd3e5732bc9e1b7f2518263f8e8ea2845a51c080ae9c653"}
+  {"pc": "e59a0109", "android": "f662d9cc", "format": 165, "width": 256, "height": 256, "mips": 1, "asset": "UI_LoadingPic_Snezhnaya", "sha256": "c0fd5cc8066f526e3bd3e5732bc9e1b7f2518263f8e8ea2845a51c080ae9c653"},
+  {"pc": "46d6aa04", "android": "7db27917", "format": 165, "width": 128, "height": 128, "mips": 1, "asset": "Btn_Dive_Down", "sha256": "925d46d5aa7e19a8fd30149892b06e093b4fda9cbe069267dde7cc7857b05d92"},
+  {"pc": "45cbdd97", "android": "1c78b88e", "format": 165, "width": 100, "height": 100, "mips": 1, "asset": "Btn_Swim", "sha256": "5623e8c8e675b53b3a31891d3ff717ecfa1a042aa1d4196b4e81f789d504280d"},
+  {"pc": "cb888b02", "android": "6b829dc2", "format": 166, "width": 128, "height": 128, "mips": 8, "asset": "Eff_Liquid_Water_Drops_01", "sha256": "0fe80a3f382d363259da3273a2f616c46b9ae5d5757bd5e67a33be2353bf9ce2"},
+  {"pc": "7c273609", "android": "df4a3e7e", "format": 166, "width": 128, "height": 128, "mips": 8, "asset": "Eff_Liquid_Water_Drops_02", "sha256": "243004fe8303e57d355a868e9c6197dc42de5617bbdb02cdf47a355fa6eaa9d9"},
+  {"pc": "85e1715d", "android": "30651224", "format": 165, "width": 116, "height": 116, "mips": 1, "asset": "Btn_Down", "sha256": "8053dc795bbe07a94d204a43cb74202e5d825993e4485a5bc54b3732a9dfdce2"},
+  {"pc": "d53e4aec", "android": "99502975", "format": 165, "width": 100, "height": 100, "mips": 1, "asset": "Btn_Jump", "sha256": "da28ed7cf97d92f201bdb54723b43963db6599742a1647359e8d8588a9ef89dc"}
 ]

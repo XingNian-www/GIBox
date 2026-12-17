@@ -15,6 +15,7 @@
 #include "core.hpp"
 #include "json.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <map>
 #include <set>
@@ -32,7 +33,13 @@ inline std::string role(const std::string& slot){auto s=lower(slot);if(s=="diffu
 
 struct Component {std::string character,name,ib;unsigned avatar=0;std::vector<uint64_t> indexes,counts;std::vector<std::vector<std::pair<std::string,std::string>>> textures;};
 struct Use {size_t component=0;size_t submesh=0;std::string slot;};
-struct Db {std::string commit,date,source;std::vector<Component> comps;std::map<std::string,std::vector<size_t>> byIb;std::map<std::string,std::vector<Use>> byTexture;
+struct StreamLayout {
+ std::string ib;
+ std::array<std::string,4> vb{};
+ unsigned vertices=0;
+ std::vector<std::pair<unsigned,unsigned>> ranges;
+};
+struct Db {std::map<std::string,std::vector<StreamLayout>> streams;std::string commit,date,source;std::vector<Component> comps;std::map<std::string,std::vector<size_t>> byIb;std::map<std::string,std::vector<Use>> byTexture;
  std::map<std::string,unsigned> characters;   // PC character -> AvatarId (0: not tied)
  bool empty()const{return comps.empty();}};
 
@@ -40,11 +47,27 @@ inline uint64_t count(const Json& v,const char* what){require(v.type==Json::Numb
 inline Db parse(const std::string& text){Json j=JsonParser(text).parse();Db d;
  require(j.type==Json::Object&&j.at("format").string=="gibox-pc-hashes","不是 GIBox 的 PC hash 数据库");require(j.at("version").type==Json::Number&&j.at("version").number==1,"PC hash 数据库版本不受支持");
  d.commit=j.at("commit").string;d.date=j.at("date").string;d.source=j.at("source").string;
+ auto streams=[&](const Json& row){
+  StreamLayout layout;layout.ib=lower(row.at("ib").string);
+  if(!hex8(layout.ib))return;
+  unsigned i=0;
+  for(const auto* key:{"position_vb","blend_vb","texcoord_vb","draw_vb"}){
+   const auto value=lower(row.at(key).string);
+   if(hex8(value)&&value!="00000000")layout.vb[i]=value;
+   ++i;
+  }
+  if(row.at("vertices").type==Json::Number)layout.vertices=count(row.at("vertices"),"vertices");
+  const auto& starts=row.at("indexes").array;const auto& sizes=row.at("counts").array;
+  if(starts.empty()||starts.size()>64||(!sizes.empty()&&sizes.size()!=starts.size()))return;
+  for(size_t k=0;k<starts.size();++k)layout.ranges.emplace_back(count(starts[k],"first"),sizes.empty()?0:count(sizes[k],"count"));
+  d.streams[layout.ib].push_back(std::move(layout));
+ };
+ for(const auto& row:j.at("verifiedStreams").array)streams(row);
  const auto& cs=j.at("characters");require(cs.type==Json::Array&&cs.array.size()<=1024,"pc-hashes：characters 无效");
  for(auto& c:cs.array){require(c.type==Json::Object&&!c.at("name").string.empty(),"pc-hashes：character 无效");auto name=c.at("name").string;unsigned avatar=0;
   if(c.at("avatar").type==Json::Number){auto a=count(c.at("avatar"),"avatar");require(a==0||(a>=10000000&&a<=10001999),"pc-hashes：avatar 无效："+name);avatar=unsigned(a);}
   d.characters[name]=avatar;const auto& ps=c.at("components");require(ps.type==Json::Array&&ps.array.size()<=64,"pc-hashes：components 无效："+name);
-  for(auto& p:ps.array){require(p.type==Json::Object,"pc-hashes：component 无效："+name);Component x;x.character=name;x.avatar=avatar;x.name=p.at("name").string;x.ib=lower(p.at("ib").string);
+  for(auto& p:ps.array){require(p.type==Json::Object,"pc-hashes：component 无效："+name);streams(p);Component x;x.character=name;x.avatar=avatar;x.name=p.at("name").string;x.ib=lower(p.at("ib").string);
    require(x.ib.empty()||hex8(x.ib),"pc-hashes：ib 无效："+name+" "+x.name);
    for(auto* k:{"indexes","counts"}){const auto& a=p.at(k);if(a.type!=Json::Array)continue;require(a.array.size()<=64,"pc-hashes："+std::string(k)+" 无效");for(auto& v:a.array)(std::string(k)=="indexes"?x.indexes:x.counts).push_back(count(v,k));}
    const auto& t=p.at("textures");if(t.type==Json::Array){require(t.array.size()<=64,"pc-hashes：textures 无效");for(auto& sub:t.array){std::vector<std::pair<std::string,std::string>> s;

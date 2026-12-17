@@ -19,6 +19,8 @@ inline const char* pendingRequired="";
 inline bool allocVerified=true;
 // MemoryManager: its "initialised" byte (Allocate takes the label's allocator only when it is 1).
 inline uintptr_t managerActive=0xc4e;
+// Native Mesh -> shared data, from get_vertexCount, get_subMeshCount and get_bindposes.
+inline uintptr_t meshData=0x48;
 // The entity manager: *(base + manager) + managerSlot (7.1: 0x159c1638, 0x8c00). Read from the 7.2 accessor that
 // returns it, NKIIBJKODNH.POKJNBEFKHA() at 0xc887d04 (7.1: AHJIDBJFIJE.MKFJCCPNOAC()):
 // ADRP X8, 0x15809000; MOV W9, #0x9070; LDR X8, [X8, #0x5a0]; LDR X0, [X8, X9]; RET.
@@ -59,12 +61,11 @@ inline std::atomic<uint16_t> liveConfig{0},liveRuntime{0};
 // The entity's root GameObject field (7.1: 0x278; 7.2: one of 0x1e0 / 0x268, not identified yet): 0 = not read.
 inline std::atomic<uint16_t> liveRoot{0};
 #ifdef GIBOX_HOST_TEST
-inline constexpr uintptr_t notFound=0x15fff000;   // host tests: inside their fake image, which answers these too
-inline constexpr bool found(uintptr_t rva){return rva!=0;}
+inline constexpr uintptr_t notFound=0x15fff000;   // limit of the host tests' fake image
 #else
 inline constexpr uintptr_t notFound=0xfffff000;
-inline constexpr bool found(uintptr_t rva){return rva!=0&&rva<notFound;}
 #endif
+inline constexpr bool found(uintptr_t rva){return rva!=0&&rva<notFound;}
 // UI.Text.m_Text (the string a Text draws): +0xd8 in both builds (dump.cs, FieldIndex 16499).
 inline constexpr uintptr_t uiTextString=0xd8;
 enum Offset:uintptr_t {
@@ -192,7 +193,7 @@ inline CodeCheck bindChecks[]={{lodBind,"ff8304d1e9230b6dfd7b0ca9fc6f0da9"},{mes
 //  lodBind 0x584fc98, meshBones 0x579c768: the CN entry bytes, the hits nearest to where the pairs put them (14 and 11 bytes
 //  off), 0xb3530 apart exactly as in CN; the hooks still check these 16 bytes before installing.
 struct Profile {const char* buildId;const char* pending;uintptr_t managerActive,managerSlot,entityVisual,visualRenderers;
- std::vector<uint16_t> managerLists,managerIds,entityIds;std::vector<std::pair<Offset,uintptr_t>> rvas;std::vector<std::pair<Offset,const char*>> checks;uintptr_t synthesisHud=0x4f0;};
+ std::vector<uint16_t> managerLists,managerIds,entityIds;std::vector<std::pair<Offset,uintptr_t>> rvas;std::vector<std::pair<Offset,const char*>> checks;uintptr_t synthesisHud=0x4f0,meshData=0x48;};
 inline const Profile& globalProfile(){static const Profile p{"32f920af1fd831959a440d294fa996a09657afb8","",0xc4e,0x90e0,0xc8,0x68,
  {0x18,0x28,0x90,0xb0,0xf8,0x110,0x128,0x158,0x1a8,0x1b8,0x1d0,0x1e8},{0x238,0x254,0x260,0x27c,0x2c4},
  {0x368,0x36c,0x384,0x3ec,0x404,0x428,0x440,0x458,0x460,0x484,0x48c,0x4d8},
@@ -234,6 +235,112 @@ inline const Profile& globalProfile(){static const Profile p{"32f920af1fd831959a
   {loadingRender,"883601b008d141f9087940f9a80000b4"},
   {profileCtor,"0867faf0e966faf0003d41fd28008052"},{profileV3Ctor,"c9aaf8900814a852203d41fd080c01b9"},
   {loginSceneUpdate,"fe4fbfa9a84402f0f30300aa09d55539"}},0x238};return p;}
+// 7.4. Match the two dumps by declaring class and full signature. Method indices
+// for game classes differ by region. Only entries used by the current runtime
+// are mapped here. Never substitute an RVA from the 7.2 enum for a missing key.
+// The per-frame callback is MoleMole.GameManager.Update on the Unity main thread.
+// JGJPLLGFOCF.MJJJAMNHNIJ loads the IGCKGGHDHKB singleton (manager + slot).
+// The candidate lists contain PFFMKHBGKEA entities. Its MonoVisualEntityTool
+// and DBAMOOKHKNE's MonoInLevelMainPage move independently between regions.
+inline Profile makeProfile74(bool global){
+ Profile p=global?Profile{
+  "fb64838841d8e283d2746dda269ef9269838a17f","",0,0x93e0,0x30,0x68,
+  {0x20,0x40,0x48,0x88,0xa0,0xb0,0xf8,0x108,0x150,0x188,0x190,0x210},
+  {0x230,0x248,0x298,0x2ac,0x2d8},
+  {0x3a0,0x3d4,0x3d8,0x3ec,0x428,0x44c,0x45c,0x468,0x4a4,0x4bc,0x4ec,0x514},
+  {},{},0x340,0x70}:Profile{
+  "4747e8f0e2caf1134bc77e435e18a0580ca09b51","",0,0x9200,0x2f0,0x68,
+  {0x70,0x80,0x88,0x90,0xa0,0xb0,0xf8,0x128,0x158,0x190,0x1f0,0x208},
+  {0x258,0x25c,0x26c,0x2d0,0x2dc},
+  {0x364,0x368,0x370,0x3dc,0x474,0x4c0,0x4c4,0x4d8,0x4e0,0x510,0x514,0x518},
+  {},{},0x368,0x70};
+ // Native entries from the matching ELF images. Callers of FindObjectsOfType
+ // obtain their Type via typeObject, which calls classFromType with the type enum
+ // at +0xa. Texture2D and MaterialPropertyBlock constructors follow objectNew.
+ // FindObjectsOfType itself tail-calls findObjectsNative with mode 1.
+ static constexpr struct {Offset key;uintptr_t cn,global;} entries[]={
+  {manager,                0x15cce5e8, 0x15d04f28},
+  {typeObject,             0x044e12b0, 0x044e3690},
+  {classFromType,          0x044e2290, 0x044e4660},
+  {objectNew,              0x044ec5ac, 0x044ee958},
+  {findObjectsNative,      0x05c7b798, 0x05c7dca8},
+  {tick,                   0x08c6bb04, 0x0939cc10},
+  {getMesh,                0x08dba1a8, 0x094edaec},
+  {getBones,               0x08dba0dc, 0x094eda20},
+  {getMaterials,           0x08d7c3d0, 0x094afcbc},
+  {getBindposes,           0x10e9eab4, 0x10ef3f78},
+  {getName,                0x08e6fa88, 0x095a33fc},
+  {getParent,              0x08e710ac, 0x095a4a20},
+  {gameObject,             0x0eb1fff0, 0x0d957444},
+  {componentByName,        0x0bf03248, 0x089c3c7c},
+  {findObjectsOfType,      0x08e6fa80, 0x095a33f4},
+  {meshSubmeshes,          0x10e9eae8, 0x10ef3fac},
+  {meshVertices,           0x10e9eac4, 0x10ef3f88},
+  {meshReadable,           0x10e9eab8, 0x10ef3f7c},
+  {meshIndexStart,         0x10e9e95c, 0x10ef3e20},
+  {meshIndexCount,         0x10e9e9a4, 0x10ef3e68},
+  {textureWidth,           0x10eae37c, 0x10f03844},
+  {textureHeight,          0x10eae3a0, 0x10f03868},
+  {textureFormat,          0x08f7443c, 0x096ec424},
+  {textureMips,            0x08f74344, 0x096ec32c},
+  {getTexture,             0x0eb211b4, 0x0d958608},
+  {getShader,              0x0eb20bcc, 0x0d958020},
+  {getTextureIds,          0x0eb2150c, 0x0d958960},
+  {propertyToId,           0x090cbcb8, 0x0889f124},
+  {hasProperty,            0x0eb21768, 0x0d958bbc},
+  {lodPause,               0x115b8950, 0x1142c914},
+  {lodResume,              0x115b8958, 0x1142c91c},
+  {lodSelfPaused,          0x115b895c, 0x1142c920},
+  {lodCurrent,             0x115b88b0, 0x1142c874},
+  {uiTextSet,              0x0fb53dd0, 0x09e2bb40},
+  {uiTextPopulate,         0x0fb54784, 0x09e2c4f4},
+  {uiVertexClear,          0x10f3f6d8, 0x10f94d4c},
+  {behaviourEnabled,       0x090ca204, 0x0889d670},
+  {cameraFadeSet,          0x0bdbe264, 0x086f084c},
+  {synthesisHudFrame,      0x0f869f28, 0x0fce01cc},
+  {synthesisClick,         0x08db95bc, 0x094ecf00},
+  {synthesisOpen,          0x1185cf80, 0x0ee0cb24},
+  {pin,                    0x08af77a8, 0x091a3dac},
+  {unpin,                  0x08af77c0, 0x091a3dc4},
+  {newString,              0x08d4daac, 0x094812c8},
+  {clone,                  0x08e6ffa8, 0x095a391c},
+  {destroy,                0x08e6f994, 0x095a3308},
+  {uiGoTransform,          0x0bf033bc, 0x089c3df0},
+  {uiComponentTransform,   0x0eb1fdd0, 0x0d957224},
+  {uiChildCount,           0x08e74eec, 0x095a885c},
+  {uiChild,                0x08e7514c, 0x095a8abc},
+  {uiSetParent,            0x08e73858, 0x095a71c8},
+  {uiSetSibling,           0x08e74f54, 0x095a88c4},
+  {uiSetName,              0x08e6fa8c, 0x095a3400},
+  {uiFindChild,            0x08e74fe0, 0x095a8950},
+  {uiNewClick,             0x10f3e390, 0x10f93a04},
+  {uiSetClick,             0x12ae6b68, 0x1332e930},
+  {uiSetTransition,        0x0a21f628, 0x0ef49658},
+  {uiTargetGraphic,        0x0a21f8f4, 0x0ef49924},
+  {goActive,               0x0bf035d0, 0x089c4004},
+  {goSetActive,            0x0bf035c8, 0x089c3ffc},
+  {imageSetOverride,       0x0fb479f0, 0x09e1f770},
+  {imageSetType,           0x0fb47b78, 0x09e1f8f8},
+  {imageSetAspect,         0x0fb47bb0, 0x09e1f930},
+  {graphicSetColor,        0x0fb55ad8, 0x09e31028},
+  {spriteCreate,           0x10eb28c0, 0x10f07d64},
+  {textureType,            0x08f74440, 0x096ec428},
+  {textureInit,            0x08f7436c, 0x096ec354},
+  {texturePixels,          0x08f747d8, 0x096ec7c0},
+  {textureApply,           0x08f748fc, 0x096ec8e4},
+  {textureWrap,            0x10eae654, 0x10f03b1c},
+  {textureFilter,          0x10eae5c4, 0x10f03a8c},
+ };
+ for(const auto& entry:entries)p.rvas.emplace_back(entry.key,global?entry.global:entry.cn);
+ // HHIKNMLNICD.ECFICDJDBAN(float), DBAMOOKHKNE.LateUpdateView(),
+ // UnityEvent.Invoke() and JCBGPHHFFOH.FANKCNAFLID(string,string,Action,entity,interaction).
+ p.checks={
+  {cameraFadeSet,"ffc300d1e80b00fdfe0f00f9f44f02a9"},
+  {synthesisHudFrame,global?"fe4fbfa928fd0290087978391f050071":"fe4fbfa9482003f0085963391f050071"},
+  {synthesisClick,"fe0f1cf8f85f01a9f65702a9f44f03a9"},
+  {synthesisOpen,"ffc307d1fd7b19a9fc6f1aa9fa671ba9"}};
+ return p;
+}
 // The selected build's table, CN value -> this build's (empty for the CN build, whose values are the enum's).
 inline std::vector<std::pair<uintptr_t,uintptr_t>>& table(){static std::vector<std::pair<uintptr_t,uintptr_t>> t;return t;}
 inline uintptr_t at(Offset o){auto& t=table();if(t.empty())return uintptr_t(o);
@@ -251,14 +358,18 @@ inline bool select(const std::string& id){
   for(const auto& c:handoffChecks)p.checks.push_back({c.rva,c.hex});
   for(const auto& c:bindChecks)p.checks.push_back({c.rva,c.hex});
   return p;}();
- const Profile* selected=id==cn.buildId?&cn:(id==globalProfile().buildId?&globalProfile():nullptr);
+ static const Profile cn74=makeProfile74(false),global74=makeProfile74(true);
+ const Profile* selected=nullptr;
+ for(auto* candidate:{&cn,&globalProfile(),&cn74,&global74}){
+  if(id==candidate->buildId){selected=candidate;break;}
+ }
  if(!selected)return false;
  const auto& p=*selected;
  buildId=p.buildId;pendingRequired=p.pending;managerActive=p.managerActive;managerSlot=p.managerSlot;entityVisual=p.entityVisual;visualRenderers=p.visualRenderers;
- synthesisHud=p.synthesisHud;managerLists=p.managerLists;managerIds=p.managerIds;entityIds=p.entityIds;
+ meshData=p.meshData;synthesisHud=p.synthesisHud;managerLists=p.managerLists;managerIds=p.managerIds;entityIds=p.entityIds;
  auto& t=table();t.clear();for(const auto& r:p.rvas)t.push_back({uintptr_t(r.first),r.second});
  std::sort(t.begin(),t.end());
- auto apply=[&](CodeCheck& c){for(const auto& x:p.checks)if(x.first==c.rva){c.hex=x.second;return;}};
+ auto apply=[&](CodeCheck& c){c.hex=nullptr;for(const auto& x:p.checks)if(x.first==c.rva){c.hex=x.second;return;}};
  apply(cameraFadeCheck);
  for(auto& c:synthesisChecks)apply(c);
  for(auto& c:loadingChecks)apply(c);

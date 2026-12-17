@@ -185,6 +185,17 @@ public final class ModLibrary {
 
     /** A broken or unsafe archive (not a file-name charset problem). */
     static final class Rejected extends IllegalArgumentException { Rejected(String s) { super(s); } }
+    static void unpack(File archive, File dest) throws Exception {
+        byte[] header = new byte[6];
+        try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(archive, "r")) {
+            if (input.length() < header.length) throw new Rejected("压缩包不完整，请重新下载");
+            input.readFully(header);
+        }
+        if (org.apache.commons.compress.archivers.sevenz.SevenZFile.matches(header, header.length)) {
+            SevenZip.extract(archive, dest);
+        } else unzip(archive, dest);
+    }
+
     /** Unpacks a zip (UTF-8 names, then GBK) with a path guard, at most 5000 entries and 2 GB. */
     static void unzip(File zip, File dest) throws Exception {
         Exception first = null;
@@ -204,6 +215,6 @@ public final class ModLibrary {
             catch (java.util.zip.ZipException | IllegalArgumentException e) { if (first == null) first = e; }
         }
         ModelConverter.remove(dest);
-        throw new IllegalArgumentException("无法解压（不是 zip，或文件名编码无法识别；rar / 7z 请先重新压缩成 .zip）：" + (first == null ? "" : first.getMessage()));
+        throw new IllegalArgumentException("无法解压，请选择完整的 ZIP 或 7z 压缩包：" + (first == null ? "" : first.getMessage()));
     }
 }

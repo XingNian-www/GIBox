@@ -7,6 +7,19 @@ import java.util.*;
 /** App-side INI extraction followed by a game-side press without access to the source. */
 public final class KeyboardCacheTest {
     private static void routing() {
+        KeyBinds.KeySet reordered = KeyBinds.extractFromTexts(Collections.singletonList(
+            "[KeyDress]\nkey=VK_NUMPAD9\ntype=cycle\n$x=0,1\n"), null, null);
+        ModelManifest manifest = new ModelManifest();
+        ModelManifest.Key key = new ModelManifest.Key(); key.file=1; key.type="cycle"; key.section="KeyDress";
+        key.binds.add("VK_NUMPAD9"); manifest.keys.add(key);
+        KeyBinds.linkRuntimeKeys(reordered, manifest);
+        KeyBinds.TriggerResult sent=KeyBinds.trigger(reordered,"NUM9",0,null,null,null,null,new HashMap<>(),new HashSet<>(),true);
+        if(sent.logicActions.size()!=1 || sent.logicActions.get(0).file!=1 || !sent.modelUpdates.isEmpty())throw new AssertionError("include order");
+        ModelManifest.Key otherKey = new ModelManifest.Key(); otherKey.file=2; otherKey.section="KeyDress";
+        manifest.keys.add(otherKey);
+        KeyBinds.Entry old = reordered.entries.get(0);old.file=0;old.hasLogicKey=false;
+        KeyBinds.linkRuntimeKeys(reordered, manifest);
+        if(old.hasLogicKey)throw new AssertionError("ambiguous files must not be guessed");
         KeyBinds.KeySet set = KeyBinds.extractFromTexts(Collections.singletonList(
                 "[KeyCycle]\nkey=A\nback=B\ntype=cycle\n$x=0,1,2\n"
                 + "[KeyLocal]\nkey=A\n$y=1\n[KeyHold]\nkey=H\ntype=hold\n$x=2\n"), null,

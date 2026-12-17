@@ -94,9 +94,15 @@ final class SceneModels {
         return out;
     }
     static Importer.Result convert(File mod,File src,File ini,File dest,File shared,ModelConverter.TextureDecoder decoder,StringBuilder log)throws Exception {
+        return convert(mod,src,ini,dest,shared,decoder,log,null);
+    }
+    static Importer.Result convert(File mod,File src,File ini,File dest,File shared,ModelConverter.TextureDecoder decoder,
+                                   StringBuilder log,ModelConverter.BoneReview review)throws Exception {
         ModelConverter.Options opt=new ModelConverter.Options().ini(ini).replace(true).variants(true).textureMods(true)
             .textureDiag(new File(shared,"texture-diag")).pcTextures(DeviceHashes.pcTextures(shared)).source(mod.getAbsolutePath(),ModLibrary.signature(mod));
         opt.shaderLibraryRoot=shared;
+        opt.review=review;
+        if(review!=null)opt.deviceBones=ModTargets.index(shared).deviceBones;
         opt.core(request->{try{return NativeBridge.draws(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException(e.getMessage());}});
         opt.rehearsal(request->{try{return NativeBridge.rehearse(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException(e.getMessage());}});
         File library=null;boolean other=false;
@@ -119,7 +125,7 @@ final class SceneModels {
         }
         try{Importer.Result result=new Importer.Result();result.id=other?Characters.LOADING:Characters.SCENE;result.library=library!=null;
             result.model=ModelConverter.convert(src,library,dest,Characters.SCENE,opt,decoder,log);
-            if(TextureMod.hasGeometry(result.model))result.summary="场景 Vulkan 原始 INI 绘制，按 hash 匹配独立几何资源";
+            if(TextureMod.hasGeometry(review==null?result.model:review.output(result.model)))result.summary="场景 Vulkan 原始 INI 绘制，按 hash 匹配独立几何资源";
             else result.summary=other?"目标出现时自动替换网格":opt.gpuScene?"场景网格 MOD：启用 Vulkan 模型替换后按 INI 哈希匹配":library==null?"场景纯贴图 MOD：目标出现时按 hash 匹配":"场景网格 MOD：按 hash 匹配网格，目标出现时自动替换";
             return result;
         }finally{if(library!=null)library.delete();}

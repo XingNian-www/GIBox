@@ -30,6 +30,7 @@ public class GameMenuTest {
         keys.bundles.put("$outfit",new KeyBinds.Bundle("$outfit",Arrays.asList("$hat"),Arrays.asList(Arrays.asList(0),Arrays.asList(2))));
         GameMenuSession s=new GameMenuSession(root.toFile(),keys,v,Collections.singletonMap("$outfit",0));
         Map<String,Object> initial=s.frame(null,null,engine);check(s.accept(initial,false).isEmpty());
+        check(s.texture("resourceMissingDecoration")==null);
         Json.arr(initial.get("quads"),"initially hidden",0,0);
         Map<String,Object> first=s.press("P",0,engine);check(s.accept(first,false).isEmpty());
         String session=(String)s.request.get("keyboardSession");

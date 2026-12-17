@@ -4,11 +4,10 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Private, disposable cache of the decoder output, before normal-map processing or row flips.
@@ -16,11 +15,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class TextureCache implements ModelConverter.TextureDecoder {
     private static final int VERSION = 2; // bump on changes to the native/PNG decoder
     private static final int ENCODER_VERSION = 4; // invalidate ASTC and fallback decisions only
-    private static final long MAX_BYTES = 512L << 20, RESERVE = 256L << 20;
     private static final int MAX_ENTRY = (86 << 20) + 16;
     private static final Object[] LOCKS = new Object[32];
     static { for (int i = 0; i < LOCKS.length; i++) LOCKS[i] = new Object(); }
-    private final File dir;
+    private final TextureDiskStore disk;
     private final ModelConverter.TextureDecoder decoder;
     private final boolean force;
     private final AtomicLong hits = new AtomicLong(), misses = new AtomicLong();
@@ -32,10 +30,15 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     private final AtomicLong ddsNs = new AtomicLong(), ddsCount = new AtomicLong();
 
     public TextureCache(File cacheDir, ModelConverter.TextureDecoder decoder, boolean force) {
-        this.dir = cacheDir;
+        this.disk = TextureDiskStore.get(cacheDir);
         this.decoder = decoder;
         this.force = force;
     }
+
+    public static void configure(File dir,int mib) { TextureDiskStore.get(dir).configure(mib); }
+    public static long usage(File dir) { return TextureDiskStore.get(dir).usage(); }
+    public static long clear(File dir) { return TextureDiskStore.get(dir).clear(); }
+    public static long budget(File dir) { return TextureDiskStore.get(dir).budget(); }
 
     public String stats() {
         return "贴图缓存命中 " + hits.get() + "，实际解码 " + misses.get()
@@ -94,6 +97,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             levels <= 32-Integer.numberOfLeadingZeros(Math.max(w,h)) && image.length == 16+GpuTextures.bytes(w,h,levels,0);
     }
     private byte[] key(ByteBuffer prefix,byte[] image) {
+        if (!disk.enabled()) return null;
         long start = System.nanoTime();
         MessageDigest digest = sha();
         digest.update(prefix.array());
@@ -103,9 +107,10 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     }
     @FunctionalInterface private interface Producer { byte[] get() throws Exception; }
     private byte[] cachedGpu(byte[] key, boolean pack, boolean model, Producer producer) throws Exception {
-        File entry = new File(dir, fileName(key, ".gpu"));
+        if (key == null) return produceGpu(null,null,pack,model,producer);
+        File entry = new File(disk.dir, fileName(key, ".gpu"));
         synchronized (LOCKS[key[0] & (LOCKS.length - 1)]) {
-            if (!force) {
+            if (!force && disk.enabled()) {
                 byte[] cached = load(entry, key, true, model);
                 if (cached != null) {
                     (pack ? packHits : gpuHits).incrementAndGet();
@@ -113,6 +118,11 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
                     return cached;
                 }
             }
+            return produceGpu(entry,key,pack,model,producer);
+        }
+    }
+    private byte[] produceGpu(File entry,byte[] key,boolean pack,boolean model,Producer producer) throws Exception {
+            long ticket = disk.ticket();
             long start = System.nanoTime();
             byte[] raw;
             try { raw = producer.get(); }
@@ -123,7 +133,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             if (raw == null) return null; // transient unavailability is never cached
             if (model && sentinel(raw)) {
                 rgba.incrementAndGet();
-                store(entry,key,raw);
+                store(entry,key,raw,ticket);
                 return null;
             }
             if (!GpuTextures.validPayload(raw)) return raw;
@@ -133,23 +143,28 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             else if (format == 0) {
                 rgba.incrementAndGet();
                 if (model) { // older decoders return the complete RGBA payload
-                    store(entry,key,Arrays.copyOf(raw,20));
+                    store(entry,key,Arrays.copyOf(raw,20),ticket);
                     return null;
                 }
             }
-            if (raw.length <= MAX_ENTRY) store(entry, key, raw);
+            if (raw.length <= MAX_ENTRY) store(entry, key, raw,ticket);
             return raw;
-        }
     }
     private byte[] cached(byte[] image,int kind,int maxSide,boolean linear,int color) throws Exception {
         byte[] key = key(ByteBuffer.allocate(20).putInt(VERSION).putInt(kind).putInt(maxSide).putInt(linear?1:0).putInt(color),image);
-        File entry = new File(dir, fileName(key, ".rgba"));
+        if (key == null) return producePixels(null,null,image,kind,linear,color);
+        File entry = new File(disk.dir, fileName(key, ".rgba"));
         // Coalesce duplicate inputs across filenames without serializing unrelated images.
         synchronized (LOCKS[key[0] & (LOCKS.length - 1)]) {
-            if (!force) {
+            if (!force && disk.enabled()) {
                 byte[] cached = load(entry, key, false, false);
                 if (cached != null) { hits.incrementAndGet(); return cached; }
             }
+            return producePixels(entry,key,image,kind,linear,color);
+        }
+    }
+    private byte[] producePixels(File entry,byte[] key,byte[] image,int kind,boolean linear,int color) throws Exception {
+            long ticket = disk.ticket();
             long start = System.nanoTime();
             byte[] raw;
             if (kind==3) raw=decoder.decodeMaterial(image,linear,color);
@@ -162,9 +177,8 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
                 ddsCount.incrementAndGet();
             }
             misses.incrementAndGet();
-            if (valid(raw)) store(entry, key, raw);
+            if (valid(raw)) store(entry, key, raw,ticket);
             return raw;
-        }
     }
 
     private static boolean valid(byte[] raw) {
@@ -197,6 +211,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     private byte[] load(File file, byte[] key, boolean gpu, boolean model) {
         long start = System.nanoTime();
         try {
+            if (Files.isSymbolicLink(disk.dir.toPath()) || !Files.isRegularFile(file.toPath(),LinkOption.NOFOLLOW_LINKS)) return null;
             long length = file.length() - 32;
             long minLength = gpu ? 20 : 12;
             if (length < minLength || length > MAX_ENTRY) return null;
@@ -207,49 +222,22 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
                 in.readFully(raw);
                 boolean ok = gpu ? (GpuTextures.validPayload(raw) || (model && sentinel(raw))) : valid(raw);
                 if (in.read() != -1 || !ok || !MessageDigest.isEqual(expected, checksum(key, raw))) return null;
-                file.setLastModified(System.currentTimeMillis());
+                disk.touched(file,length+32);
                 return raw;
             }
         } catch (IOException | SecurityException ignored) { return null; }
         finally { readNs.addAndGet(System.nanoTime()-start); }
     }
 
-    private void store(File entry, byte[] key, byte[] raw) {
+    private void store(File entry, byte[] key, byte[] raw,long ticket) {
+        if (key == null || !disk.enabled()) return;
         long start = System.nanoTime();
-        File dir = entry.getParentFile();
-        File tmp = null;
         try {
-            if ((!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) || dir.getUsableSpace() < RESERVE + raw.length) return;
-            tmp = File.createTempFile("decode-", ".tmp", dir);
-            try (OutputStream out = new FileOutputStream(tmp)) {
-                out.write(checksum(key, raw));
-                out.write(raw);
-            }
-            synchronized (TextureCache.class) {
-                trim(dir, tmp.length());
-                Files.move(tmp.toPath(), entry.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                tmp = null;
-            }
-        } catch (IOException | SecurityException | UnsupportedOperationException ignored) {
+            disk.store(entry,checksum(key,raw),raw,ticket);
+        } catch (SecurityException | UnsupportedOperationException ignored) {
             // Cache I/O must not prevent conversion, even when Android reclaims the directory.
         } finally {
-            if (tmp != null) try { tmp.delete(); } catch (SecurityException ignored) {}
             writeNs.addAndGet(System.nanoTime()-start);
         }
-    }
-
-    private static void trim(File dir, long incoming) throws IOException {
-        File[] files = dir.listFiles((parent, name) -> name.endsWith(".rgba") || name.endsWith(".gpu"));
-        if (files == null) throw new IOException("cache unavailable");
-        long total = incoming;
-        for (File file : files) total += file.length();
-        if (total <= MAX_BYTES) return;
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-        for (File file : files) {
-            long n = file.length();
-            if (file.delete()) total -= n;
-            if (total <= MAX_BYTES) return;
-        }
-        throw new IOException("cache full");
     }
 }

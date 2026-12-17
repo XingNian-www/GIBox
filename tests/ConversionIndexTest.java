@@ -84,8 +84,80 @@ public final class ConversionIndexTest {
         next = index.inspect(source,10000007,log); next.save(output,log);
         ModLibrary.setOverride(source,"outfit","test");
         ok(!index.inspect(source,10000007,log).matches(outputs),"changed outfit");
+        fileDigests(new File(base,"digest-test"));
         roundTrip(new File(base,"integration"));
         System.out.println("Conversion index: PASS");
+    }
+
+    private static void editKeepingTime(File file, byte marker)throws Exception {
+        FileTime time=Files.getLastModifiedTime(file.toPath());
+        try(java.io.RandomAccessFile data=new java.io.RandomAccessFile(file,"rw")){
+            data.seek(file.length()/2);
+            data.write(marker);
+        }
+        Files.setLastModifiedTime(file.toPath(),time);
+    }
+
+    private static void fileDigests(File base)throws Exception {
+        File priv=new File(base,"private"), cache=new File(priv,"cache/conversion-index"),
+             bones=new File(priv,"files/skeletons"), source=new File(priv,"files/library/Model"),
+             out=new File(priv,"files/converted/Model"), external=new File(base,"media/models/Model");
+        for(File f:Arrays.asList(bones,source,out,external))Files.createDirectories(f.toPath());
+        File buffer=new File(source,"positions.buf"), asset=new File(bones,"bone-map"),
+             blob=new File(out,"model.bin"), other=new File(external,"model.bin");
+        int bytes=1024*1024;
+        for(File file:Arrays.asList(buffer,asset,blob,other))Files.write(file.toPath(),new byte[bytes]);
+        // Ensure a committed file is older than the filesystem write tick.
+        Thread.sleep(150);
+        StringBuilder log=new StringBuilder();
+        List<File> outputs=Arrays.asList(out,external);
+        ConversionIndex cold=new ConversionIndex(cache,bones,"v",true,"auto",1);
+        cold.inspect(source,0,log).save(out,log);
+        ConversionIndex hot=new ConversionIndex(cache,bones,"v",true,"auto",1);
+        ConversionIndex.Ticket ticket=hot.inspect(source,0,log);
+        ok(ticket.matches(outputs),"stable cross-process cache hit: "+log);
+        ok(hot.bytesRead>=bytes,"external output must be read in full");
+        File digests=new File(cache,"file-digests-v1");
+        if(digests.isFile()){
+            ok(hot.bytesReused>=bytes,"reuse a private digest across batches");
+            ok(digests.length()<=4096*64+32,"bounded cache");
+            System.out.println("Digest hit: read="+hot.bytesRead+" reused="+hot.bytesReused);
+            editKeepingTime(digests,(byte)(Files.readAllBytes(digests.toPath())[(int)digests.length()/2]^1));
+            ConversionIndex repair=new ConversionIndex(cache,bones,"v",true,"auto",1);
+            ok(repair.inspect(source,0,log).matches(outputs)&&repair.bytesRead>=4L*bytes,"corrupt digest cache rehashed");
+            ok(digests.isFile(),"rebuilt digest cache");
+        }else ok(hot.bytesRead>=4L*bytes,"untrusted metadata must force a full read");
+        File isolated=new File(base,"other/cache/conversion-index");
+        ConversionIndex full=new ConversionIndex(isolated,bones,"v",true,"auto",1);
+        full.inspect(source,0,log).save(out,log);
+        long start=full.bytesRead;
+        ok(full.inspect(source,0,log).matches(outputs),"external hit");
+        ok(full.bytesRead-start==4L*bytes && full.bytesReused==0,"read external inputs, dependencies and both outputs once");
+        editKeepingTime(asset,(byte)4);
+        ok(!full.inspect(source,0,log).matches(outputs),"untrusted dependency changed, same length/time");
+        editKeepingTime(asset,(byte)0);
+        for(File f:Arrays.asList(buffer,asset,blob,other)){
+            editKeepingTime(f,(byte)1);
+            if(f.equals(blob)||f.equals(other))ok(!ticket.matches(outputs),"output edit after inspection: "+f);
+            ok(!hot.inspect(source,0,log).matches(outputs),"same mtime change in batch: "+f);
+            ok(!new ConversionIndex(cache,bones,"v",true,"auto",1).inspect(source,0,log).matches(outputs),"same mtime across batches: "+f);
+            editKeepingTime(f,(byte)0);
+            ok(hot.inspect(source,0,log).matches(outputs),"restore original: "+f);
+        }
+        File replacement=new File(source,"new.buf");
+        Files.write(replacement.toPath(),new byte[bytes]);editKeepingTime(replacement,(byte)8);
+        Files.setLastModifiedTime(replacement.toPath(),Files.getLastModifiedTime(buffer.toPath()));
+        Files.move(replacement.toPath(),buffer.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        ok(!hot.inspect(source,0,log).matches(outputs),"same timestamp and length replacement");
+        for(File f:Objects.requireNonNull(cache.listFiles())){
+            ok(f.isFile(),"cache must be flat");
+            Files.delete(f.toPath());
+        }
+        ConversionIndex reset=new ConversionIndex(cache,bones,"v",true,"auto",1);
+        ConversionIndex.Ticket first=reset.inspect(source,0,log);
+        ok(!first.matches(outputs) && reset.bytesReused==0,"cache clearance invalidates receipts");
+        first.save(out,log);
+        ok(reset.inspect(source,0,log).matches(outputs),"rebuild after clearing cache");
     }
 
     private static void roundTrip(File files) throws Exception {

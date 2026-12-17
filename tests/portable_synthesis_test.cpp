@@ -102,10 +102,14 @@ Ptr resolve(abi::Offset o){assert(abi::at(o)<abi::notFound);switch(o){
 }
 
 int main(int argc,char** argv){
- assert(argc==1||(argc==2&&std::string(argv[1])=="--global"));
- const bool global=argc==2;
- if(global)assert(abi::select(abi::globalProfile().buildId));
- const uintptr_t hudField=global?0x238:0x4f0; // Independently verified BFIFKIIDFKN layouts, not copied from the selected profile.
+ assert(argc<=2);
+ const std::string client=argc==2?argv[1]:"";
+ // Expected HUD fields are independent of the selected profile.
+ uintptr_t hudField=0x4f0;
+ if(client=="--global"){assert(abi::select(abi::globalProfile().buildId));hudField=0x238;}
+ else if(client=="--cn74"){assert(abi::select("4747e8f0e2caf1134bc77e435e18a0580ca09b51"));hudField=0x368;}
+ else if(client=="--global74"){assert(abi::select("fb64838841d8e283d2746dda269ef9269838a17f"));hudField=0x340;}
+ else assert(client.empty());
  auto controller=make(),top=make(),source=make(make()),eventType=make();
  textureClass=make();textureType=make();store(textureType,textureClass);
  auto originalIcon=make(source);obj(originalIcon).label="Icon";

@@ -12,7 +12,8 @@ run(['g++',*flags,'tests/core_test.cpp','app/src/main/cpp/runtime.cpp','app/src/
 run([out/'core_test'])
 run(['g++',*flags,'-pthread','tests/portable_synthesis_test.cpp','-o',out/'portable_synthesis_test'])
 run([out/'portable_synthesis_test'])
-run([out/'portable_synthesis_test','--global'])
+for client in ('--global','--cn74','--global74'):
+    run([out/'portable_synthesis_test',client])
 run(['g++',*flags,'tests/camera_fade_test.cpp','-o',out/'camera_fade_test'])
 run([out/'camera_fade_test'])
 run(['g++',*flags,'tests/texture_diag_test.cpp','-o',out/'texture_diag_test'])
@@ -49,16 +50,19 @@ for path in [stubsrc,stubclasses,classes]:
 stubs=host_stubs.write(stubsrc)
 run([java,'com.sun.tools.javac.Main','--release','8','-d',stubclasses,*stubs])
 sources=sorted((root/'app/src/main/java').rglob('*.java'))
-run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
+archive_cp=os.pathsep.join(map(str,[stubclasses,*sorted((root/'third_party/archives').glob('*.jar'))]))
+run([java,'com.sun.tools.javac.Main','--release','8','-cp',archive_cp,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
 run([java,'-cp',classes,'com.gibox.tool.TextureCacheTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.MorphCompilerTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ConversionIndexTest'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
-for test in ('KeyboardCacheTest','KeyboardWindowTest','GameMenuTest','TextureLimitTest'):
+for test in ('KeyboardCacheTest','KeyboardWindowTest','PerformanceReportTest','GameMenuTest','TextureLimitTest'):
     run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.'+test,out/'core_test'])
+run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.PublicValidationTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DirectImportTest',root/'app/src/main/assets'])
+run([java,'-cp',os.pathsep.join([str(classes),archive_cp]),'com.gibox.tool.HashHistoryTest',root/'app/src/main/assets'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.SharedModsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.BundledLibrariesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ExternalLibrariesTest'])
@@ -81,5 +85,5 @@ for folder,main,mode in parity:
 importer=out/'importer'
 if importer.exists():shutil.rmtree(importer)
 importer.mkdir(parents=True)
-run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ImporterTest',importer,root/'tests/avatar_ids.txt'])
+run([java,'-cp',os.pathsep.join([str(classes),archive_cp]),'com.gibox.tool.ImporterTest',importer,root/'tests/avatar_ids.txt'])
 print('Java app source: PASS (host API-signature compilation; Android SDK build still required)')

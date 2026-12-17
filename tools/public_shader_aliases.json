@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "validationTextures": {
+    "1129fa70": "Eff_Water_Trail_01_Horiz",
+    "1c78b88e": "Btn_Swim",
+    "1ed6797e": "Eff_Water_Trail_04",
+    "210cc8d0": "Eff_Water_Trail_11_2",
+    "286a7046": "Eff_Water_Trail_03_4",
+    "2b977f13": "Eff_Water_Trail_10",
+    "41148be3": "Eff_Water_Trail_07",
+    "4893aea7": "Eff_Water_Trail_01_02",
+    "4959017f": "Eff_Liquid_Water_Trail_01_Normal",
+    "49f5b14b": "Eff_Water_Trail_05_01_NoStream",
+    "50776fc3": "Eff_Water_Trail_06",
+    "54e135f3": "Eff_Water_Trail_05_Clamp",
+    "564bf65b": "Eff_Water_Trail_11",
+    "58f212d3": "Eff_Water_Trail_02",
+    "5970b99e": "Eff_Water_Trail_01",
+    "7db27917": "Btn_Dive_Down",
+    "95da9342": "GIMI Water Trails (PC)",
+    "96ac69c6": "Eff_Liquid_Water_Trail_01",
+    "9f86c908": "Eff_Water_Trail_03",
+    "b0d2673a": "Eff_Water_Trail_01_03",
+    "c766df38": "Eff_Water_Trail_03_3",
+    "d44b6550": "Eff_Water_Trail_05",
+    "f0e5d9e5": "Btn_Dive_Up"
+  },
+  "fragments": [
+    {
+      "pc": "04911d8f38cd5d4b",
+      "android": "8cec520c",
+      "crc32": "d9586b1a",
+      "bytes": 1368,
+      "entry": "main",
+      "evidence": "CN Adreno 750, submitted HUD _MainTex. Full Btn_Swim and Btn_Dive_Down sprites, Btn_Down alone, Btn_Down with Btn_Jump, and Btn_Jump alone on land. Tracking.ini combines the per-frame icon checks.",
+      "textures": [
+        {
+          "slot": 0,
+          "set": 0,
+          "binding": 0,
+          "element": 0,
+          "region": "full"
+        }
+      ],
+      "byTexture": [
+        {
+          "hash": "46d6aa04",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "45cbdd97",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "d53e4aec",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "85e1715d",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "e7cd02f4",
+          "shader": "04911d8f38cd5d4b",
+          "atlas": {
+            "android": "a5f47cdf", "width": 512, "height": 256, "format": 165, "mips": 1,
+            "sha256": "644c2138adbbdc1353d9f4a2410a17f4b6dd6be4ba1c79079ba9b883d1079cf9",
+            "vertex": {"android": "11ad67e5", "crc32": "a4ff43df", "bytes": 4032, "entry": "main", "location": 2},
+            "evidence": "CN submitted HUD. VS location 2 passes UV directly to varying 1 and PS samples it unchanged. Eight UI_Buff_Element sprite textureRects on this atlas exclude all seven UI_Gcg_DiceS sprites.",
+            "rects": [[0,0,64,64], [66,0,64,64], [132,0,64,64], [322,0,53,53],
+                      [0,66,64,64], [66,66,64,64], [0,132,64,64], [66,132,63,64]]
+          }
+        }
+      ]
+    },
+    {
+      "pc": "ec1f2fef5db01aad",
+      "android": "9f955465",
+      "crc32": "a7e6bb81",
+      "bytes": 22676,
+      "entry": "main",
+      "evidence": "CN Adreno 750, six submitted _LiquidTex particle draws. Water_Drops_01 and _02 with distinct paired normals share one fragment module.",
+      "textures": [
+        {
+          "slot": 0,
+          "set": 0,
+          "binding": 0,
+          "element": 0,
+          "region": "full"
+        }
+      ],
+      "byTexture": [
+        {
+          "hash": "cb888b02",
+          "shader": "ec1f2fef5db01aad"
+        },
+        {
+          "hash": "7c273609",
+          "shader": "b9707c413ce793db"
+        }
+      ]
+    },
+    {
+      "pc": "4f028a0d23349e1f",
+      "android": "2d9cb03f", "crc32": "70dda367", "bytes": 19820, "entry": "main",
+      "evidence": "CN Adreno 750. Mask fill Y controlled 0/32/64/96/128 pixels in replay. The same fragment also draws party, stamina and loading masks, so require the reviewed VS and ordered UI scope.",
+      "textures": [],
+      "fields": [{
+        "slot": 0, "element": 33, "set": 1, "binding": 0, "byte": 36,
+        "active": "$\\global\\healthbar\\hpactive", "count": "$\\global\\healthbar\\barcount",
+        "total": "$\\global\\healthbar\\total", "adjust": "$\\global\\healthbar\\bondoflifeactive",
+        "predicate": "paired-horizontal-mask",
+        "orderEvidence": "Seven submitted HUD groups: both bottom-center layers agreed at three independently observed HP levels within one HP. Reject divergent layers, extra layers and changes of scope.",
+        "mask": {
+          "vertex": {"android": "50f6f524", "crc32": "a85ff369", "bytes": 5192, "entry": "main"},
+          "set": 1, "binding": 1, "byte": 128,
+          "aspectMilli": 25600, "translationYMilli": 30200
+        }
+      }]
+    }
+  ],
+  "offsetGroups": []
+}

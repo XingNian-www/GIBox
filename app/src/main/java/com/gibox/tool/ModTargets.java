@@ -45,6 +45,8 @@ public final class ModTargets {
         final Map<String,String[]> skin=new HashMap<>();
         final Set<String> ambiguousSkin=new HashSet<>();
         final Map<String,Integer> pcMatrixViews=new HashMap<>();
+        // A recorded Android palette is a candidate for opt-in repair only, never proof of PC zero reads.
+        final Map<String,Integer> deviceBones=new HashMap<>();
 
         void add(String h,Target t,String resource,String mesh,Map<Long,Long> ranges) {
             if(h.isEmpty())return;
@@ -112,6 +114,9 @@ public final class ModTargets {
             for(Object it:array(object(Json.read(new File(shared,file),64L<<20)).get("meshes"))){
                 Map<?,?> row=object(it);String ib=hash(row.get("ib"));
                 if(ib.isEmpty())continue;
+                long bones=num(row.get("bones"),0);
+                if(bones>0&&bones<=512&&((Number)row.get("bones")).doubleValue()==bones)
+                    deviceBones.merge(ib,(int)bones,(a,b)->a.equals(b)?a:0);
                 Map<Long,Long> ranges=new LinkedHashMap<>();
                 for(Object s:array(row.get("submeshes"))){
                     List<?> pair=array(s);

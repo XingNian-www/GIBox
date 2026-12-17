@@ -1,4 +1,5 @@
 #pragma once
+#include "vk_public_audit.hpp"
 // Index buffers as the game uploads them through Vulkan, hashed the way 3DMigoto hashes a D3D11 buffer (0.7.56): a
 // read-only diagnostic, off by default (control.json textureMods.ibHash, read once at start). It answers one question:
 // are this build's index buffers byte for byte the PC ones, so that a GIMI hash such as "hash = 773fbe7b" can be
@@ -153,9 +154,16 @@ struct Draw {
  int32_t baseVertex=0;uint32_t indexBits=0,hash=0;
 };
 struct DrawStats {uint32_t hash=0;uint64_t uploads=0;size_t draws=0;};
+struct LodEvidence {unsigned vertices=0,bones=0,fullVertices=0,fullBones=0;uint64_t epoch=0;};
+struct LodRoute {
+ LodEvidence evidence;
+ std::vector<std::pair<uint32_t,uint32_t>> live,full;
+ std::set<uint32_t> liveHashes,fullHashes;
+};
 struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
  std::optional<uint32_t> iniHash{};
+ LodEvidence lod{};
  explicit operator bool()const{return profile!=~0u;}
 };
 struct SkinRoute {uint32_t hash=0,total=0;unsigned profile=0;std::vector<std::pair<uint32_t,uint32_t>> ranges;bool pcRule=false;};
@@ -173,6 +181,7 @@ struct ObservationIdentity {
  ResourceMatch resource;
  uint64_t handle=0,generation=0,offset=0,view=0,viewGeneration=0,set=0,setGeneration=0,upload=0;
  unsigned mip=0,layer=0;
+ uint64_t size=~0ull;
 };
 struct IndexIdentity {uint32_t hash,first,total;bool observable=true;uint64_t upload=0;std::optional<uint32_t> raw{};};
 struct NativeIndirectDraw {
@@ -220,6 +229,43 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
+// Identity of the input streams, never the hash of a changing skinned output.
+struct VertexOrigin {
+ uint64_t offset=0,size=0,queue=0,epoch=0,session=0;
+ std::array<std::optional<uint32_t>,2> raw{};
+};
+struct VertexObservation {
+ uint64_t version=0;
+ RenderDraw draw;
+ ResourceBinding vertex{},index{},auxiliary{};
+ bool usesPosition=true;unsigned auxiliaryStride=0;
+ std::vector<ObservationIdentity> direct;
+ uint64_t selection=0;
+ std::optional<VertexOrigin> origin;
+};
+// An atlas is not a texture alias. Its PC identity is valid only for a
+// verified shader pair and the triangles consumed by this particular draw.
+struct AtlasRegion {
+ TextureAlias shape{};
+ std::vector<std::array<uint32_t,4>> rects;
+};
+struct AtlasLayout {uint32_t binding,offset,stride;};
+struct AtlasDraw {
+ AtlasLayout layout;
+ ResourceBinding vertices,indices;
+ uint32_t width,count,first;
+ int32_t base;
+};
+// Frozen descriptor identity, including dynamic offset and the writer observed
+// at the draw. An allocation handle on its own cannot identify a UI field.
+struct ObservedUniform {
+ ResourceSlot slot{};
+ ResourceBinding descriptor{},bound{},hostSource{};
+ uint64_t set=0,setGeneration=0,relative=0,writer=0,mapping=0;
+ std::optional<uint32_t> word{};
+ bool transferable=false;
+ explicit operator bool()const{return bound.generation!=0;}
+};
 struct SampledShape {
  uint32_t width,height,layers,mips;uint64_t generation;
  uint32_t dimensions=2,depth=1,samples=0,format=0,usage=0;
@@ -280,13 +326,30 @@ inline std::optional<std::vector<ResourceMatch>> resourceMatches(std::string_vie
  return std::nullopt;
 }
 struct SkinLayoutMiss {unsigned profile;uintptr_t pipeline;std::string details;};
+struct EvidenceUniform {
+ ObservedUniform id;
+ std::vector<uint32_t> words;
+ const char* source="unsubmitted";
+};
 struct EvidenceBinding {
  ResourceSlot slot;ResourceBinding resource;
  std::optional<uint32_t> hash;
  std::vector<std::optional<uint32_t>> words;
  uint64_t writer=0;
+ uint32_t width=0,height=0,mips=0,layers=0,format=0,mip=0,layer=0;
+ uint64_t set=0,setGeneration=0;
+ uint32_t dynamic=0;
+ std::shared_ptr<EvidenceUniform> uniform{};
+};
+struct EvidenceReceipt {
+ uint64_t id=0,queue=0,submittedOrder=0; // published by submitUs, immutable after first submit
+ std::atomic<uint64_t> submitUs{0};
+ std::atomic<uint64_t> submittedCount{0};
+ std::vector<std::weak_ptr<EvidenceUniform>> uniforms;
+ unsigned fillUniforms=0,probeUniforms=0;
 };
 struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
+struct EvidenceField {ResourceSlot slot;uint32_t byte;};
 struct EvidenceCall {
  enum Kind {Draw,DrawIndexed,DrawIndirect,DrawIndexedIndirect,Dispatch,DispatchIndirect,DrawMulti,DrawMultiIndexed} kind;
  uint64_t command=0,pipeline=0,atUs=0;
@@ -294,6 +357,10 @@ struct EvidenceCall {
  uint32_t indirectEntry=0;
  std::shared_ptr<const EvidenceWindow> window;
  std::vector<EvidenceBinding> bindings;
+ std::shared_ptr<EvidenceReceipt> recording{};
+ std::optional<EvidenceField> waterMode{};
+ std::optional<ResourceMatch> textureProbe{};
+ uint64_t windowCall=0; // ordinal includes draws skipped by the sampler
 };
 struct ShaderDrawSample {
  std::string mod,entry;
@@ -466,7 +533,7 @@ private:
   uint64_t indexMap=0,indexStart=0;
   std::vector<uint64_t> checkedIndexOffsets;
   uint32_t indexCrc=0,indexChecks=0;
-  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false,ordinary=false;};
+  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;std::vector<VertexOrigin> origins{};bool shadowEligible=false,ordinary=false;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Tile {uint32_t start,length,crc;};
@@ -530,9 +597,15 @@ private:
   uint64_t observedAt=0,checkedAt=0;
   std::vector<ResourceMatch> observed,vertexDescriptors,observerHits;
   uint64_t observerVersion=~0ull;
+  std::optional<uint32_t> fragmentHash;
   std::vector<Dependency> dependencies;
  };
  static constexpr uint32_t noWrite=~0u;
+ struct StreamSource {
+  // A copy has only first. A native skin has both Position and Blend.
+  ResourceBinding first{},second{};
+  uint64_t session=0;
+ };
  struct PendingWrite {
   uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;
   uint32_t previous=noWrite;
@@ -543,6 +616,8 @@ private:
   std::shared_ptr<const std::vector<Tile>> tiles{};
   uint32_t total=0,prefix=0;
   UploadMiss cause=GpuWrite;
+  std::shared_ptr<const ResourceBinding> uniformSource{};
+  std::shared_ptr<const StreamSource> streams{};
  };
  // Image copies carry their source digest at recording time. Independent
  // destinations therefore need only their final subresource writes, not
@@ -568,6 +643,7 @@ private:
  };
  struct PendingWrites {
   std::vector<PendingWrite> ordered;
+  std::vector<std::pair<size_t,VertexObservation>> checks;
   std::unordered_map<uint64_t,uint32_t> buffers;
   std::unordered_map<uint64_t,ImageJournal> images;
   size_t shadowBytes=0,tileCount=0,imageOps=0;
@@ -658,6 +734,7 @@ private:
  std::unordered_map<uintptr_t,size_t> opaqueSkinWrites;
  uint64_t skinWriteEpoch=0;
  std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> dedicatedBuffers;
+ std::unordered_set<uint64_t> coherentAllocations;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  std::vector<ResourceSample> resourceSamples;
@@ -712,6 +789,19 @@ private:
  std::array<std::unordered_set<uint64_t>,2> evidencePipelines;
  std::set<std::shared_ptr<const std::vector<uint32_t>>,std::owner_less<std::shared_ptr<const std::vector<uint32_t>>>> evidenceModules;
  size_t evidenceBytes=0,evidenceWindows=0;
+ uint64_t evidenceSerial=0;
+ std::map<uintptr_t,std::vector<std::shared_ptr<EvidenceReceipt>>> evidenceCommands;
+ std::map<uintptr_t,std::shared_ptr<EvidenceReceipt>> evidenceOwn;
+ static constexpr unsigned windowLimit(bool compute){return compute?8u:48u;}
+ uint64_t evidenceSubmissions=0,windowCall=0;
+ size_t evidenceUniformBytes=0,fillUniformBytes=0;
+ unsigned fillSamples=0;
+ static constexpr size_t probeLimit=8;
+ std::set<std::pair<uint64_t,uint32_t>> sampledTextures;
+ std::unordered_set<uint64_t> sampledFields;
+ std::array<std::unordered_set<uint64_t>,2> deferredPipelines;
+ std::array<std::unordered_map<uint64_t,unsigned>,2> evidenceUses;
+ std::set<std::tuple<uint64_t,uint64_t,uint64_t>> evidenceSamples;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0,writeSerial=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -811,8 +901,41 @@ private:
   if(!op.tiles&&!op.hash&&!inspectResources)image.hashes.erase(key);
   else op.apply(image.hashes[key]);
  }
- void remember(const PendingWrite& w){
+ bool currentStream(const ResourceBinding& ref)const{
+  const auto at=buffers.find(ref.handle);
+  return at!=buffers.end()&&at->second.generation==ref.generation&&at->second.bound&&
+         ref.offset<at->second.size&&(ref.size==~0ull||ref.size<=at->second.size-ref.offset);
+ }
+ void remember(const PendingWrite& w,uint64_t queue=0){
   auto it=buffers.find(w.handle);if(it==buffers.end()||it->second.generation!=w.generation)return;
+  auto& origins=it->second.origins;
+  if(!origins.empty())origins.erase(std::remove_if(origins.begin(),origins.end(),[&](const auto& v){
+   return v.epoch!=skinWriteEpoch||overlaps(v.offset,v.size,w.offset,w.size);
+  }),origins.end());
+  if(queue&&w.streams&&w.streams->session==streamSession.load(std::memory_order_relaxed)&&currentStream(w.streams->first)){
+   const auto& from=w.streams->first;
+   const auto& blend=w.streams->second;
+   if(blend.generation&&currentStream(blend)&&origins.size()<64){
+    VertexOrigin identity{w.offset,w.size,queue,skinWriteEpoch,w.streams->session};
+    unsigned i=0;
+    for(auto ref:{from,blend}){
+     if(buffers.at(ref.handle).skinWriteEpoch==skinWriteEpoch)
+      identity.raw[i]=bufferResource(0,ref,true,false);
+     ++i;
+    }
+    origins.push_back(identity);
+   }else if(!blend.generation){
+    // Transfer only completely copied sources. No inference from a slice.
+    const auto& source=buffers.at(from.handle).origins;
+    const auto count=source.size();
+    for(size_t i=0;i<count&&origins.size()<64;i++){
+     auto v=source[i];
+     if(v.epoch!=skinWriteEpoch||v.session!=w.streams->session||v.queue!=queue||v.offset<from.offset||v.size>w.size||
+        v.offset-from.offset>w.size-v.size)continue;
+     v.offset=w.offset+(v.offset-from.offset);origins.push_back(v);
+    }
+   }
+  }
   if(it->second.skinWriteEpoch!=skinWriteEpoch){it->second.signatures.clear();}
   auto& a=it->second.signatures;a.erase(std::remove_if(a.begin(),a.end(),[&](const auto& r){return overlaps(w.offset,w.size,r.offset,r.size);}),a.end());
   if(w.hash){if(a.size()>=16)a.erase(a.begin());a.push_back({w.offset,w.size,*w.hash});}
@@ -1060,6 +1183,67 @@ private:
   if(n%4==0)for(size_t i=0;i<n/4;i++){uint32_t v;std::memcpy(&v,p+4*i,4);if(v>b.max32)b.max32=v;}
   out.push_back(std::move(b));}
 public:
+ // Unity layout hints only locate candidate IB spans. Never identify a skin by mesh dimensions.
+ std::atomic<uint64_t> lodEpoch{0};
+ using WorldRanges=std::map<uint32_t,std::set<std::pair<uint32_t,uint32_t>>>; // count -> (first,total)
+ void setWorldRanges(WorldRanges next,std::vector<LodRoute> lods={}){
+  std::lock_guard<std::mutex> lock(m);
+  const auto epoch=++lodEpoch;
+  for(auto& route:lods)route.evidence.epoch=epoch;
+  worldLods.swap(lods);
+  if(next!=worldRanges){worldRanges.swap(next);worldSamples.clear();worldReports.clear();}
+ }
+ std::string lodDiagSummary(const std::set<std::string>& filterMods={}){
+  std::string out;
+  auto hex32=[](uint32_t v){char b[16];std::snprintf(b,sizeof(b),"%08x",v);return std::string(b);};
+  {
+   std::lock_guard<std::mutex> lock(m);
+   out+="vk: epoch="+std::to_string(lodEpoch.load(std::memory_order_relaxed))
+       +" worldRanges="+std::to_string(worldRanges.size())
+       +" worldLods="+std::to_string(worldLods.size())
+       +" skinMatches="+std::to_string(skinMatches.load(std::memory_order_relaxed))
+       +" sharedDraws="+std::to_string(sharedDraws.load(std::memory_order_relaxed))
+       +" sharedMisses="+std::to_string(sharedMisses.load(std::memory_order_relaxed))+"\n";
+   for(size_t i=0;i<worldLods.size();++i){
+    const auto& r=worldLods[i];
+    out+="  route["+std::to_string(i)+"]: live="+std::to_string(r.evidence.vertices)+"v/"+std::to_string(r.evidence.bones)+"b"
+        +" -> full="+std::to_string(r.evidence.fullVertices)+"v/"+std::to_string(r.evidence.fullBones)+"b liveH=[";
+    bool first=true;for(auto h:r.liveHashes){out+=(first?"":",")+hex32(h);first=false;}
+    out+="] fullH=[";
+    first=true;for(auto h:r.fullHashes){out+=(first?"":",")+hex32(h);first=false;}
+    out+="]\n";
+   }
+  }
+  const auto active=std::atomic_load(&activeSkins);
+  std::vector<std::string> names;
+  {
+   std::shared_lock<std::shared_mutex> lock(registryMutex);
+   names=skinMods;
+  }
+  for(size_t i=0;i<names.size();++i){
+   const bool isActive=active&&active->count(unsigned(i));
+   if(!filterMods.empty()&&!filterMods.count(names[i]))continue;
+   if(filterMods.empty()&&!isActive)continue;
+   const auto draws=i<profileDraws.size()?profileDraws[i].load(std::memory_order_relaxed):0;
+   const auto hits=i<profileEvidence.size()?profileEvidence[i].hits.load(std::memory_order_relaxed):0;
+   const auto misses=i<profileEvidence.size()?profileEvidence[i].misses.load(std::memory_order_relaxed):0;
+   const char* lastMiss=i<profileEvidence.size()?profileEvidence[i].lastMiss.load(std::memory_order_relaxed):nullptr;
+   const auto boneErr=i<skinBoneErrors.size()?skinBoneErrors[i].load(std::memory_order_relaxed):0;
+   out+="  profile["+std::to_string(i)+"] "+names[i]+(isActive?" (active)":" (off)")
+       +" draws="+std::to_string(draws)+" hits="+std::to_string(hits)+" misses="+std::to_string(misses);
+   if(lastMiss&&*lastMiss)out+=" lastMiss="+std::string(lastMiss);
+   if(boneErr)out+=" boneErr="+std::to_string(boneErr>>16)+"/"+std::to_string(boneErr&0xffffu);
+   out+="\n";
+  }
+  return out;
+ }
+ private:
+ WorldRanges worldRanges;
+ std::vector<LodRoute> worldLods;
+ struct WorldSample {std::vector<uint8_t> bytes;std::vector<Hash> hashes;};
+ std::map<std::tuple<uint64_t,uint64_t,uint64_t>,WorldSample> worldSamples;
+ std::set<std::pair<uint32_t,uint32_t>> worldReports;
+ public:
  static constexpr size_t maxDrawsPerHash=64;
  static constexpr size_t maxShaderDrawSamples=64;
  std::atomic<bool> enabled{false};
@@ -1068,10 +1252,18 @@ public:
  std::atomic<bool> allForms{true};   // false (match / collect): the data as uploaded only, one pass over it
  std::atomic<bool> probeOnly{false};
  bool tintHooks=false; // startup only; hooks are never installed by a live setting change
+ unsigned gpuBudgetMiB=0; // Startup setting, zero selects the automatic budget.
  std::string paimonTextureMod; // optional startup preset, chosen before installing any wrappers
+ Profiles controlProfiles;
+ std::atomic<bool> observeVertexInputs{false};
+ uint64_t renderSelection=0;
+ std::atomic<uint64_t> streamSession{0};
  bool skinnedModel=false; // this preset uses the captured Vulkan skinning pipeline instead of Unity mesh APIs
  bool allSkins=false;
  bool renderTextures=false;
+ std::atomic<bool> observeUniforms{false};
+ std::atomic<bool> observeAtlases{false};
+ PublicAudit publicAudit;
  bool inspectShaders=false; // Full diagnostics, configured at game startup.
  bool hotReload=false;
  mutable std::shared_mutex registryMutex;
@@ -1081,6 +1273,11 @@ public:
  std::deque<std::atomic<bool>> renderedOriginalIni;
  void noteTextureEvent(std::string key,std::string message){
   std::lock_guard<std::mutex> lock(m);
+  if(publicAudit.enabled&&(key=="vulkan-public-observation"||key=="vulkan-public-hit"||
+     key=="vulkan-public-store"||key=="vulkan-offset"||key=="vulkan-control-error"||
+     key=="vulkan-present-unsupported"||key=="vulkan-shader-regex-capture-error")){
+   publicAudit.once(key,message);
+  }
   if(textureEvents.size()<4096){textureEvents.emplace_back(std::move(key),std::move(message));}
  }
  std::deque<std::pair<std::string,std::string>> takeTextureEvents(){
@@ -1104,6 +1301,15 @@ public:
  }
  std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped);
+ }
+ template<size_t N> std::array<std::optional<uint32_t>,N> vertexHashes(uintptr_t command,bool skinned){
+  std::array<std::optional<uint32_t>,N> result{};
+  std::lock_guard<std::mutex> lock(m);
+  for(uint32_t i=0;i<N;i++){
+   if(skinned&&(i==0||i==2))continue;
+   result[i]=resourceHash(command,false,{ResourceKind::Vertex,0,i},true);
+  }
+  return result;
  }
  std::array<std::optional<uint32_t>,6> observationShaders(uintptr_t command,bool compute,uint32_t mask){
   std::lock_guard<std::mutex> lock(m);
@@ -1213,20 +1419,31 @@ public:
   const auto* state=drawResourcesLocked(command);
   if(state)result=state->observed;else result.clear();
  }
+ // Reuse the draw cache without mutating the separate public observer index.
+ template<class Index>
+ void boundVertexControls(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits){
+  std::lock_guard<std::mutex> lock(m);
+  const auto* state=drawResourcesLocked(command);if(!state)return;
+  for(const auto* list:{&state->observed,&state->vertexDescriptors})for(const auto& hit:*list){
+   if((hit.slot.kind==ResourceKind::Vertex||(hit.slot.kind==ResourceKind::Texture&&!hit.raw&&!hit.slot.element))&&
+      index.count(hit.hash))hits.push_back(hit);
+  }
+ }
  // The caller holds registryMutex. Cache misses as well as hits against this
  // registry, without putting pointers to library objects into command state.
  template<class Index>
  void boundObservationResources(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits,
-                                const TextureAliases* aliases=nullptr){
+                                const TextureAliases* aliases=nullptr,std::optional<uint32_t>* fragment=nullptr){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
   hits.clear();
   auto* state=drawResourcesLocked(command);
   if(!state)return;
   if(state->observerVersion!=registryVersion){
-   state->observerHits.clear();
+   state->observerHits.clear();state->fragmentHash.reset();
    for(const auto* resources:{&state->observed,&state->vertexDescriptors}){
     for(const auto& resource:*resources){
+     if(resource.slot.kind==ResourceKind::Shader&&resource.slot.binding==0x10)state->fragmentHash=resource.hash;
      if((resource.slot.kind==ResourceKind::Vertex||resource.slot.kind==ResourceKind::Texture)&&index.count(resource.hash))
       state->observerHits.push_back(resource);
      // Only a real sampled base subresource can supply an alias. Keep the
@@ -1252,6 +1469,7 @@ public:
    state->observerVersion=registryVersion;
   }
   hits=state->observerHits;
+  if(fragment)*fragment=state->fragmentHash;
  }
 private:
  Command* drawResourcesLocked(uintptr_t command){
@@ -1343,6 +1561,56 @@ private:
   }
   state.observedAt=graphicsEpoch;return &state;
  }
+ bool isolatedWord(const ResourceBinding& ref,uint64_t byte,uint64_t bytes=4)const{
+  const auto it=buffers.find(ref.handle);
+  if(it==buffers.end()||!ref.generation||ref.generation!=it->second.generation)return false;
+  const auto& buffer=it->second;
+  if(!buffer.bound||!buffer.ordinary||(buffer.usage&~readOnlyBufferUses)||byte>buffer.size||buffer.size-byte<bytes||
+     buffer.memoryOffset>UINT64_MAX-buffer.size)return false;
+  const auto alias=bindingsByMemory.find(buffer.memory);
+  if(alias==bindingsByMemory.end())return false;
+  const auto first=buffer.memoryOffset+byte;
+  const auto& offsets=alias->second.offsets;
+  const auto widest=alias->second.widest;
+  for(auto at=offsets.lower_bound(first>widest?first-widest:0);at!=offsets.end()&&at->first<first+bytes;++at){
+   if(at->second!=ref.handle&&overlaps(first,bytes,at->first,buffers.at(at->second).size))return false;
+  }
+  return true;
+ }
+ const PendingWrite* fieldWriter(uintptr_t command,const ObservedUniform& id)const{
+  return latestBufferWrite(command,id.bound.handle,[&](const auto& write){
+   return write.generation==id.bound.generation&&overlaps(id.bound.offset+id.relative,4,write.offset,write.size);
+  });
+ }
+ bool uniformCurrentLocked(const ObservedUniform& id)const{
+  if(!id||!isolatedWord(id.bound,id.bound.offset+id.relative))return false;
+  const auto set=descriptors.find(id.set);
+  if(set==descriptors.end()||set->second.generation!=id.setGeneration)return false;
+  const auto item=set->second.slots.find({id.slot.binding,id.slot.element});
+  if(item==set->second.slots.end())return false;
+  const auto& ref=item->second;
+  const auto& initial=id.descriptor;
+  return ref.kind==ResourceKind::Constant&&ref.handle==initial.handle&&ref.generation==initial.generation&&
+         ref.offset==initial.offset&&ref.size==initial.size;
+ }
+ std::optional<uint32_t> hostUniform(const ResourceBinding& source,uint64_t& version){
+  if(!isolatedWord(source,source.offset))return {};
+  const auto& buffer=buffers.at(source.handle);
+  // A mapped transfer destination could still contain an old GPU value.
+  if((buffer.usage&transferDst)||!coherentAllocations.count(buffer.memory))return {};
+  const auto* ptr=host(buffer,source.offset,4,&version);
+  if(!ptr)return {};
+  uint32_t word;std::memcpy(&word,ptr,4);return word;
+ }
+ static std::optional<uint32_t> writtenWord(const PendingWrite& writer,uint64_t offset){
+  if(offset<writer.offset||offset-writer.offset>writer.size||writer.size-(offset-writer.offset)<4)return {};
+  const auto at=offset-writer.offset;
+  if(writer.bytes&&at+4<=writer.bytes->size()){
+   uint32_t word;std::memcpy(&word,writer.bytes->data()+at,4);return word;
+  }
+  if(writer.word&&at%4==0)return writer.word;
+  return {};
+ }
  std::optional<uint32_t> recordedBufferWord(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   if(!ref.generation||pendingOverflow.count(command))return {};
   const auto found=buffers.find(ref.handle);
@@ -1355,15 +1623,164 @@ private:
   const auto* writer=latestBufferWrite(command,ref.handle,[&](const auto& write){
    return write.generation==ref.generation&&overlaps(offset,sizeof(uint32_t),write.offset,write.size);
   });
-  if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(uint32_t)>writer->size-(offset-writer->offset))return {};
-  const auto inWrite=offset-writer->offset;
-  uint32_t value;
-  if(writer->bytes){std::memcpy(&value,writer->bytes->data()+inWrite,sizeof(value));}
-  else if(writer->word&&inWrite%sizeof(value)==0){std::memcpy(&value,&*writer->word,sizeof(value));}
-  else{return {};}
-  return value;
+  return writer?writtenWord(*writer,offset):std::nullopt;
+ }
+ // Audit-only evidence. Retain descriptor identities rather than mapped
+ // pointers. Never use a diagnostic snapshot as the value of an INI store.
+ void readEvidenceUniform(EvidenceUniform& sample){
+  const auto& id=sample.id;
+  const auto& ref=id.bound;
+  sample.source="binding-changed";
+  const auto bytes=sample.words.size()*sizeof(uint32_t);
+  if(id.relative>ref.size||bytes>ref.size-id.relative||!uniformCurrentLocked(id)||
+     !isolatedWord(ref,ref.offset+id.relative,bytes))return;
+  const auto& buffer=buffers.at(ref.handle);
+  sample.source="gpu-writable";
+  if(buffer.usage&transferDst||buffer.writer)return;
+  sample.source="unverified-coherence";
+  if(!coherentAllocations.count(buffer.memory))return;
+  sample.source="unmapped";
+  const auto* data=host(buffer,ref.offset+id.relative,bytes);
+  if(!data)return;
+  std::memcpy(sample.words.data(),data,bytes);
+  sample.source="coherent-submit";
  }
 public:
+ std::optional<AtlasDraw> observeAtlas(uintptr_t cmd,const RenderDraw& draw,const AtlasLayout& layout){
+  if(draw.opaque()||!draw.hasWork()||draw.count%3||draw.count>384||draw.first>UINT32_MAX-(draw.count-1)||layout.stride<8||
+     layout.stride>4096||layout.offset>layout.stride-8)return {};
+  std::lock_guard<std::mutex> lock(m);
+  const auto it=commands.find(cmd);
+  if(it==commands.end()||pendingOverflow.count(cmd)||layout.binding>=it->second.vertices.size())return {};
+  AtlasDraw input{layout,it->second.vertices[layout.binding],{},0,draw.count,draw.first,0};
+  if(!input.vertices.generation)return {};
+  if(draw.indexed){
+   const auto at=drawBindings.find(cmd);if(at==drawBindings.end())return {};
+   const auto& ib=at->second;
+   input.indices={ResourceKind::Index,ib.buffer,ib.offset,~0ull,ib.generation};
+   input.width=ib.width;input.base=draw.baseVertex;
+  }
+  return input;
+ }
+ // Read the submitted range anew even for a reused command buffer. Do not
+ // infer sprite identity from an old snapshot, a draw count or a UV centre.
+ const char* atlasMismatch(uintptr_t cmd,const ObservationIdentity& id,const AtlasDraw& input,const AtlasRegion& region){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=images.find(id.handle);
+  const auto& shape=region.shape;
+  if(at==images.end()||at->second.generation!=id.generation||at->second.width!=shape.width||
+     at->second.height!=shape.height||at->second.format!=shape.format||at->second.mips!=shape.mips)return "image";
+  if(pendingOverflow.count(cmd))return "lost writes";
+  const char* reason=nullptr;
+  auto read=[&](const ResourceBinding& ref,uint64_t offset,uint64_t bytes,uint32_t usage)->const uint8_t*{
+   reason="range or alias";
+   if(offset>ref.size||bytes>ref.size-offset||ref.offset>UINT64_MAX-offset||!isolatedWord(ref,ref.offset+offset,bytes))return nullptr;
+   const auto& b=buffers.at(ref.handle);
+   if(!(b.usage&usage))return nullptr;
+   reason="GPU writer";
+   if(b.writer||latestBufferWrite(cmd,ref.handle,[](const auto&){return true;}))return nullptr;
+   reason="unverified coherent memory";
+   if(!coherentAllocations.count(b.memory))return nullptr;
+   reason=usage==indexUsage?"unmapped IB":"unmapped VB";
+   return host(b,ref.offset+offset,bytes);
+  };
+  const auto& layout=input.layout;
+  const uint8_t* indices=nullptr;
+  if(input.width){
+   indices=read(input.indices,uint64_t(input.first)*input.width,uint64_t(input.count)*input.width,indexUsage);
+   if(!indices)return reason;
+  }
+  float u[3],v[3];
+  for(unsigned i=0;i<input.count;++i){
+   uint32_t idx=0;
+   if(indices)std::memcpy(&idx,indices+i*input.width,input.width);
+   else idx=input.first+i;
+   const int64_t vertex=int64_t(idx)+input.base;
+   if(vertex<0||vertex>UINT32_MAX)return "vertex range";
+   const auto* uv=read(input.vertices,uint64_t(vertex)*layout.stride+layout.offset,8,0x80);
+   if(!uv)return reason;
+   const unsigned k=i%3;
+   std::memcpy(&u[k],uv,4);std::memcpy(&v[k],uv+4,4);
+   u[k]*=shape.width;v[k]*=shape.height;
+   if(k!=2)continue;
+   if((u[1]-u[0])*(v[2]-v[0])==(u[2]-u[0])*(v[1]-v[0]))return "degenerate UV";
+   if(std::none_of(region.rects.begin(),region.rects.end(),[&](const auto& r){
+    for(unsigned j=0;j<3;++j)
+     if(!(u[j]>=r[0]&&v[j]>=r[1]&&u[j]<=r[0]+r[2]&&v[j]<=r[1]+r[3]))return false;
+    return true;
+   }))return "other sprite";
+  }
+  return nullptr;
+ }
+ ObservedUniform observeUniform(uintptr_t command,const ResourceSlot& slot,uint32_t relative){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=commands.find(command);
+  if(at==commands.end()||pendingOverflow.count(command)||slot.kind!=ResourceKind::Constant||relative%4)return {};
+  const auto& state=at->second.graphics;
+  auto ref=descriptorResource(state,slot);
+  if(!ref)return {};
+  const auto buffer=buffers.find(ref->handle);
+  if(buffer==buffers.end()||!(buffer->second.usage&0x10)||ref->offset>=buffer->second.size)return {};
+  const auto available=buffer->second.size-ref->offset;
+  if(ref->size==~0ull)ref->size=available;
+  if(ref->size>available||ref->size<4||relative>ref->size-4)return {};
+  const auto offset=ref->offset+relative;
+  if(!isolatedWord(*ref,offset))return {};
+  const auto& set=state.sets.at(slot.set);
+  ObservedUniform result{};
+  result.slot=slot;result.set=set.handle;result.setGeneration=set.generation;
+  result.descriptor=descriptors.at(set.handle).slots.at({slot.binding,slot.element});
+  result.bound=*ref;result.relative=relative;
+  result.transferable=(buffer->second.usage&transferSrc)&&offset%4==0;
+  auto hostField=*ref;hostField.offset=offset;hostField.size=4;
+  if(const auto* writer=fieldWriter(command,result)){
+   result.writer=writer->serial;
+   if((result.word=writtenWord(*writer,offset)))return result;
+   if(!writer->uniformSource||offset<writer->offset||writer->size<4||offset-writer->offset>writer->size-4)return result;
+   hostField=*writer->uniformSource;hostField.offset+=offset-writer->offset;hostField.size=4;
+  }
+  // Sample coherent staging memory at successful submission, never retain its pointer.
+  const auto origin=buffers.find(hostField.handle);
+  if(origin!=buffers.end()&&isolatedWord(hostField,hostField.offset)&&!(origin->second.usage&transferDst)&&
+     coherentAllocations.count(origin->second.memory)&&host(origin->second,hostField.offset,4,&result.mapping)){
+   result.hostSource=hostField;
+  }
+  return result;
+ }
+ bool canReadback(uintptr_t command,const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);
+  if(!id.transferable||id.word||id.hostSource.generation||pendingOverflow.count(command)||!uniformCurrentLocked(id))return false;
+  const auto* last=fieldWriter(command,id);
+  return id.writer==(last?last->serial:0);
+ }
+ bool uniformCurrent(const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);return uniformCurrentLocked(id);
+ }
+ // Submit-time scope checks need several adjacent components from the same
+ // mapped UBO. Never extend a scalar copy or an unverified mapping to a span.
+ template<size_t N> bool uniformSpan(const ObservedUniform& id,uint32_t start,std::array<float,N>& out){
+  std::lock_guard<std::mutex> lock(m);
+  if(!id.hostSource.generation||id.writer||!uniformCurrentLocked(id)||start%4||
+     start>id.bound.size||sizeof(out)>id.bound.size-start)return false;
+  const auto& buffer=buffers.at(id.bound.handle);
+  if(buffer.writer||(buffer.usage&transferDst)||!coherentAllocations.count(buffer.memory)||
+     !isolatedWord(id.bound,id.bound.offset+start,sizeof(out)))return false;
+  uint64_t version=0;
+  const auto* bytes=host(buffer,id.bound.offset+start,sizeof(out),&version);
+  if(!bytes||version!=id.mapping)return false;
+  std::memcpy(out.data(),bytes,sizeof(out));return true;
+ }
+ std::optional<float> uniformValue(const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);
+  if(!uniformCurrentLocked(id))return {};
+  auto word=id.word;
+  if(id.hostSource.generation){
+   uint64_t version=0;word=hostUniform(id.hostSource,version);
+   if(version!=id.mapping)return {};
+  }
+  if(!word)return {};
+  float result;std::memcpy(&result,&*word,sizeof(result));return result;
+ }
  std::optional<float> recordedBufferValue(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   std::lock_guard<std::mutex> lock(m);
   const auto word=recordedBufferWord(command,ref,relative);
@@ -1383,19 +1800,108 @@ public:
   for(auto& pipelines:evidencePipelines){pipelines.clear();}
   ++evidenceWindows;return true;
  }
+ // Short rotating windows on the control thread, independent of Unity ticks.
+ // The manual "full" capture retains its existing limits and file format.
+ void publicWindow(uint64_t index){
+  if(!publicAudit.enabled||!inspectShaders)return;
+  std::lock_guard<std::mutex> lock(m);
+  const auto now=evidenceNow();
+  evidenceWindow=std::make_shared<const EvidenceWindow>(EvidenceWindow{"public-"+std::to_string(index),now,now+125000});
+  // A busy scene may consume the entire cap before the HUD. Rotate past
+  // previously sampled pipelines only after saturation. A descriptor may
+  // keep its identity across new UBO values: deduplicate within one window.
+  for(unsigned i=0;i<2;i++){
+   auto& previous=deferredPipelines[i];
+   if(index%8==0||evidencePipelines[i].size()<windowLimit(i))previous.clear();
+   else for(const auto& entry:evidenceUses[i])previous.insert(entry.first);
+   evidencePipelines[i].clear();evidenceUses[i].clear();
+  }
+  windowCall=0;
+  evidenceUniformBytes=fillUniformBytes=0;
+  fillSamples=0;
+  evidenceSamples.clear();sampledTextures.clear();sampledFields.clear();
+  evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
+ }
  bool evidenceActive()const{
   const auto until=evidenceUntil.load(std::memory_order_relaxed);
   return until&&evidenceNow()<until;
  }
- bool captureEvidence(EvidenceCall& call,bool compute){
+ bool captureEvidence(EvidenceCall& call,bool compute,const ResourceSlot* verifiedSample=nullptr,bool fillCandidate=false,
+                      const EvidenceField* field=nullptr,const std::unordered_set<uint32_t>* probes=nullptr){
   std::lock_guard<std::mutex> lock(m);
   if(!evidenceWindow||!call.pipeline)return false;
   const auto now=evidenceNow();
   auto& seen=evidencePipelines[compute];
-  if(now>=evidenceWindow->endUs||seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
+  const auto found=commands.find(call.command);
+  if(now>=evidenceWindow->endUs)return false;
+  const bool fill=publicAudit.enabled&&!compute&&!verifiedSample&&fillCandidate;
+  call.waterMode.reset();call.textureProbe.reset();
+  if(publicAudit.enabled){
+   ++windowCall;
+   if(found==commands.end())return false;
+   const auto& sets=compute?found->second.compute:found->second.graphics;
+   // Diagnostic lanes cannot activate an override. Keep late effects and HUD
+   // controls even after the normal budgets expire. Only consult cached hashes.
+   if(!compute&&!fill&&probes&&!probes->empty()&&sampledTextures.size()<probeLimit){
+    const auto* resources=drawResourcesLocked(call.command);
+    const auto probe=[&](const auto& list){
+     for(const auto& resource:list){
+      if(resource.slot.kind==ResourceKind::Texture&&!resource.raw&&probes->count(resource.hash)&&
+         sampledTextures.emplace(call.pipeline,resource.hash).second){
+       call.textureProbe=resource;break;
+      }
+     }
+    };
+    probe(resources->observed);
+    if(!call.textureProbe)probe(resources->vertexDescriptors); // array elements, never derived hashes
+   }
+   if(!compute&&!fill&&field&&sampledFields.size()<probeLimit&&field->slot.kind==ResourceKind::Constant){
+    const auto ref=descriptorResource(sets,field->slot);
+    if(ref&&uint64_t(field->byte)+4<=ref->size&&sampledFields.insert(call.pipeline).second)
+     call.waterMode=*field;
+   }
+   // HUD sprites can arrive after the ordinary scene budget is exhausted.
+   // Reserve a bounded, separate sample per view on proven texture slots.
+   // This records evidence only, never a match or a state transition.
+   if(call.textureProbe||call.waterMode){
+    // At most two additional groups of probeLimit samples per window.
+   }else if(!compute&&verifiedSample&&verifiedSample->kind==ResourceKind::Texture){
+    if(evidenceSamples.size()>=32)return false;
+    const auto ref=descriptorResource(sets,*verifiedSample);
+    if(!ref||!evidenceSamples.emplace(call.pipeline,ref->handle,ref->generation).second)return false;
+   }else if(fill){
+    // Ordered fills can share every descriptor and draw argument. Keep
+    // duplicates within their existing 40-call budget.
+    if(fillSamples>=40)return false;
+    ++fillSamples;
+   }else{
+    if(seen.size()>=windowLimit(compute)||deferredPipelines[compute].count(call.pipeline))return false;
+    // UI atlases and bars often use the same pipeline with different
+    // descriptor contents. A pipeline-only key would keep just the first.
+    uint64_t key=call.pipeline;
+    auto mix=[&](uint64_t v){key^=v+0x9e3779b97f4a7c15ull+(key<<6)+(key>>2);};
+    for(const auto& bound:sets.sets)if(bound.handle){
+     mix(bound.handle);mix(bound.generation);
+     const auto d=descriptors.find(bound.handle);
+     if(d!=descriptors.end())mix(d->second.readVersion);
+     for(const auto& it:bound.offsets)mix(it.second);
+    }
+    mix(call.arguments[0]);mix(call.arguments[2]);
+    auto& visits=evidenceUses[compute];
+    // A full set of ordered bars can include stamina, energy and bond.
+    if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
+    ++visits[call.pipeline];
+   }
+   if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
+   auto& ticket=evidenceOwn[call.command];
+   if(!ticket){
+    ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
+    evidenceCommands[call.command].push_back(ticket);
+   }
+   call.windowCall=windowCall;call.recording=ticket;
+  }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
   call.bindings.clear();
-  const auto found=commands.find(call.command);
   if(found==commands.end())return true;
   const auto& state=found->second;
   const auto add=[&](const ResourceSlot& slot,ResourceBinding binding){
@@ -1407,6 +1913,22 @@ public:
     if(binding.size>available)return;
    }
    EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
+   if(publicAudit.enabled&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
+    const auto& set=(compute?state.compute:state.graphics).sets.at(slot.set);
+    item.set=set.handle;item.setGeneration=set.generation;
+    if(auto dyn=set.offsets.find({slot.binding,slot.element});dyn!=set.offsets.end())item.dynamic=dyn->second;
+    if(slot.kind==ResourceKind::Texture){
+     const auto view=views.find(binding.handle);
+     if(view!=views.end()&&view->second.id==binding.generation){
+      item.mip=view->second.mip;item.layer=view->second.layer;
+      const auto texture=images.find(view->second.image);
+      if(texture!=images.end()&&texture->second.generation==view->second.generation){
+       const auto& im=texture->second;
+       item.width=im.width;item.height=im.height;item.mips=im.mips;item.layers=im.layers;item.format=im.format;
+      }
+     }
+    }
+   }
    if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
     const auto* newest=latestBufferWrite(call.command,binding.handle,[&](const auto& write){
      return write.generation==binding.generation&&overlaps(binding.offset,binding.size,write.offset,write.size);
@@ -1415,8 +1937,32 @@ public:
    }
    if(slot.kind==ResourceKind::Constant){
     const auto max=std::min<uint64_t>(binding.size/4,256);
-    for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
-    if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
+    auto& uniformBytes=fill?fillUniformBytes:evidenceUniformBytes;
+    const bool targeted=call.waterMode&&call.waterMode->slot==slot;
+    const auto& receipt=call.recording;
+    if(item.writer){
+     for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
+     if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
+    }else if(publicAudit.enabled&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
+             max&&(targeted||binding.size==max*4)&&
+             (targeted?receipt->probeUniforms<probeLimit:
+              uniformBytes+binding.size<=16384&&(fill?receipt->fillUniforms<80:
+               receipt->uniforms.size()-receipt->fillUniforms-receipt->probeUniforms<128))&&
+             !call.recording->submitUs.load()){
+     auto request=std::make_shared<EvidenceUniform>();
+     auto& id=request->id;
+     id.slot=slot;id.bound=binding;id.set=item.set;id.setGeneration=item.setGeneration;
+     id.descriptor=descriptors.at(item.set).slots.at({slot.binding,slot.element});
+     // Large scene blocks exceed the general snapshot limit. Keep only
+     // the proven field in that case and preserve its original byte offset.
+     if(targeted&&binding.size!=max*4){
+      id.relative=call.waterMode->byte;request->words.resize(1);
+     }else request->words.resize(max);
+     if(targeted)++receipt->probeUniforms;else uniformBytes+=binding.size;
+     call.recording->uniforms.emplace_back(request);
+     if(fill)++call.recording->fillUniforms;
+     item.uniform=std::move(request);
+    }
    }
    call.bindings.push_back(std::move(item));
   };
@@ -1435,12 +1981,19 @@ public:
     call.bindings.push_back({{ResourceKind::Shader,0,stage},{ResourceKind::Shader},hash,{}});
    }
   }
+  // A target binding may be beyond the ordinary 32-slot snapshot.
+  const auto priority=[&](const ResourceSlot& slot){
+   if(const auto ref=descriptorResource(sets,slot))add(slot,*ref);
+  };
+  if(call.waterMode)priority(call.waterMode->slot);
+  if(call.textureProbe)priority(call.textureProbe->slot);
   for(unsigned i=0;i<sets.sets.size()&&call.bindings.size()<32;++i){
    const auto& bound=sets.sets[i];
    const auto descriptorsAt=descriptors.find(bound.handle);
    if(descriptorsAt==descriptors.end()||descriptorsAt->second.generation!=bound.generation)continue;
    for(const auto& [key,binding]:descriptorsAt->second.slots){
     const ResourceSlot slot{binding.kind,i,key.first,key.second};
+    if((call.waterMode&&call.waterMode->slot==slot)||(call.textureProbe&&call.textureProbe->slot==slot))continue;
     if(const auto resource=descriptorResource(sets,slot)){add(slot,*resource);}
     if(call.bindings.size()>=32)break;
    }
@@ -1450,10 +2003,14 @@ public:
  void noteEvidence(ShaderDrawSample sample){
   std::lock_guard<std::mutex> lock(m);
   constexpr size_t maxBytes=32u<<20;
+  if(publicAudit.enabled&&shaderDrawSamples.size()>=128+2*probeLimit)return;
   for(auto* module:{&sample.vertex,&sample.fragment,&sample.compute}){
    if(!*module||evidenceModules.count(*module))continue;
    const auto bytes=(*module)->size()*sizeof(uint32_t);
-   if(bytes>maxBytes-evidenceBytes){module->reset();continue;}
+   if(bytes>maxBytes-evidenceBytes||(publicAudit.enabled&&evidenceModules.size()>=4096)){
+    if(publicAudit.enabled)publicAudit.once("capture-limit","SPIR-V module budget reached");
+    module->reset();continue;
+   }
    evidenceModules.insert(*module);evidenceBytes+=bytes;
   }
   shaderDrawSamples.push_back(std::move(sample));
@@ -1706,6 +2263,57 @@ public:
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
+ struct ProfileEvidence {
+  std::atomic<uint64_t> hits{0},misses{0};
+  // A skip suppresses the original draw. It can also count as a handled draw.
+  std::atomic<uint64_t> skips{0},planCalls{0},planNs{0};
+   std::atomic<uint64_t> waitNs{0},prepareNs{0},logicNs{0},logicSetupNs{0},logicEvalNs{0},logicFinalizeNs{0},assembleNs{0};
+  std::atomic<const char*> lastMiss{nullptr}; // static labels only
+  std::atomic<uint64_t> lastMissSeq{0};
+ };
+ std::deque<ProfileEvidence> profileEvidence;
+ std::atomic<uint64_t> profileMissSeq{0};
+ // Caller holds registryMutex. Misses come from tintObserve's serialized plan builder.
+ void noteProfileMiss(unsigned profile,const char* label) noexcept {
+  if(profile>=profileEvidence.size())return;
+  auto& ev=profileEvidence[profile];
+  ev.lastMiss.store(label,std::memory_order_relaxed);
+  ev.lastMissSeq.store(profileMissSeq.fetch_add(1,std::memory_order_relaxed)+1,std::memory_order_release);
+  ev.misses.fetch_add(1,std::memory_order_release);
+ }
+ // Switch only at boundaries. An early return leaves the last stage open until finish.
+ struct SkinPlanTiming {
+  using Clock=std::chrono::steady_clock;
+  enum Stage {Prepare,Wait,Logic,Assemble};
+  Clock::time_point since;
+  Stage stage=Prepare;
+  uint64_t ns[4]{};
+  uint64_t setup=0,eval=0,finalize=0;
+  explicit SkinPlanTiming(Clock::time_point start):since(start){}
+  void enter(Stage next,Clock::time_point now=Clock::now()) noexcept {
+   ns[stage]+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now-since).count());
+   since=now;stage=next;
+  }
+ };
+ // Host elapsed time includes waiting for the planner lock, never GPU execution.
+ void noteSkinPlan(unsigned profile,SkinPlanTiming& timer,bool skip,SkinPlanTiming::Clock::time_point end=SkinPlanTiming::Clock::now()) noexcept {
+  if(profile>=profileEvidence.size())return;
+  timer.enter(timer.stage,end);
+  const auto* ns=timer.ns;
+  auto& ev=profileEvidence[profile];
+  if(skip)ev.skips.fetch_add(1,std::memory_order_relaxed);
+  ev.waitNs.fetch_add(ns[SkinPlanTiming::Wait],std::memory_order_relaxed);
+  ev.prepareNs.fetch_add(ns[SkinPlanTiming::Prepare],std::memory_order_relaxed);
+   ev.logicNs.fetch_add(ns[SkinPlanTiming::Logic],std::memory_order_relaxed);
+   if(ns[SkinPlanTiming::Logic]){
+    ev.logicSetupNs.fetch_add(timer.setup,std::memory_order_relaxed);
+    ev.logicEvalNs.fetch_add(timer.eval,std::memory_order_relaxed);
+    ev.logicFinalizeNs.fetch_add(timer.finalize,std::memory_order_relaxed);
+   }
+  ev.assembleNs.fetch_add(ns[SkinPlanTiming::Assemble],std::memory_order_relaxed);
+  ev.planNs.fetch_add(ns[0]+ns[1]+ns[2]+ns[3],std::memory_order_relaxed);
+  ev.planCalls.fetch_add(1,std::memory_order_release);
+ }
  std::deque<std::array<std::atomic<uint64_t>,unsigned(SkinPhase::Total)>> skinTimes;
  void noteSkinTime(unsigned profile,SkinPhase phase){
   if(profile>=skinTimes.size())return;
@@ -1796,7 +2404,7 @@ public:
  void publishRegistration(Registration next,const std::vector<uint32_t>& hashes){
   std::lock_guard<std::mutex> l(m);
   static_cast<Registration&>(*this)=std::move(next);
-  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
+  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();profileEvidence.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
   resizeProfileStats();
   replaceDrawHashes(hashes);
  }
@@ -1805,7 +2413,7 @@ public:
    renderDraws.emplace_back(0);renderedUi.emplace_back(0);renderedOriginalIni.emplace_back(false);
   }
   while(profileDraws.size()<skinMods.size()){
-   profileDraws.emplace_back(0);skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
+   profileDraws.emplace_back(0);profileEvidence.emplace_back();skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
    for(auto& time:skinTimes.back()){time.store(0,std::memory_order_relaxed);}
   }
  }
@@ -1824,6 +2432,10 @@ public:
     if(std::find(selected.begin(),selected.end(),renderMods[i])!=selected.end()){profiles->insert(unsigned(i));}
    }
   }
+  if(*std::atomic_load(&activeRenderMods)!=*profiles)++renderSelection;
+  const bool needed=std::any_of(profiles->begin(),profiles->end(),[&](unsigned i){return controlProfiles.count(i);});
+  if(!needed&&observeVertexInputs.load(std::memory_order_relaxed))++streamSession;
+  observeVertexInputs.store(needed,std::memory_order_release);
   std::atomic_store(&activeRenderMods,std::shared_ptr<const Profiles>(std::move(profiles)));
   renderLoadingFit.store(fit=="cover"?1:fit=="stretch"?2:0,std::memory_order_relaxed);
  }
@@ -1911,11 +2523,14 @@ public:
    dedicatedBuffers.insert_or_assign(memory,std::make_pair(handle,buffer->second.generation));
   }
  }
+ void allocatedCoherent(uint64_t memory){
+  std::lock_guard<std::mutex> lock(m);coherentAllocations.insert(memory);
+ }
  void freedMemory(uint64_t memory){
   std::lock_guard<std::mutex> lock(m);
   maps.erase(memory);
   mappedMemory.erase(memory);
-  dedicatedBuffers.erase(memory);
+  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
     (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;buffer.matches.clear();buffer.captured=false;
@@ -1932,7 +2547,7 @@ public:
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
-  if(b->second.bound){b->second.matches.clear();b->second.captured=false;}
+  if(b->second.bound){b->second.matches.clear();b->second.origins.clear();b->second.captured=false;}
   b->second.copiedIndex=false;b->second.indexMap=0;b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;b->second.writer=0;
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
@@ -1955,7 +2570,18 @@ public:
    const auto& r=regions[i];if(!r.size||r.dstOffset>d->second.size||r.size>d->second.size-r.dstOffset)continue;
    std::optional<uint32_t> hash;
    if(r.size<=maxBlob)hash=bufferResource(command,{ResourceKind::Vertex,src,r.srcOffset,r.size},true);
-   saveBufferWrite(command,{dst,d->second.generation,r.dstOffset,r.size,0,0,false,hash},d->second);
+   PendingWrite write{dst,d->second.generation,r.dstOffset,r.size,0,0,false,hash};
+   if(command&&observeVertexInputs.load(std::memory_order_relaxed)&&s!=buffers.end()&&
+      (s->second.usage&(0x20|0x80|transferDst))&&(d->second.usage&(0x80|0x1))){
+    const ResourceBinding source{ResourceKind::Vertex,src,r.srcOffset,r.size,s->second.generation};
+    write.streams=std::make_shared<const StreamSource>(StreamSource{source,{},streamSession.load(std::memory_order_relaxed)});
+   }
+   if(command&&(d->second.usage&0x10)&&observeUniforms.load(std::memory_order_relaxed)&&s!=buffers.end()&&
+      r.srcOffset<s->second.size&&r.size<=s->second.size-r.srcOffset){
+    write.uniformSource=std::make_shared<const ResourceBinding>(
+       ResourceBinding{ResourceKind::Constant,src,r.srcOffset,r.size,s->second.generation});
+   }
+   saveBufferWrite(command,write,d->second);
   }
   if(skinnedModel&&(d->second.usage&0x20)&&skinSize(d->second.size)){
    for(uint32_t i=0;i<count;i++){const auto& r=regions[i];d->second.skinCrc=0;if(r.dstOffset||r.size!=d->second.size||s==buffers.end()||!s->second.bound||r.srcOffset>s->second.size||r.size>s->second.size-r.srcOffset)continue;
@@ -2032,6 +2658,43 @@ public:
   if(command&&(!dst.matches.empty()||gpuEnabled())&&(indexType==0||indexType==1)&&drawBindings.size()<512)
    drawBindings.emplace(command,IndexBinding{buffer,dst.generation,offset,indexType==0?2u:4u});
  }
+ // A sampled descriptor may itself be an array element. Never treat an
+ // arbitrary image layer, mip, atlas rectangle, or another binding as ps-tN.
+ std::optional<ObservationIdentity> sampledObservation(uintptr_t command,const ResourceSlot& slot,const TextureAliases& aliases,
+                                                        const std::vector<ResourceMatch>& hits){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);
+  if(cmd==commands.end()||pendingOverflow.count(command)||slot.kind!=ResourceKind::Texture)return {};
+  const auto& graphics=cmd->second.graphics;
+  const auto ref=descriptorResource(graphics,slot);
+  if(!ref)return {};
+  const auto at=views.find(ref->handle);
+  if(at==views.end()||at->second.id!=ref->generation)return {};
+  const auto& v=at->second;
+  if(v.mip||v.layer||!v.texture2D)return {};
+  const auto image=images.find(v.image);
+  if(image==images.end())return {};
+  const auto& img=image->second;
+  if(img.generation!=v.generation||img.dimensions!=2||img.layers!=1||img.depth!=1||img.samples!=1)return {};
+  const auto hash=textureResource(command,ref->handle,ref->generation);
+  if(!hash)return {};
+  std::optional<uint32_t> pc;
+  // A full D3D resource descriptor hash and its raw CRC can both exist. A
+  // collision between two distinct filter rules is not a slot mapping.
+  for(const auto& hit:hits){
+   if(!(hit.slot==slot)||hit.raw.value_or(hit.hash)!=*hash)continue;
+   if(pc&&pc!=hit.hash)return {};
+   pc=hit.hash;
+  }
+  if(const auto alias=aliases.find(*hash);alias!=aliases.end()){
+   const auto& shape=alias->second;
+   if(img.format!=shape.format||img.width!=shape.width||img.height!=shape.height||img.mips!=shape.mips)return {};
+   if(pc&&pc!=shape.pc)return {};
+   pc=shape.pc;
+  }
+  const auto& set=graphics.sets.at(slot.set);
+  return ObservationIdentity{{slot,pc.value_or(*hash),*hash},v.image,v.generation,0,ref->handle,ref->generation,set.handle,set.generation};
+ }
  std::optional<ObservationIdentity> observationIdentity(uintptr_t command,const ResourceMatch& match){
   std::lock_guard<std::mutex> lock(m);
   ObservationIdentity result{match};
@@ -2043,7 +2706,7 @@ public:
    const auto cmd=commands.find(command);if(cmd==commands.end())return {};
    if(slot.kind==ResourceKind::Vertex){
     const auto& vb=cmd->second.vertices.at(slot.binding);
-    result.handle=vb.handle;result.generation=vb.generation;result.offset=vb.offset;
+    result.handle=vb.handle;result.generation=vb.generation;result.offset=vb.offset;result.size=vb.size;
    }else if(slot.kind==ResourceKind::Texture){
     const auto& graphics=cmd->second.graphics;
     const auto ref=descriptorResource(graphics,slot);if(!ref)return {};
@@ -2069,15 +2732,23 @@ public:
   const auto b=buffers.find(id.handle);
   if(b==buffers.end()||b->second.generation!=id.generation)return false;
   if(hit.slot.kind==ResourceKind::Vertex)
-   return bufferResource(0,{ResourceKind::Vertex,id.handle,id.offset},false,false)==hit.raw.value_or(hit.hash);
+   return bufferResource(0,{ResourceKind::Vertex,id.handle,id.offset,id.size,id.generation},false,false)==hit.raw.value_or(hit.hash);
   for(const auto& upload:b->second.matches)if(upload.observable&&(!id.upload||id.upload==upload.seq)){
    for(size_t i=0;i<upload.count;i++)if(upload.hashes[i].value==hit.hash)return true;
   }
   return false;
  }
- void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
+ void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
+  if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
+  drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
+  if(publicAudit.enabled&&primary!=secondary&&evidenceCommands.size()<512){
+   if(auto it=evidenceCommands.find(secondary);it!=evidenceCommands.end()){
+    auto& tickets=evidenceCommands[primary];
+    for(const auto& receipt:it->second)if(tickets.size()<64)tickets.push_back(receipt);
+   }
+  }
   if(pendingOverflow.count(secondary)){
    pendingOverflow.insert(primary);
    if(auto at=commands.find(primary);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
@@ -2090,13 +2761,62 @@ public:
   if(p==pending.end())return;
   // Inserting the primary can rehash pending. References remain valid.
   const auto& child=p->second;
+  if(!child.checks.empty()){
+   auto& dst=pending[primary];
+   const auto base=dst.ordered.size();
+   for(const auto& check:child.checks){
+    if(dst.checks.size()>=maxResourceWrites)break;
+    dst.checks.emplace_back(base+check.first,check.second);
+   }
+  }
   for(const auto& w:child.ordered)saveWrite(primary,w);
   for(const auto& [handle,img]:child.images){
    if(img.lost)recordImage(primary,handle,img.generation,nullptr);
    else for(const auto& op:img.ops)recordImage(primary,handle,img.generation,&op);
   }
  }
- void submitted(uintptr_t command){std::lock_guard<std::mutex> l(m);
+ // Called solely after validation of the native kernel, count, strides,
+ // matrix range and non-overlapping descriptors. No model replacement needed.
+ void skinOutput(uintptr_t command,const ResourceBinding& position,const ResourceBinding& blend,const ResourceBinding& output){
+  std::lock_guard<std::mutex> lock(m);
+  if(!currentStream(output))return;
+  PendingWrite write{output.handle,output.generation,output.offset,output.size,0,0,false,{}};
+  if(currentStream(position)&&currentStream(blend)&&position.size==output.size&&
+     position.size%40==0&&blend.size==position.size/40*32&&observeVertexInputs.load(std::memory_order_relaxed))
+   write.streams=std::make_shared<const StreamSource>(StreamSource{position,blend,streamSession.load(std::memory_order_relaxed)});
+  saveBufferWrite(command,write,buffers.at(output.handle));
+ }
+ // Draw recording snapshots bindings only. Producer selection must wait for
+ // actual queue order, including primary/secondary command buffer composition.
+ void recordVertexCheck(uintptr_t command,VertexObservation check,bool unknown=false){
+  std::lock_guard<std::mutex> lock(m);
+  auto found=commands.find(command);
+  if(found==commands.end()||pendingOverflow.count(command))return;
+  auto& vertices=found->second.vertices;
+  if(check.usesPosition)check.vertex=vertices[0];
+  if(check.auxiliaryStride)check.auxiliary=vertices[1];
+  if(auto i=drawBindings.find(command);check.draw.indexed&&i!=drawBindings.end())
+   check.index={ResourceKind::Index,i->second.buffer,i->second.offset,~0ull,i->second.generation};
+  if(check.direct.empty()&&check.draw.indices.empty()){
+   if(!unknown||!currentStream(check.vertex)||!(buffers.at(check.vertex.handle).usage&(0x20|transferDst)))return;
+  }
+  auto& journal=pending[command];
+  if(journal.checks.size()<maxResourceWrites)journal.checks.emplace_back(journal.ordered.size(),std::move(check));
+ }
+ void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
+  if(publicAudit.enabled){
+   const auto order=++evidenceSubmissions;
+   if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
+    const auto now=evidenceNow();
+    for(const auto& ticket:at->second){
+     if(ticket->submittedCount.fetch_add(1,std::memory_order_relaxed))continue;
+     ticket->queue=queue;ticket->submittedOrder=order;
+     for(const auto& weak:ticket->uniforms)if(auto sample=weak.lock())readEvidenceUniform(*sample);
+     ticket->uniforms.clear();
+     ticket->submitUs.store(now,std::memory_order_release);
+    }
+   }
+  }
   auto journal=pending.find(command);
   if(journal!=pending.end())for(const auto& [handle,updates]:journal->second.images){
    auto dest=images.find(handle);
@@ -2108,14 +2828,46 @@ public:
   }
   if(pendingOverflow.count(command)){
    ++graphicsEpoch;
-   for(auto& b:buffers){b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
+   for(auto& b:buffers){b.second.origins.clear();b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
    return;
   }
   const auto opaque=opaqueSkinWrites.find(command);
   if(opaque!=opaqueSkinWrites.end()){++skinWriteEpoch;}
   if(journal==pending.end())return;
   const auto& writes=journal->second.ordered;
-  for(size_t i=opaque==opaqueSkinWrites.end()?0:opaque->second;i<writes.size();++i)remember(writes[i]);
+  const auto& checks=journal->second.checks;
+  size_t cursor=0;
+  for(size_t i=opaque==opaqueSkinWrites.end()?0:opaque->second;i<=writes.size();++i){
+   if(accepted&&queue)while(cursor<checks.size()&&checks[cursor].first<=i){
+    const auto& entry=checks[cursor++];
+    if(entry.first!=i)continue;
+    auto observation=entry.second;
+    const auto& vb=observation.vertex;
+    if(currentStream(vb)){
+     for(const auto& v:buffers.at(vb.handle).origins){
+      if(v.epoch==skinWriteEpoch&&v.session==streamSession.load(std::memory_order_relaxed)&&v.queue==queue&&v.offset==vb.offset&&v.size<=vb.size){
+       observation.origin=v;break;
+      }
+     }
+    }
+    auto& aux=observation.auxiliary;
+    if(!currentStream(aux)||!observation.origin||uint64_t(observation.auxiliaryStride)*(observation.origin->size/40)>
+       std::min(aux.size,buffers.at(aux.handle).size-aux.offset))aux={};
+    if(!currentStream(observation.index))observation.draw.indices.clear();
+    else{
+     auto& ids=observation.draw.indices;
+     const auto& matches=buffers.at(observation.index.handle).matches;
+     ids.erase(std::remove_if(ids.begin(),ids.end(),[&](const auto& id){
+      return !id.observable||!id.upload||std::none_of(matches.begin(),matches.end(),[&](const auto& upload){
+       return upload.observable&&upload.seq==id.upload&&upload.dataHash==id.raw;
+      });
+     }),ids.end());
+    }
+    if(!observation.direct.empty()||!observation.draw.indices.empty()||
+       (observation.origin&&(observation.origin->raw[0]||observation.origin->raw[1])))accepted->push_back(std::move(observation));
+   }
+   if(i<writes.size())remember(writes[i],queue);
+  }
  }
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
               std::optional<uint32_t> fill={}){
@@ -2126,7 +2878,8 @@ public:
   if(!size||size>d->second.size-offset)return;
   std::optional<uint32_t> hash;if(data&&size<=65536)hash=crc32c(0,data,size_t(size));
   PendingWrite write{dst,d->second.generation,offset,size,0,0,false,hash};
-  if(command&&(data||fill)&&canReadShadow(dst,d->second)){
+  if(command&&(data||fill)&&(canReadShadow(dst,d->second)||
+     ((d->second.usage&0x10)&&observeUniforms.load(std::memory_order_relaxed)&&d->second.shadowEligible))){
    if(fill){write.word=fill;}
    else if(size==sizeof(uint32_t)){
     uint32_t word;std::memcpy(&word,data,sizeof(word));write.word=word;
@@ -2240,8 +2993,13 @@ public:
   if(inspectResources){++imageUploads;if(result.tiles)++imageTiles;else if(!result.hash){++imageUnknown;++imageMisses[miss];}}
   saveWrite(command,result);
  }
- void shaderCreated(uint64_t handle,const void* data,size_t size){std::lock_guard<std::mutex> l(m);shaders.erase(handle);
-  if(data&&size&&size<=maxBlob)shaders.emplace(handle,crc32c(0,data,size));}
+ std::optional<uint32_t> shaderCreated(uint64_t handle,const void* data,size_t size){
+  std::optional<uint32_t> digest;
+  if(data&&size&&size<=maxBlob)digest=crc32c(0,data,size);
+  std::lock_guard<std::mutex> l(m);
+  if(digest)shaders.insert_or_assign(handle,*digest);else shaders.erase(handle);
+  return digest;
+ }
  void shaderDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);shaders.erase(handle);}
  void pipelineCreated(uint64_t handle,uint64_t layout,const std::vector<std::pair<unsigned,uint64_t>>& stages){std::lock_guard<std::mutex> l(m);
   auto& pipeline=pipelines[handle];pipeline={layout,{},++resourceVersion};
@@ -2435,6 +3193,88 @@ public:
     draws.push_back({upload.seq,state.buffer,upload.offset,state.offset,first,uint32_t((begin-upload.offset)/state.width),count,instances,firstInstance,baseVertex,8*state.width,hash});
    }
    break;
+  }
+  // Only translate after a full, current LOD IB hit. Never expose the alias to unrelated resource rules.
+  SkinHit lodHit;bool lodConflict=false;
+  auto tryLod=[&](uint32_t hash,uint32_t relative,uint64_t total){
+   if(instances!=1||firstInstance||baseVertex||pendingOverflow.count(command))return;
+   for(const auto& l:worldLods){
+    if(!l.liveHashes.count(hash)||l.live.empty()||l.live.size()!=l.full.size()||
+       uint64_t(l.live.back().first)+l.live.back().second!=total)continue;
+    const auto it=std::find(l.live.begin(),l.live.end(),std::make_pair(relative,count));
+    if(it==l.live.end())continue;
+    const auto index=size_t(it-l.live.begin());
+    const auto start=l.full[index].first,n=l.full[index].second;
+    auto offer=[&](unsigned profile,unsigned slot,std::optional<uint32_t> original){
+     SkinHit candidate;accept(candidate,profile,slot,start,lodConflict,original);
+     if(!candidate)return;
+     if(lodHit&&(lodHit.profile!=candidate.profile||lodHit.slot!=slot||lodHit.first!=start||lodHit.count!=n||
+        lodHit.lod.vertices!=l.evidence.vertices||lodHit.lod.bones!=l.evidence.bones)){lodConflict=true;return;}
+     if(!lodHit||original){lodHit=candidate;lodHit.count=n;lodHit.lod=l.evidence;}
+    };
+    for(auto original:l.fullHashes){
+     if(!probes.count(original))continue;
+     auto rules=iniSkinRules.find(original);
+     if(rules!=iniSkinRules.end()){
+      for(auto& rule:rules->second){
+       if(rule.first<0?l.full.size()!=1:rule.first!=start)continue;
+       if(rule.count>=0&&rule.count!=n)continue;
+       offer(rule.profile,rule.slot,original);
+      }
+     }else if(auto route=skinRoutes.find(original);route!=skinRoutes.end()&&route->second.ranges==l.full){
+      offer(route->second.profile,unsigned(index),{});
+     }
+    }
+   }
+  };
+  // A world mesh can occupy an interior range of a persistent mapped IB. Only retry
+  // unclaimed draws, preserving the original route and all downstream input checks.
+  if(skin&&!*skin&&!iniChecked&&!compatibility&&!conflict&&hotReload&&allSkins&&(!iniSkinRules.empty()||!worldLods.empty())){
+   if(!worldLods.empty())for(const auto& u:buffer->second.matches){
+    if((!buffer->second.copiedIndex&&host(buffer->second,u.offset,u.bytes))||!u.observable||u.bytes%state.width||begin<u.offset||begin+bytes>u.offset+u.bytes||(begin-u.offset)%state.width)continue;
+    for(size_t i=0;i<u.count;i++)if(u.hashes[i].widths&(state.width==2?1:2))
+     tryLod(u.hashes[i].value,uint32_t((begin-u.offset)/state.width),u.bytes/state.width);
+   }
+   auto ranges=worldRanges.find(count);
+   if(ranges!=worldRanges.end())for(auto [relative,total]:ranges->second){
+    const uint64_t prefix=uint64_t(relative)*state.width,span=uint64_t(total)*state.width;
+    if(prefix>begin||prefix+bytes>span||span>(2u<<20))continue;
+    const auto start=begin-prefix;
+    auto& ib=buffer->second;
+    if(span>ib.size-start)continue;
+    const auto* data=ib.copiedIndex||pendingOverflow.count(command)?nullptr:host(ib,start,span);
+    const bool report=worldReports.size()<64&&worldReports.emplace(count,relative).second;
+    std::string message;
+    if(report)message="count="+std::to_string(count)+" first="+std::to_string(first)+" relative="+std::to_string(relative)+
+      " total="+std::to_string(total)+" offset="+std::to_string(start)+" buffer="+std::to_string(ib.size)+
+      " width="+std::to_string(state.width)+" base="+std::to_string(baseVertex)+" mapped="+std::to_string(data!=nullptr);
+    if(data&&!baseVertex&&count%3==0){
+     const auto key=std::make_tuple(ib.generation,start,span);
+     if(worldSamples.size()>=16&&!worldSamples.count(key))worldSamples.erase(worldSamples.begin());
+     auto& sample=worldSamples[key];
+     if(sample.bytes.size()!=span||std::memcmp(sample.bytes.data(),data,span)){
+      sample.bytes.assign(data,data+span);sample.hashes=ibHashes(sample.bytes.data(),size_t(span));
+     }
+     for(const auto& h:sample.hashes){
+      const unsigned form=h.variant>>2;
+      if(form&&form!=(state.width==2?1u:2u))continue;
+      if(report)message+=" "+std::to_string(h.value);
+      tryLod(h.value,relative,total);
+      auto rules=iniSkinRules.find(h.value);
+      if(rules==iniSkinRules.end()||!probes.count(h.value))continue;
+      for(const auto& rule:rules->second){
+       if(rule.first>=0?relative!=rule.first:(relative||count!=total))continue;
+       if(rule.count>=0&&count!=rule.count)continue;
+       accept(*skin,rule.profile,rule.slot,relative,conflict,h.value);
+      }
+     }
+    }
+    if(report&&textureEvents.size()<4096)textureEvents.emplace_back("vulkan-world-ib",message+" candidate="+std::to_string(bool(*skin)));
+   }
+  }
+  if(skin&&!*skin&&lodHit&&!conflict){
+   if(lodConflict)conflict=true;
+   else *skin=lodHit;
   }
   if(skin){
    if(conflict){*skin={};noteSkinMiss(SkinMiss::Ambiguous);}

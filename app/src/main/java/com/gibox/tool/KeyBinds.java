@@ -666,15 +666,38 @@ public final class KeyBinds {
             out = fromManifest(manifest);
         }
         if (out == null) out = new KeySet();
-        if (manifest != null && !manifest.keys.isEmpty()) {
-            Map<String, ModelManifest.Key> bySec = new HashMap<>();
-            for (ModelManifest.Key mk : manifest.keys) bySec.put(mk.file + ":" + lower(mk.section), mk);
-            for (Entry e : out.entries) {
-                ModelManifest.Key mk = bySec.get(e.stateKey());
-                if (mk != null) { e.hasLogicKey = true; e.section = mk.section; }
-            }
-        }
+        if (manifest != null && !manifest.keys.isEmpty()) linkRuntimeKeys(out, manifest);
         return out;
+    }
+
+    // Source traversal and compiled include order can differ. Repair old caches on read.
+    static void linkRuntimeKeys(KeySet out, ModelManifest manifest) {
+        Map<String, ModelManifest.Key> exact = new HashMap<>(), unique = new HashMap<>();
+        Set<String> repeated = new HashSet<>(), seen = new HashSet<>();
+        for (ModelManifest.Key mk : manifest.keys) {
+            String section = lower(mk.section);
+            exact.put(mk.file + ":" + section, mk);
+            if (unique.put(section, mk) != null) repeated.add(section);
+        }
+        for (Entry e : out.entries) if (!seen.add(lower(e.section))) repeated.add(lower(e.section));
+        for (Entry e : out.entries) {
+            ModelManifest.Key mk = exact.get(e.stateKey());
+            String section = lower(e.section);
+            if (mk == null && !repeated.contains(section)) {
+                ModelManifest.Key candidate = unique.get(section);
+                if (candidate != null && e.type.equals(candidate.type)) {
+                    for (String raw : candidate.binds) {
+                        KeyChord chord = KeyChord.parse(raw);
+                        if (chord != null && e.binds.stream().anyMatch(c -> c.key.equals(chord.key)
+                                && c.reqMods == chord.reqMods && c.forbidMods == chord.forbidMods)) {
+                            mk = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (mk != null) { e.file = mk.file; e.section = mk.section; e.hasLogicKey = true; }
+        }
     }
 
     private static KeySet fromManifest(ModelManifest m) {

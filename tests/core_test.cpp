@@ -441,7 +441,28 @@ int main(int argc,char**argv){
   verify(abi::cameraFadeCheck);for(const auto& c:abi::loadingChecks)verify(c);for(const auto& c:abi::synthesisChecks)verify(c);
   assert(abi::synthesisHud==0x238&&cnLoading!=abi::loadingChecks[0].hex);
   assert(!abi::select("unknown-build")&&abi::synthesisHud==0x238&&abi::at(abi::loadingStart)<abi::notFound);
+  for(bool global:{false,true}){
+   const char* id=global?"fb64838841d8e283d2746dda269ef9269838a17f":"4747e8f0e2caf1134bc77e435e18a0580ca09b51";
+   assert(abi::select(id)&&std::string(abi::buildId)==id&&!*abi::pendingRequired);
+   assert(abi::at(abi::tick)==(global?0x939cc10:0x8c6bb04));
+   assert(abi::at(abi::manager)==(global?0x15d04f28:0x15cce5e8));
+   assert(abi::managerSlot==(global?0x93e0:0x9200)&&abi::entityVisual==(global?0x30:0x2f0));
+   assert(abi::meshData==0x70&&abi::visualRenderers==0x68);
+   assert(abi::managerLists.size()==12&&abi::managerIds.size()==5&&abi::entityIds.size()==12);
+   assert(abi::at(abi::getMesh)==(global?0x94edaec:0x8dba1a8));
+   assert(abi::at(abi::uiTextSet)==(global?0x9e2bb40:0xfb53dd0));
+   assert(abi::at(abi::cameraFadeSet)==(global?0x86f084c:0xbdbe264));
+   assert(abi::synthesisHud==(global?0x340:0x368));
+   assert(std::string(abi::synthesisChecks[0].hex)==(global?"fe4fbfa928fd0290087978391f050071":"fe4fbfa9482003f0085963391f050071"));
+   assert(std::string(abi::synthesisChecks[2].hex)=="ffc307d1fd7b19a9fc6f1aa9fa671ba9");
+   for(auto [key,rva]:abi::table())assert(abi::found(rva)&&!(rva&3)&&abi::at(abi::Offset(key))==rva);
+   assert(!abi::select("unknown-build")&&std::string(abi::buildId)==id);
+   // A missing legacy entry must neither inherit the previous signature nor be callable.
+   assert(!abi::loadingChecks[0].hex&&!abi::found(abi::at(abi::loadingStart)));
+   rejects([]{Engine(0).call<void>(abi::loadingStart);});
+  }
   assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
+  assert(abi::meshData==0x48&&std::string(abi::synthesisChecks[2].hex)=="ff4305d1fd7b0fa9fc6f10a9fa6711a9");
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);
   assert(abi::at(abi::filterMesh)==uintptr_t(abi::filterMesh)&&std::string(abi::loadingChecks[0].hex)==cnLoading);}
 

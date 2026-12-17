@@ -6,6 +6,51 @@
 #include <iostream>
 using namespace ms::vkcap;
 int main(){
+ {
+  Tracker t;t.enabled=t.hotReload=t.observeVertexInputs=true;
+  for(unsigned i=1;i<=4;i++){t.created(i,512,0xa3);t.bound(i,i+10,0);}
+  const auto pos=*t.skinBufferView(1,16,120,32),blend=*t.skinBufferView(2,32,96,32);
+  const auto out=*t.skinBufferView(3,64,120,32),other=*t.skinBufferView(3,256,120,32);
+  std::array<uint8_t,120> positions{1};
+  std::array<uint8_t,96> weights{2};
+  const auto record=[&](unsigned cb,unsigned buffer,unsigned offset,unsigned size=120){
+   t.bindVertex(cb,0,buffer,offset,size);
+   VertexObservation check{};check.draw={false,3,1,0,0,0};
+   t.recordVertexCheck(cb,check,true);
+  };
+  const auto submit=[&](unsigned cb,unsigned q=5){
+   std::vector<VertexObservation> result;t.submitted(cb,q,&result);return result;
+  };
+  record(20,3,64);
+  t.updated(10,1,16,120,positions.data());t.updated(10,2,32,96,weights.data());
+  t.skinOutput(10,pos,blend,out);t.skinOutput(10,pos,blend,other);
+  assert(submit(20).empty()); // Recorded producer alone is not enough.
+  submit(10);assert(submit(20,6).empty());
+  auto observed=submit(20);assert(observed.size()==1&&observed.front().origin);
+  const auto hashes=observed.front().origin->raw;
+  assert(hashes[0]==crc32c(0,positions.data(),120)&&hashes[1]==crc32c(0,weights.data(),96));
+  record(21,3,64,119);record(21,3,68);assert(submit(21).empty());
+  const Copy full{64,32,120},part{64,256,116};
+  t.copied(3,4,&full,1,22);t.copied(3,4,&part,1,22);
+  record(22,4,32);record(22,4,256);t.executeCommands(23,22);
+  observed=submit(23);assert(observed.size()==1&&observed[0].origin->raw==hashes);
+  record(24,3,64);t.updated(24,3,100,4,nullptr);record(24,3,64);record(24,3,256);
+  observed=submit(24);assert(observed.size()==2&&observed.back().origin->offset==256);
+  assert(submit(20).empty());
+  t.created(5,512,0x22);t.bound(5,13,0);t.updated(25,5,256,4,nullptr);
+  record(25,3,256);assert(submit(25).empty());
+  t.skinOutput(26,pos,blend,out);record(26,3,64);t.beginCommands(26);
+  assert(submit(26).empty()&&submit(20).empty());
+  t.destroyed(3);t.created(3,512,0xa3);t.bound(3,13,0);
+  t.skinOutput(27,pos,blend,*t.skinBufferView(3,64,120,32));
+  record(27,3,64);assert(submit(27).size()==1&&submit(20).empty());
+ }
+ {
+  std::array<unsigned,160> saved{};
+  for(unsigned i=0;i<1152;++i)saved.at(PublicAudit::windowSlot(i))=i;
+  for(unsigned i=1152-135;i<1152;++i)assert(saved.at(PublicAudit::windowSlot(i))==i);
+  for(unsigned i=576+17;i<1152;i+=18)assert(saved.at(PublicAudit::windowSlot(i))==i);
+ }
  {Tracker capture;capture.enabled=true;capture.hotReload=true;capture.allSkins=true;capture.skinnedModel=true;
   std::array<uint8_t,64> bytes{};
   capture.created(1,128,33);capture.bound(1,11,128);
@@ -97,6 +142,32 @@ int main(){
   for(const auto& hit:hits)assert(hit.slot==tex&&hit.raw.value_or(hit.hash)==hash);
   track.submitted(11);track.beginCommands(10);bind(10);
   assert(track.boundResource(10,tex)==hash);
+  {
+   // Same atlas, different sprite, nonzero binding and attribute offsets.
+   const auto sprite=track.sampledObservation(10,tex,{},{});
+   assert(sprite);
+   const AtlasRegion region{{pc,37,4,4,1},{{0,0,2,2},{2,2,2,2}}};
+   float vb[]={0,0,0,0,0, .1f,.1f,0, .4f,.1f,0, .1f,.4f};
+   uint16_t ib[]={0,7,0,1,2};
+   track.created(91,sizeof vb,0x80);track.bound(91,92,0);track.allocatedCoherent(92);
+   track.mapped(92,0,sizeof vb,vb);track.bindVertex(10,2,91,4);
+   track.created(93,sizeof ib,0x40);track.bound(93,94,0);track.allocatedCoherent(94);
+   track.mapped(94,0,sizeof ib,ib);track.indexBound(93,2,10,0);
+   RenderDraw d{true,3,1,1,0,1};
+   const auto mesh=track.observeAtlas(10,d,{2,4,12});
+   assert(mesh);
+   const auto check=[&]{return !track.atlasMismatch(10,*sprite,*mesh,region);};
+   assert(check());
+   vb[5]=vb[6]=.8f;assert(!check()); // triangle straddles two valid sprites
+   vb[5]=.1f;vb[6]=NAN;assert(!check());
+   vb[6]=.4f;assert(!check());vb[6]=.1f;
+   ib[3]=3;assert(!check());ib[3]=1;assert(check());
+   track.unmapped(92);assert(!check());track.mapped(92,0,sizeof vb,vb);assert(check());
+   track.created(95,4,0x80);track.bound(95,92,24);assert(!check());
+   track.destroyed(95);assert(check());
+   track.destroyed(91);track.created(91,sizeof vb,0x80);track.bound(91,92,0);assert(!check());
+   track.destroyed(91);track.destroyed(93);track.unmapped(92);track.unmapped(94);
+  }
   track.copiedImage(10,1,3,left);assert(!track.boundResource(10,tex));
   track.copiedImage(10,1,3,right);assert(track.boundResource(10,tex)==hash);
   track.imageChanged(10,3,0,1,0,1);assert(!track.boundResource(10,tex));
@@ -311,6 +382,39 @@ int main(){
   probe.setSkinReplacement(true,true,{"First","Second"});
   SkinHit conflict;probe.drawIndexed(1,3,1,0,0,0,&conflict);assert(!conflict);
  }
+ {Tracker probe;probe.hotReload=true;probe.allSkins=true;probe.probeOnly=true;
+  std::array<uint16_t,24> packed{};
+  std::memcpy(packed.data()+3,idx,12);std::memcpy(packed.data()+12,idx,12);
+  probe.skinMods={"Mesh"};probe.iniSkinRules[hs[1].value].push_back({0,1,3,3});
+  probe.setDrawHashes({hs[1].value});probe.setSkinReplacement(true,true,{"Mesh"});
+  probe.created(1,sizeof packed,0x40);probe.bound(1,1,0);probe.mapped(1,0,sizeof packed,packed.data());
+  probe.indexBound(1,0,1,0);
+  auto hit=[&](unsigned start,int base=0){SkinHit h;probe.drawIndexed(1,3,1,start,base,0,&h);return bool(h);};
+  assert(!hit(6));
+  probe.setWorldRanges({{3,{{0,6},{3,6}}}});
+  assert(hit(6)&&hit(15)&&!hit(3)&&!hit(6,1));
+  packed[3]^=1;
+  assert(!hit(6)&&hit(15));
+  packed[3]^=1;
+  assert(hit(6));
+  probe.setWorldRanges({});assert(!hit(6));
+  // A LOD hash identifies real bytes, the INI must still match the unscaled full-detail range.
+  constexpr uint32_t original=0xa1b2c3d4;
+  probe.iniSkinRules.clear();probe.iniSkinRules[original].push_back({0,1,9,6});
+  probe.setDrawHashes({original});
+  LodRoute route{{4,3,8,3},{{0,3},{3,3}},{{0,9},{9,6}},{hs[1].value},{original}};
+  probe.setWorldRanges({{3,{{0,6},{3,6}}}},{route});
+  SkinHit recovered;probe.drawIndexed(1,3,1,6,0,0,&recovered);
+  assert(recovered&&recovered.iniHash==original&&recovered.first==9&&recovered.count==6&&recovered.slot==1);
+  assert(recovered.lod.vertices==4&&recovered.lod.bones==3&&recovered.lod.epoch==probe.lodEpoch);
+  assert(!hit(3)&&!hit(6,1));
+  packed[3]^=1;assert(!hit(6)&&hit(15));packed[3]^=1;
+  probe.iniSkinRules[original][0].count=3;assert(!hit(6));
+  probe.iniSkinRules[original][0].count=6;
+  probe.iniSkinRules[original].push_back({0,0,9,6});assert(!hit(6));
+  probe.iniSkinRules[original].pop_back();assert(hit(6));
+  probe.setWorldRanges({{3,{{0,6},{3,6}}}});assert(!hit(6)&&recovered.lod.epoch!=probe.lodEpoch);
+ }
  {Tracker probe;probe.allForms=false;probe.probeOnly=true;probe.allSkins=true;
   const auto pc32=hs[5].value,pc16=hs[1].value;
   probe.skinRoutes[pc32]={pc32,6,0,{{0,3},{3,3}},true};
@@ -455,6 +559,96 @@ int main(){
   mapped.beginCommands(1);
   assert(mapped.skinInput(1,1,40,true,40).hash!=tail.hash);
  }
+ {Tracker audit;audit.hotReload=true;audit.publicAudit.enabled=true;audit.inspectShaders=true;
+  uint32_t data[]={0,1,2,3};
+  audit.created(31,sizeof data,0x10);audit.bound(31,32,0);
+  audit.allocatedCoherent(32);audit.mapped(32,0,sizeof data,data);
+  audit.descriptorLayout(33,{},{{0,1}});audit.descriptorAllocated(34,35,33);
+  audit.pipelineCreated(36,37,{});
+  const uint64_t set=34;
+  auto capture=[&](uintptr_t cmd){
+   audit.publicWindow(cmd);
+   audit.descriptorWrite(set,0,0,{ResourceKind::Constant,31,0,8});
+   audit.bindPipeline(cmd,false,36);audit.bindDescriptors(cmd,false,37,0,&set,1,nullptr,0);
+   EvidenceCall call{};call.command=cmd;call.pipeline=36;
+   assert(audit.captureEvidence(call,false)&&call.bindings.size()==1);
+   auto item=call.bindings.front().uniform;
+   assert(item&&std::string_view(item->source)=="unsubmitted");return item;
+  };
+  auto changed=capture(40);
+  audit.descriptorWrite(set,0,0,{ResourceKind::Constant,31,8,8});audit.submitted(40);
+  assert(std::string_view(changed->source)=="binding-changed");
+  auto missing=capture(41);audit.unmapped(32);audit.submitted(41);
+  assert(std::string_view(missing->source)=="unmapped");
+  auto recycled=capture(42);audit.destroyed(31);audit.created(31,sizeof data,0x10);
+  audit.bound(31,32,0);audit.mapped(32,0,sizeof data,data);audit.submitted(42);
+  assert(std::string_view(recycled->source)=="binding-changed");
+  // A saturated scene must not lose consecutive bars sharing an atlas,
+  // pipeline and descriptors, even if only the dynamic UBO offset changes.
+  audit.publicWindow(43);
+  audit.descriptorLayout(38,{{0,0}},{{0,1}});audit.descriptorAllocated(39,35,38);
+  audit.descriptorWrite(39,0,0,{ResourceKind::Constant,31,0,8});
+  const uint64_t bars=39;
+  audit.bindPipeline(43,false,36);
+  EvidenceCall bar{};bar.command=43;bar.pipeline=36;
+  audit.created(48,1024,0x10);audit.bound(48,49,0);
+  audit.descriptorWrite(set,0,0,{ResourceKind::Constant,48,0,1024});
+  auto saturate=[&](uintptr_t cmd,bool fill){
+   audit.bindPipeline(cmd,false,36);audit.bindDescriptors(cmd,false,37,0,&set,1,nullptr,0);
+   EvidenceCall scene{};scene.command=cmd;scene.pipeline=36;
+   for(unsigned i=0;i<16;++i){
+    scene.arguments[2]=i;
+    assert(audit.captureEvidence(scene,false,nullptr,fill)&&scene.bindings.front().uniform);
+   }
+  };
+  saturate(45,false);
+  std::vector<std::shared_ptr<EvidenceUniform>> values;
+  for(unsigned i=0;i<40;++i){
+   const uint32_t offset=(i/2)%2*8;
+   audit.bindDescriptors(43,false,37,0,&bars,1,&offset,1);
+   assert(audit.captureEvidence(bar,false,nullptr,true)&&bar.windowCall==i+17);
+   assert(bar.bindings.size()==1&&bar.bindings.front().uniform);
+   values.push_back(bar.bindings.front().uniform);
+  }
+  assert(!audit.captureEvidence(bar,false,nullptr,true));
+  // A water-mode load must survive ordinary uniform saturation. A short
+  // descriptor cannot supply the field. Dynamic offsets count exactly once.
+  EvidenceField mode{{ResourceKind::Constant,0,0},8};
+  assert(!audit.captureEvidence(bar,false,nullptr,false,&mode)&&!bar.waterMode);
+  mode.byte=4;
+  assert(audit.captureEvidence(bar,false,nullptr,false,&mode)&&bar.waterMode);
+  assert(bar.bindings.size()==1&&bar.bindings.front().uniform);
+  const auto field=bar.bindings.front().uniform;
+  assert(!audit.captureEvidence(bar,false,nullptr,false,&mode)&&!bar.waterMode);
+  audit.submitted(43);
+  assert(std::string_view(field->source)=="coherent-submit"&&field->words.at(1)==data[3]);
+  for(unsigned i=0;i<values.size();++i){
+   assert(std::string_view(values[i]->source)=="coherent-submit");
+   assert(values[i]->words[0]==data[(i/2)%2*2]);
+  }
+  audit.publicWindow(44);
+  saturate(46,true);
+  audit.bindPipeline(44,false,36);
+  const uint32_t zero=0;
+  audit.bindDescriptors(44,false,37,0,&bars,1,&zero,1);
+  bar.command=44;
+  assert(audit.captureEvidence(bar,false,nullptr,true)&&!bar.bindings.front().uniform);
+  assert(audit.captureEvidence(bar,false)&&bar.bindings.front().uniform);
+  // A large scene UBO should contribute only the verified scalar, read on
+  // submission at the declared offset, even outside the normal prefix.
+  std::array<uint32_t,512> scene{};
+  audit.created(50,sizeof scene,0x10);audit.bound(50,51,0);
+  audit.allocatedCoherent(51);audit.mapped(51,0,sizeof scene,scene.data());
+  audit.descriptorWrite(bars,0,0,{ResourceKind::Constant,50,0,sizeof scene});
+  audit.publicWindow(45);
+  mode.byte=1300;
+  assert(audit.captureEvidence(bar,false,nullptr,false,&mode)&&bar.waterMode);
+  const auto scalar=bar.bindings.front().uniform;
+  assert(scalar&&scalar->id.relative==mode.byte&&scalar->words.size()==1);
+  scene[325]=0x3f800000u;
+  audit.submitted(44);
+  assert(std::string_view(scalar->source)=="coherent-submit"&&scalar->words[0]==scene[325]);
+ }
  {Tracker recorded;recorded.hotReload=true;
   constexpr uint64_t buffer=51,memory=61,source=52;
   constexpr uintptr_t first=70,second=71;
@@ -462,7 +656,7 @@ int main(){
   recorded.allocatedDedicatedBuffer(memory,buffer);
   recorded.bound(buffer,memory,0);
   recorded.pipelineCreated(81,82,{});
-  recorded.descriptorLayout(83,{{0,0}},{{0,1}});
+  recorded.descriptorLayout(83,{{0,0}},{{0,1},{1,1}});
   recorded.descriptorAllocated(84,85,83);
   recorded.descriptorWrite(84,0,0,{ResourceKind::Constant,buffer,4,12});
   const uint64_t sets[]{84};
@@ -475,6 +669,7 @@ int main(){
   recorded.updated(first,buffer,4,sizeof(input),input.data());
   input.fill(9);
   assert(!recorded.startEvidence("disabled"));
+  assert(!recorded.publicAudit.enabled&&recorded.publicAudit.panelText().empty());
   recorded.inspectShaders=true;
   assert(recorded.startEvidence("before_health_change")&&!recorded.startEvidence("before_health_change"));
   EvidenceCall observation{};
@@ -484,6 +679,89 @@ int main(){
   assert(observation.bindings[0].resource.offset==8&&observation.bindings[0].words.size()==3);
   assert(observation.bindings[0].words[0]==0x40000000u&&observation.bindings[0].words[2]==0x40800000u);
   assert(recorded.recordedBufferValue(first,*view,0)==2.f&&recorded.recordedBufferValue(first,*view,8)==4.f);
+  {
+   auto& audit=recorded.publicAudit;
+   audit.enabled=true;audit.panel=true;
+   recorded.publicWindow(0);
+   EvidenceCall firstDraw{},otherDraw{};
+   firstDraw.command=first;firstDraw.pipeline=81;
+   assert(recorded.captureEvidence(firstDraw,false)&&firstDraw.recording->submitUs.load()==0);
+   assert(!recorded.captureEvidence(firstDraw,false));
+   const auto& captured=firstDraw.bindings.at(0);
+   assert(captured.set==84&&captured.setGeneration&&captured.dynamic==4&&captured.resource.offset==8);
+   const uint32_t newDynamic=0;
+   recorded.bindDescriptors(first,false,82,0,sets,1,&newDynamic,1);
+   otherDraw.command=first;otherDraw.pipeline=81;
+   assert(recorded.captureEvidence(otherDraw,false)&&otherDraw.bindings[0].resource.offset==4);
+   assert(otherDraw.recording==firstDraw.recording&&otherDraw.window->label=="public-0");
+   recorded.bindDescriptors(first,false,82,0,sets,1,&dynamic,1);
+   recorded.executeCommands(98,first);
+   recorded.submitted(98,901);
+   assert(firstDraw.recording->submitUs.load()>=firstDraw.atUs);
+   assert(firstDraw.recording->queue==901&&firstDraw.recording->submittedCount.load()==1);
+   assert(firstDraw.windowCall==1&&otherDraw.windowCall==3);
+   const auto order=firstDraw.recording->submittedOrder;
+   recorded.submitted(98,902);
+   assert(firstDraw.recording->submittedCount.load()==2&&firstDraw.recording->queue==901&&
+          firstDraw.recording->submittedOrder==order);
+   // Same descriptors, new content: the next unsaturated window must sample it.
+   recorded.publicWindow(1);
+   EvidenceCall again{};again.command=first;again.pipeline=81;
+   assert(recorded.captureEvidence(again,false));
+   // Early passes fill the window. The following window must reach late HUD draws.
+   recorded.publicWindow(2);
+   EvidenceCall busy{};busy.command=first;
+   for(unsigned i=0;i<48;++i){
+    busy.pipeline=90+i/16;busy.arguments[2]=i%16;
+    assert(recorded.captureEvidence(busy,false));
+   }
+   busy.pipeline=120;assert(!recorded.captureEvidence(busy,false));
+   assert(recorded.captureEvidence(busy,false,nullptr,true));
+   assert(recorded.captureEvidence(busy,false,nullptr,true));
+   // Late HUD: distinct views in one shader must still have a chance to
+   // appear after a saturated scene. Keep the extra work bounded per window.
+   const ResourceSlot icon{ResourceKind::Texture,0,1};
+   recorded.imageCreated(301,1,1,1,1,1,1,4);
+   busy.pipeline=81;
+   for(unsigned i=0;i<33;++i){
+    recorded.imageView(302,301,0,0);
+    recorded.descriptorWrite(84,1,0,{ResourceKind::Texture,302});
+    assert(recorded.captureEvidence(busy,false,&icon)==(i<32));
+    assert(!recorded.captureEvidence(busy,false,&icon));
+   }
+   recorded.publicWindow(3);
+   assert(recorded.captureEvidence(busy,false,&icon));
+   recorded.descriptorWrite(84,1,0,{ResourceKind::Texture,0});
+   recorded.viewDestroyed(302);recorded.imageDestroyed(301);
+   busy.pipeline=90;assert(!recorded.captureEvidence(busy,false));
+   busy.pipeline=120;assert(recorded.captureEvidence(busy,false));
+   recorded.publicWindow(4);
+   busy.pipeline=90;assert(recorded.captureEvidence(busy,false));
+   recorded.beginCommands(98);
+   recorded.publicWindow(8);
+   recorded.bindPipeline(98,false,81);
+   EvidenceCall stale{};stale.command=98;stale.pipeline=81;
+   assert(recorded.captureEvidence(stale,false));
+   recorded.beginCommands(98);recorded.submitted(98);
+   assert(stale.recording->submitUs.load()==0);
+   PublicAudit::State state;state.active=true;
+   audit.update(state);
+   assert(audit.panelText().find("underwater:?")!=std::string::npos&&audit.panelText().find("health:?")!=std::string::npos);
+   auto firstSnapshot=audit.snapshot(0);
+   audit.update(state);
+   assert(!audit.snapshot(firstSnapshot.serial).serial);
+   state.tracking=6;state.health=1;state.states[1]=1;state.hp=.25f;state.sampleMs=100;state.request=1;
+   audit.sampled(true,"accepted",1);audit.offset(.1f,0,"outline","",0x12);audit.update(state);
+   auto panel=audit.panelText();
+   assert(panel.find("swimming:1")!=std::string::npos&&panel.find("0.250000")!=std::string::npos);
+   assert(panel.find("VS ready: outline")!=std::string::npos);
+   audit.update({});
+   assert(audit.panelText()=="Public libraries inactive");
+   for(unsigned i=0;i<520;++i)audit.event("bounded",std::to_string(i));
+   const auto trace=audit.snapshot(0);
+   assert(trace.entries.size()==PublicAudit::capacity&&trace.dropped>=8&&trace.entries.back().detail=="519");
+   audit.enabled=false;audit.panel=false;
+  }
   assert(recorded.recordedBufferValue(first,*view,12)==0.f);
   const float fill=7.f;
   uint32_t word;std::memcpy(&word,&fill,sizeof(word));
@@ -532,6 +810,10 @@ int main(){
   tracker.unmapped(101);tracker.mapped(101,0,input.size(),input.data());
   assert(tracker.boundResource(12,{ResourceKind::Vertex,0,1})==changed);
   assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==4);
+  auto full=tracker.vertexHashes<8>(12,false),skin=tracker.vertexHashes<8>(12,true);
+  assert(full[0]==expected&&full[1]==changed&&!full[7]&&!skin[0]&&skin[1]==changed&&!skin[2]);
+  input.back()=44;
+  assert(tracker.vertexHashes<8>(12,true)[1]==crc32c(0,input.data()+bytes,bytes));
   tracker.destroyed(100);tracker.freedMemory(101);
   std::cout<<"Vulkan mapped resource CRC: PASS (6480 identical reads, two CRCs, byte change and remap revalidated)\n";
  }

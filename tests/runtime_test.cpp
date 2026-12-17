@@ -2,11 +2,14 @@
 #include "runtime.hpp"
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
+#include "material_diag.hpp"
 #include "texture_diag.hpp"
 #include "json.hpp"
 #include "model_fixture.hpp"
 #include <array>
 #include <cassert>
+#include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <iostream>
 #include <sys/mman.h>
@@ -57,8 +60,9 @@ struct Fake {
  // A model GameObject as the game hands it over: inactive, renderers already set up.
  Ptr gameObjectOf(std::vector<Ptr> renderers){Ptr g=object("gameobject","Avatar_Girl_Catalyst_Citlali_Manekin");for(Ptr r:renderers)goOfRenderer[r]=g;goChildren[g]=renderers;return g;}
  void world(Ptr r){store<Ptr>(owner+0x68,r?array(8,1,&r):array(8,0));}
- Fake(){void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(abi::managerSlot+0x10);manager=alloc(0x300);store<Ptr>(base+abi::manager,root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+kCurrent,7);
-  Ptr entity=alloc(0x500),list=alloc(0x20);store<Ptr>(manager+kList,list);store<Ptr>(list+0x10,array(8,1,&entity));store<uint32_t>(list+0x18,1);store<uint32_t>(entity+kRuntime,7);store<uint32_t>(entity+kConfig,10000107);owner=alloc(0x70);store<Ptr>(entity+abi::entityVisual,owner);
+ Fake(unsigned listOffset=kList,unsigned currentOffset=kCurrent,unsigned runtimeOffset=kRuntime,unsigned configOffset=kConfig){
+  void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(abi::managerSlot+0x10);manager=alloc(0x300);store<Ptr>(base+abi::at(abi::manager),root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+currentOffset,7);
+  Ptr entity=alloc(0x520),list=alloc(0x20);store<Ptr>(manager+listOffset,list);store<Ptr>(list+0x10,array(8,1,&entity));store<uint32_t>(list+0x18,1);store<uint32_t>(entity+runtimeOffset,7);store<uint32_t>(entity+configOffset,10000107);owner=alloc(0x70);store<Ptr>(entity+abi::entityVisual,owner);
   klass=kindClass("renderer");Ptr scenes=object("transform","Scene");skeletonRoot=object("transform","Avatar_Girl_Catalyst_Citlali");obj[skeletonRoot].parent=scenes;kavehRoot=object("transform","Avatar_Boy_Sword_Kaveh");obj[kavehRoot].parent=scenes;}
  ~Fake(){for(void* p:allocated)std::free(p);munmap(reinterpret_cast<void*>(base),0x16000000);}
 }*f=nullptr;
@@ -146,10 +150,35 @@ Ptr resolve(abi::Offset o){switch(o){
  default:throw std::runtime_error("Unexpected fake engine call: "+std::to_string(o));}}
 }
 int main(){
- Fake fake;f=&fake;
  std::string temp=(std::filesystem::temp_directory_path()/"gibox-observe-XXXXXX").string();
  assert(mkdtemp(temp.data()));
  const std::string root=temp,pkg="com.miHoYo.Yuanshen";
+ // One possible ID assignment per 7.4 client. Exercise calibration, the renderer
+ // chain and a real skeleton export with the former Mesh data slot left empty.
+ for(bool global:{false,true}){
+  const char* id=global?"fb64838841d8e283d2746dda269ef9269838a17f":"4747e8f0e2caf1134bc77e435e18a0580ca09b51";
+  assert(abi::select(id));
+  Fake client(global?0x210:0x208,global?0x2d8:0x2dc,global?0x514:0x518,global?0x3a0:0x364);
+  f=&client;
+  Ptr mesh=f->mesh("Body",123);
+  auto native=f->obj.at(mesh).native;
+  store<Ptr>(native+0x48,0);
+  store<Ptr>(native+0x70,f->obj.at(mesh).shared);
+  f->world(f->renderer(mesh));
+  Engine engine(f->base);
+  engine.resolver=[](abi::Offset o){assert(abi::found(abi::at(o)));return resolve(o);};
+  std::string media=root+(global?"/global74":"/cn74"),package=global?"com.miHoYo.GenshinImpact":pkg;
+  auto shared=media+"/"+package+"/GIBox";
+  std::filesystem::create_directories(shared);
+  write(shared+"/control.json",R"({"enabled":false,"selected":[]})");
+  Runtime runtime(engine,package,media+"/private",media,false);
+  runtime.tick(1000);runtime.tick(1600);runtime.tick(2200);
+  auto skeleton=text(shared+"/skeletons/10000107/skeleton.json");
+  assert(skeleton.find(id)!=std::string::npos&&skeleton.find("\"vertices\":123")!=std::string::npos);
+  runtime.shutdown();assert(f->handles.empty());
+ }
+ assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
+ Fake fake;f=&fake;
  // Vulkan configuration, live keys and persistence can run without any Unity Engine.
  {
   const auto shared=root+"/unknown-build";
@@ -173,10 +202,21 @@ int main(){
   assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
   assert(routed.front().seq==2&&routed.front().expires==1900000000000ULL);
   capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3}},{},2,"applied"}}});
+  const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();};
+  const auto before=wall();
   control.poll(1160);
-  const auto feedback=JsonParser(text(shared+"/vulkan-status.json")).parse();
+  const auto path=shared+"/vulkan-status.json";
+  const auto original=text(path);
+  const auto feedback=JsonParser(original).parse();
+  const auto written=feedback.at("writtenAtMs").number;
+  assert(written>=before&&written<=wall());
+  assert(feedback.at("keyResults").at("gpu").at("seq").number==2);
   assert(feedback.at("keyResults").at("gpu").at("result").string=="applied");
   assert(feedback.at("keys").at("gpu").array.front().at("choices").number==3);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  control.poll(1170);
+  assert(text(path)==original); // A clock change alone must not publish every poll.
   write(file,"{");control.poll(1200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   const auto persist=logicPersistFile(shared,"gpu");
@@ -186,7 +226,9 @@ int main(){
   write(file,state(false,3));control.poll(2100);
   write(file,state(true,3));control.poll(2200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
-  assert(JsonParser(text(shared+"/vulkan-status.json")).parse().at("active").boolean);
+  assert(JsonParser(text(path)).parse().at("active").boolean);
+  const auto idle=JsonParser(text(path)).parse().at("writtenAtMs").number;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
   // Loading screens can suspend Runtime ticks while the Vulkan queue keeps
   // presenting. Only the independent control loop polls during this interval.
   capture.inspectResources=true;
@@ -196,12 +238,150 @@ int main(){
    control.poll(3000+i*1000);
    assert(capture.takeImageSamples().empty());
   }
+  assert(JsonParser(text(path)).parse().at("writtenAtMs").number>idle);
   const auto samples=text(shared+"/GIBox Log.txt");
   size_t windows=0;
   for(auto pos=samples.find("vulkan-image-resource uploads=1 ");pos!=std::string::npos;
       pos=samples.find("vulkan-image-resource uploads=1 ",pos+1))++windows;
   assert(windows==27&&samples.find("no_source=1")!=std::string::npos);
   capture.imageDestroyed(400);capture.inspectResources=false;
+  const auto auditRoot=shared+"/public-validation/";
+  assert(!exists(auditRoot+"latest.txt"));
+  namespace fs=std::filesystem;
+  const auto old=auditRoot+"98765432-";
+  for(int i=0;i<6;++i){
+   const auto name=old+std::to_string(i);
+   fs::create_directories(name);
+   write(name+"/events.json","{}");
+   write(name+"/native-vs-1234abcd.spv","test");
+   write(name+"/draws-157.jsonl.tmp","test");
+   if(i==5)continue;
+   const auto marker=name+"/.gibox-public-cache";
+   write(marker,i==4?"different":fs::path(name).filename().string());
+   fs::last_write_time(marker,fs::file_time_type::clock::now()-std::chrono::hours(6-i));
+  }
+  write(old+"0/sentinel.txt","keep");
+  capture.inspectShaders=true;capture.publicAudit.enabled=true;
+  control.poll(31000);
+  assert(text(old+"0/sentinel.txt")=="keep"&&!exists(old+"0/events.json"));
+  assert(!exists(old+"0/native-vs-1234abcd.spv")&&!exists(old+"0/draws-157.jsonl.tmp"));
+  assert(!exists(old+"1")&&exists(old+"2/events.json")&&exists(old+"3/events.json"));
+  assert(exists(old+"4/events.json")&&exists(old+"5/events.json"));
+  const auto session=auditRoot+text(auditRoot+"latest.txt")+"/";
+  assert(JsonParser(text(session+"session.json")).parse().at("origin").string=="vulkan");
+  vkcap::ShaderDrawSample sample{};
+  sample.entry="main";sample.fragment=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0x07230203,0,0,0,0});
+  capture.hotReload=true;
+  capture.pipelineCreated(502,502,{});
+  capture.bindPipeline(601,false,502);
+  float hudValues[]={0,0,0,1};
+  capture.created(602,sizeof hudValues,0x10);
+  capture.bound(602,603,0);capture.allocatedCoherent(603);capture.mapped(603,0,sizeof hudValues,hudValues);
+  capture.descriptorLayout(604,{{0,0}},{{0,1}});
+  capture.descriptorAllocated(605,606,604);
+  capture.descriptorWrite(605,0,0,{vkcap::ResourceKind::Constant,602,4,8});
+  const uint64_t hudSet=605;const uint32_t hudOffset=4;
+  capture.bindDescriptors(601,false,502,0,&hudSet,1,&hudOffset,1);
+  vkcap::EvidenceCall ev{};ev.command=601;ev.pipeline=502;
+  assert(capture.captureEvidence(ev,false)&&ev.bindings.size()==1&&ev.bindings[0].uniform);sample.evidence=std::move(ev);
+  capture.noteEvidence(sample);
+  hudValues[2]=.5f;
+  capture.submitted(601,500);
+  hudValues[2]=.25f;
+  capture.submitted(601,500);
+  capture.unmapped(603);capture.destroyed(602);capture.freedMemory(603);
+  capture.pipelineDestroyed(502);capture.hotReload=false;
+  capture.publicAudit.once("test","submitted draw");
+  control.poll(32000);
+  const auto draw=JsonParser(text(session+"draws-0.jsonl")).parse();
+  assert(draw.at("submittedUs").number>0&&draw.at("label").string=="public-0");
+  assert(draw.at("windowCall").number==1&&draw.at("firstSubmitOrder").number>0&&
+         draw.at("executionsAtExport").number==2&&!draw.at("firstQueue").string.empty());
+  const auto& field=draw.at("bindings").array.at(0);
+  assert(field.at("wordSource").string=="coherent-submit"&&field.at("dynamicOffset").number==4);
+  assert(field.at("words").array.size()==2&&field.at("words").array.at(0).string=="3f000000");
+  assert(draw.at("file").string.find("native-")==0&&exists(session+draw.at("file").string));
+  assert(text(session+"events.json").find("submitted draw")!=std::string::npos);
+  capture.publicAudit.enabled=false;capture.inspectShaders=false;capture.beginCommands(601);
+  // One mixed package with two mesh profiles, a texture-only package and an inactive profile.
+  const auto perfPath=shared+"/mod-perf.json";
+  const auto perf=[&](){return JsonParser(text(perfPath)).parse();};
+  capture.skinMods={"gpu","gpu","off"};capture.renderMods={"gpu","tex","off"};++capture.registryVersion;
+  write(file,R"({"enabled":true,"selected":["gpu","tex"]})");control.poll(33000);
+  auto warm=text(perfPath);
+  assert(perf().at("windowMs").number==0&&perf().at("mods").array.size()==2);
+  capture.profileDraws[0]+=2;capture.profileDraws[1]+=3;capture.profileDraws[2]+=80;
+  capture.profileEvidence[0].hits+=9;capture.profileEvidence[1].misses+=3;
+  capture.noteProfileMiss(0,"bones");
+  {
+   using Clock=std::chrono::steady_clock;const auto start=Clock::now();ms::vkcap::Tracker::SkinPlanTiming timing(start);
+   timing.enter(ms::vkcap::Tracker::SkinPlanTiming::Wait,start);
+   timing.enter(ms::vkcap::Tracker::SkinPlanTiming::Prepare,start+std::chrono::microseconds(20));
+   timing.enter(ms::vkcap::Tracker::SkinPlanTiming::Logic,start+std::chrono::microseconds(60));
+   timing.enter(ms::vkcap::Tracker::SkinPlanTiming::Assemble,start+std::chrono::microseconds(180));
+   timing.setup=20000;timing.eval=90000;timing.finalize=10000;
+   capture.noteSkinPlan(1,timing,true,start+std::chrono::microseconds(200));
+   ms::vkcap::Tracker::SkinPlanTiming early(start);
+   capture.noteSkinPlan(0,early,false,start+std::chrono::microseconds(5));
+  }
+  capture.renderDraws[0]+=7;capture.renderDraws[1]+=11;capture.renderDraws[2]+=100;
+  capture.queueSubmits+=20;capture.gpuEvictions+=2;capture.gpuGeometryBytes=1024;capture.gpuTextureBytes=4096;
+  control.poll(35999);assert(text(perfPath)==warm);
+  control.poll(36000);auto frame=perf();
+  assert(frame.at("enabled").boolean&&frame.at("ready").boolean&&frame.at("windowMs").number==3000);
+  assert(frame.at("queueSubmits").number==20&&frame.at("gpuEvictions").number==2);
+  assert(frame.at("gpuGeometryBytes").number==1024&&frame.at("gpuTextureBytes").number==4096);
+  const auto& rows=frame.at("mods").array;assert(rows.size()==2);
+  assert(rows[0].at("name").string=="gpu"&&rows[0].at("skinDraws").number==5&&rows[0].at("textureDraws").number==7);
+  assert(rows[0].at("hits").number==9&&rows[0].at("misses").number==4);
+  assert(rows[0].at("skips").number==1&&rows[0].at("planCalls").number==2&&rows[0].at("planNs").number==205000);
+  assert(rows[0].at("lastMiss").string=="bones");
+  assert(rows[0].at("waitNs").number==20000&&rows[0].at("prepareNs").number==45000);
+  assert(rows[0].at("logicNs").number==120000&&rows[0].at("assembleNs").number==20000);
+  assert(rows[0].at("logicSetupNs").number==20000&&rows[0].at("logicEvalNs").number==90000&&rows[0].at("logicFinalizeNs").number==10000);
+  assert(rows[1].at("name").string=="tex"&&rows[1].at("textureDraws").number==11&&rows[1].at("skinDraws").number==0);
+  control.poll(39000);auto idleFrame=perf();const auto& recent=idleFrame.at("mods").array.at(0);
+  assert(recent.at("skinDraws").number==0&&recent.at("lastSkinDraws").number==5&&recent.at("lastWindowMs").number==3000);
+  assert(recent.at("lastSkips").number==1&&recent.at("skips").number==0&&recent.at("lastMiss").type==Json::Null);
+  assert(recent.at("lastWaitNs").number==rows[0].at("waitNs").number&&recent.at("lastLogicNs").number==rows[0].at("logicNs").number);
+  assert(recent.at("lastPrepareNs").number==45000&&recent.at("lastAssembleNs").number==20000);
+  assert(recent.at("lastLogicEvalNs").number==90000&&recent.at("logicEvalNs").number==0);
+  assert(recent.at("waitNs").number==0&&recent.at("logicNs").number==0&&recent.at("prepareNs").number==0&&recent.at("assembleNs").number==0);
+  assert(recent.at("lastDrawAtMs").number==frame.at("writtenAtMs").number&&recent.at("lastHits").number==9);
+  ++capture.registryVersion;capture.profileDraws[0]=999;control.poll(39100);
+  assert(perf().at("windowMs").number==0&&perf().at("mods").array.at(0).at("lastSkinDraws").number==0);
+  write(file,state(false,4));control.poll(39200);assert(!perf().at("enabled").boolean&&perf().at("mods").array.empty());
+  capture.profileDraws[0]+=40;write(file,state(true,4));control.poll(39300);
+  capture.profileDraws[0]+=1;control.poll(42300);
+  assert(perf().at("mods").array.size()==1&&perf().at("mods").array.at(0).at("skinDraws").number==1);
+  capture.routesReady=false;control.poll(42400);assert(!perf().at("ready").boolean&&perf().at("mods").array.empty());
+  capture.routesReady=true;
+  matdiag::seen(0,2,capture.registryVersion,"gpu","TestPart");
+  control.poll(44000);
+  const auto report=JsonParser(text(shared+"/material-status.json")).parse();
+  const auto& part=report.at("parts").array.at(0);
+  assert(part.at("pass").string=="TestPart");
+  auto request=shared+"/material-request.json";
+  auto expiry=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()+30000;
+  write(request,"{\"id\":"+quote(part.at("id").string)+",\"mode\":2,\"until\":"+std::to_string(expiry)+"}");
+  control.poll(44500);
+  auto materialReceipt=[&]{return JsonParser(text(shared+"/material-status.json")).parse();};
+  assert(materialReceipt().at("matched").number==0&&materialReceipt().at("until").number==expiry);
+  assert(matdiag::mode(0,2,capture.registryVersion)==2);
+  assert(!matdiag::mode(0,3,capture.registryVersion)&&!matdiag::mode(1,2,capture.registryVersion));
+  assert(!matdiag::mode(0,2,capture.registryVersion+1));
+  control.poll(44750);
+  assert(materialReceipt().at("matched").number==1&&materialReceipt().at("applied").number==0);
+  matdiag::record(matdiag::revision.load(),2,3,2,{0,3,~0u},true);control.poll(45000);
+  auto channels=materialReceipt().at("channels").array;
+  assert(channels.size()==3&&channels[0].array[1].number==0&&channels[1].array[1].number==1&&channels[1].array[2].number==8);
+  assert(channels[2].array[0].number==0&&materialReceipt().at("indirect").number==1);
+  assert(JsonParser(text(shared+"/material-status.json")).parse().at("applied").number==1);
+  write(request,"{\"mode\":0}");control.poll(46500);
+  assert(!matdiag::mode(0,2,capture.registryVersion));
+  matdiag::select(0,2,capture.registryVersion,4,0);
+  assert(!matdiag::mode(0,2,capture.registryVersion));
+  matdiag::select(0,0,0,0);
   capture.setSkinReplacement(false,true,{});
   capture.setRenderReplacement(false,{},"original");
   capture.routesReady.store(true);capture.renderMods.clear();capture.skinMods.clear();
@@ -233,6 +413,7 @@ int main(){
   f->assets={previewBody,previewFace};f->scene={body,face,wrong};auto assetCalls=f->findAllCalls;
   Runtime capture(e,pkg,root+"/privateFullCapture",mediaFull,false);auto st=[&]{return JsonParser(text(sharedFull+"/status.json")).parse();};
   capture.tick(810000);capture.tick(810500);capture.tick(811000);assert(text(file)==old&&st().at("boneRefreshState").string=="waiting-full-mesh");
+  assert(st().at("writtenAtMs").number>0);
   assert(st().at("boneRefreshDetail").string.find("Body_LOD1")!=std::string::npos&&st().at("boneRefreshDetail").string.find("详情")!=std::string::npos);
   auto log=text(sharedFull+"/GIBox Log.txt");assert(log.find("bone-library-wait")==log.rfind("bone-library-wait"));
   f->scene={body,face,wrong,previewBody,splitFace};capture.tick(812000);assert(text(file)==old); // no joining roots

@@ -46,6 +46,48 @@ public final class KeyboardWindowTest {
     static void check(boolean ok){if(!ok)throw new AssertionError();}
     static Field field(String name)throws Exception{Field f=InGameKeyboard.class.getDeclaredField(name);f.setAccessible(true);return f;}
     static void drain(){Runnable r;while((r=Handler.queue.poll())!=null)r.run();}
+    static void materialTrial() {
+        Host host = new Host();
+        KeyboardPanel.State state = new KeyboardPanel.State();
+        state.settings = true; state.mode = 2; state.y = 11;
+        java.util.List<String> writes = new java.util.ArrayList<>();
+        MaterialDiag.Part a = new MaterialDiag.Part("A", "部件甲"), b = new MaterialDiag.Part("B", "部件乙");
+        int[] reads = {0};
+        KeyboardDiagnostics diag = new KeyboardDiagnostics(pkg -> {
+            int times = reads[0]++;
+            if (times == 3) throw new java.io.IOException();
+            return new MaterialDiag.State(times == 0 ? java.util.Arrays.asList(a,b) : java.util.Arrays.asList(b,a), "", "测试");
+        }, (pkg, id, mode) -> writes.add(id + mode));
+        Handler main = new Handler(android.os.Looper.getMainLooper());
+        java.util.ArrayDeque<Runnable> worker = new java.util.ArrayDeque<>();
+        KeyboardPanel[] panel = new KeyboardPanel[1];
+        class Window implements Runnable {
+            public void run() {
+                panel[0] = new KeyboardPanel(host,state,301,new KeyboardSurface.Opacity(),this,()->{},()->{});
+                panel[0].settings(diag,host.getPackageName(),worker::add,main,()->state.settings);
+            }
+            void tap(int row,int col){ ((ViewGroup)panel[0].settingsBox.getChildAt(row)).getChildAt(col).performClick(); }
+            void finish(){ worker.removeFirst().run();drain(); }
+        }
+        Window view = new Window();view.run();view.tap(5,0);
+        check(diag.materialPage && panel[0].root.getChildCount()==2 && panel[0].root.getChildAt(1) instanceof android.widget.ScrollView);
+        view.tap(2,0);check(writes.isEmpty() && worker.size()==1);
+        view.finish(); check(diag.selection().contains("部件甲"));
+        view.tap(1,0); check(diag.selection().contains("部件乙"));
+        view.tap(1,2);view.finish();check(diag.selection().startsWith("1/2") && diag.selection().contains("部件乙"));
+        view.tap(1,1);check(diag.selection().contains("部件甲"));
+        for(int row=2;row<=4;row++)for(int col=0;col<2;col++){view.tap(row,col);view.finish();}
+        view.tap(5,1);view.finish();
+        check(writes.equals(java.util.Arrays.asList("A1","A2","A3","A5","A4","0","A6")));
+        view.tap(5,0);view.finish();check(diag.message.contains("未复制"));
+        view.tap(1,2);view.finish();check(diag.message.contains("读取失败"));
+        view.tap(1,2);view.finish();view.tap(2,1);
+        panel[0].header.getChildAt(3).performClick();view.finish();
+        check(diag.materialPage && writes.get(writes.size()-1).equals("B2"));
+        panel[0].header.getChildAt(1).performClick();view.finish();
+        check(state.settings && !diag.materialPage && writes.get(writes.size()-1).equals("0"));
+        check(state.mode==2 && state.y==11 && worker.isEmpty());
+    }
     static void selectionTrial() {
         class Settings extends org.json.JSONObject {
             boolean on = true;
@@ -115,6 +157,19 @@ public final class KeyboardWindowTest {
         check(single.title("Odette-file").equals("尼可"));
         check(single.title("second").equals("奥黛塔"));
         check(single.title("unmapped").equals("自定义"));
+        Control.Status preview = new Control.Status();
+        preview.loaded = true;
+        preview.characterId = nicole.id;
+        preview.models.add("unmapped"); // an unrelated texture mod
+        check(single.match(preview).equals("Odette-file"));
+        preview.keyboardSkins.add("second");
+        check(single.match(preview).equals("second"));
+        preview.keyboardSkins.add("Odette-file");
+        check(single.match(preview).equals("Odette-file"));
+        preview.keyboardSkins.clear();
+        check(single.match(preview).equals("Odette-file"));
+        preview.loaded = false;
+        check(single.match(preview).isEmpty());
         KeyboardModLabels many = new KeyboardModLabels();
         many.add("Z", nicole, "礼服");
         many.add("Nicole-Bunny-GIBox-fixed", null, null);
@@ -165,10 +220,27 @@ public final class KeyboardWindowTest {
         check(s.mode==1 && callbacks[0]==1 && s.width(host,800)==504);
         ui.header.getChildAt(4).performClick();
         check(s.settings);
+        ui = new KeyboardPanel(host,s,301,new KeyboardSurface.Opacity(),
+            () -> callbacks[0]++, () -> callbacks[1]++, () -> callbacks[2]++);
+        KeyboardDiagnostics diagnostics = new KeyboardDiagnostics();
+        Handler handler = new Handler(android.os.Looper.getMainLooper());
+        ui.settings(diagnostics, host.getPackageName(), Runnable::run, handler, () -> s.settings);
+        check(ui.header.getChildCount()==4 && ui.root.getChildCount()==3);
+        check(ui.root.getChildAt(2) instanceof android.widget.ScrollView);
+        check(ui.strip.getChildCount()==0 && ui.keys.getChildCount()==0 && ui.pages.getChildCount()==0);
+        for (int index : new int[]{0,1,3,4}) check(((ViewGroup) ui.settingsBox.getChildAt(index)).getChildCount()==2);
+        check(KeyboardDiagnostics.matches("#seq=1 char=12",1));
+        check(!KeyboardDiagnostics.matches("#seq=10 char=12",1));
+        KeyboardDiagnostics.Page page = diagnostics.new Page(host,host.getPackageName(),Runnable::run,handler,()->s.settings,()->{});
+        page.report("日志", () -> "   "); drain(); check(diagnostics.message.contains("暂无日志"));
+        page.report("测试", () -> "text"); drain(); check(diagnostics.message.contains("写入失败"));
+        page.report("过期", () -> "text");
+        ui.tools.getChildAt(0).performClick(); ui.header.getChildAt(3).performClick(); drain();
+        check(!diagnostics.message.contains("写入失败"));
+        check(callbacks[1]==1 && callbacks[2]==1);
+        ui.header.getChildAt(1).performClick(); check(!s.settings && s.mode==1);
         ui = new KeyboardPanel(host,s,504,new KeyboardSurface.Opacity(),
             () -> callbacks[0]++, () -> callbacks[1]++, () -> callbacks[2]++);
-        ui.tools.getChildAt(0).performClick(); ui.header.getChildAt(5).performClick();
-        check(callbacks[1]==1 && callbacks[2]==1);
         java.util.List<String> events = new java.util.ArrayList<>();
         ui.finish("", new KeyBinds.KeySet(), null,(code,mods) -> events.add(code+mods));
         ((ViewGroup)ui.keys.getChildAt(0)).getChildAt(0).performClick();
@@ -182,6 +254,7 @@ public final class KeyboardWindowTest {
         System.out.println("Keyboard panel controls, modifiers and bounds: PASS");
     }
     public static void main(String[] args)throws Exception{
+        materialTrial();
         panelTrial();
         App app=new App();InGameKeyboard.register(app);InGameKeyboard.register(app);
         Object kb=field("INSTANCE").get(null);

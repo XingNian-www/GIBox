@@ -132,7 +132,13 @@ public:
                       const std::vector<migoto::IniFile>& libraries={},std::shared_ptr<migoto::Engine> publicScope={},
                       std::shared_ptr<migoto::Engine> sharedEngine={},bool initialized=false):
   spec(s),state(sharedEngine?std::move(sharedEngine):std::make_shared<migoto::Engine>()),engine(*state){
-  if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
+   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
+   // Fields are immutable for the lifetime of this driver. Only cache the
+   // slot names, never the bindings selected by a command or a frame.
+   for(const auto& [part,fields]:spec.parts){
+    auto& slots=partSlots[part];
+    for(const auto& field:fields)if(field.pass==part)slots.insert(field.slot);
+   }
   if(!initialized){
    std::vector<migoto::IniFile> files;
    for(auto& f:spec.files){files.push_back({f.ns,f.text});}
@@ -188,7 +194,8 @@ public:
    fallback.unsupported=std::move(result.unsupportedCommands);
    return fallback;
   }
-  auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
+  auto effectSlot=[&](const std::string& slot){return (d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))||
+    (d.offsetRegex&&(slot=="vs-cb12"||slot=="vs-cb13"));};
   auto computeSlot=[](const std::string& slot){return migoto::startsWith(slot,"cs-");};
   auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{},bool ignoreGeometry=false){
    auto same=[&](const Bindings& a,const Bindings& b){
@@ -208,22 +215,27 @@ public:
   }
   if(!result.skip&&!sameBindings(result.bindings))return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
-  std::set<std::string> slots;
-  for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
+   const auto& slots=partSlots.at(part);
   const auto packedBindings=[&](const migoto::IssuedDraw& draw,auto&& defer){
    for(const auto& binding:draw.bindings){
-    if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
+     const bool tracked=slots.count(binding.first)!=0;
+     if(tracked&&binding.first.rfind("mat-",0)==0)continue;
     const auto original=d.bindings.find(binding.first);
     if(original!=d.bindings.end()&&binding.second==original->second)continue;
     if(effectSlot(binding.first)||computeSlot(binding.first))continue;
-    if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
-    if(!slots.count(binding.first)&&defer(binding.first))continue;
-    if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
-    if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return false;
+     if(!tracked){
+      if(result.skip&&capturedPixelBinding(binding,draw.bindings,slots))continue;
+      if(defer(binding.first))continue;
+      if(result.skip&&unusedPixelBinding(binding.first,binding.second))continue;
+      return false;
+     }
+     if(binding.second.kind!=migoto::Ref::Mod)return false;
    }
    return true;
   };
-  LiveDraw plan;plan.original=!result.skip;plan.shaderCalls=std::move(result.shaderCalls);
+   LiveDraw plan;plan.original=!result.skip;plan.shaderCalls=std::move(result.shaderCalls);
+   plan.instances.reserve(result.draws.size());
+   if(d.shaderRegex||d.offsetRegex)plan.effects.reserve(result.draws.size());
   std::vector<size_t> precedingDraws;
   if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty()){
    precedingDraws.resize(result.draws.size()+1);
@@ -296,7 +308,7 @@ public:
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
    if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(draw.shaderStack);}
-   if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
+   if(d.shaderRegex||d.offsetRegex){plan.effects.push_back(draw.shaderRegex);}
   }
   if(!precedingDraws.empty()){
    precedingDraws.back()=plan.total;
@@ -355,35 +367,48 @@ public:
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr,
                        std::vector<size_t>* packedEnds=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
-  const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
-  if(drawn.empty())return r.skip?"hidden":"original";
-  std::string out=r.skip?"":"original|";
-  for(auto* p:drawn){
-   appendPackedDraw(out,part,it->second,*p,live?original:nullptr);
+   const auto& r=live?*live:own->second;
+   std::string out;
+   for(const auto& draw:r.draws){
+    if(draw.fromCaller||draw.scopedNonIndexed()||draw.autoVertices()||draw.kind=="dispatch"||emptyIndexed(draw))continue;
+    if(out.empty()){
+     out.reserve(512*std::min<size_t>(r.draws.size(),16));
+     if(!r.skip)out+="original|";
+     if(packedEnds)packedEnds->reserve(r.draws.size());
+    }
+    appendPackedDraw(out,part,it->second,draw,live?original:nullptr);
    if(packedEnds){packedEnds->push_back(out.size());}
   }
-  return out;}
-private:
+   if(out.empty())return r.skip?"hidden":"original";
+   return out;}
+ private:
+  std::map<std::string,std::set<std::string>> partSlots;
  void appendPackedDraw(std::string& out,const std::string& part,const std::vector<LogicSpec::Field>& fields,
                        const migoto::IssuedDraw& d,const Bindings* original)const{
    const bool instanced=d.kind=="drawindexedinstanced";
    const bool indexed=instanced||d.kind=="drawindexed";
-   out+="kind="+std::string(indexed?"drawindexed":d.kind)+";";
+    out+="kind=";if(indexed)out+="drawindexed";else out+=d.kind;out+=';';
    if(indexed&&d.automatic)out+="count=auto;start=0;base=0;";
    else if(indexed&&d.args.size()==(instanced?5u:3u))out+="count="+number(d.args[0])+";start="+number(d.args[instanced?2:1])+";base="+number(d.args[instanced?3:2])+";";
    else{out+="args=";for(size_t i=0;i<d.args.size();i++)out+=(i?",":"")+number(d.args[i]);out+=d.automatic?";auto":"";out+=";";}
    for(auto& f:fields){const std::map<std::string,migoto::Ref>* b=&d.bindings;
     if(f.pass!=part){auto other=current.find(f.pass);b=nullptr;if(other!=current.end())b=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;}
-    migoto::Ref ref;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=x->second;}
-    if(original&&ref.kind==migoto::Ref::Game){
+     const migoto::Ref* ref=nullptr;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=&x->second;}
+     if(original&&ref&&ref->kind==migoto::Ref::Game){
      const auto initial=liveBindings.find(f.pass);
      const auto* bindings=f.pass==part?original:initial==liveBindings.end()?nullptr:&initial->second;
      if(bindings){
-      const auto slot=bindings->find(f.slot);if(slot!=bindings->end()&&slot->second==ref){ref={};}
+       const auto slot=bindings->find(f.slot);if(slot!=bindings->end()&&slot->second==*ref){ref=nullptr;}
      }
     }
-    out+=f.name+"="+identity(ref)+";";}
+     out+=f.name;out+='=';
+     if(!ref)out+='-';
+     else if(ref->kind==migoto::Ref::Mod){
+      const auto id=spec.resources.find(ref->resource);
+      if(id!=spec.resources.end())out+=id->second;
+      else{out+="unknown:";out+=ref->resource;}
+     }else out+=identity(*ref);
+     out+=';';}
    out+="|";
  }
 public:

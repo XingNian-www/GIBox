@@ -26,7 +26,7 @@ public final class DirectImportTest {
             int intended=((Number)avatar.get("avatar")).intValue();
             boolean entry=false;
             Outfits.Outfit skin=Outfits.current().byPc((String)avatar.get("name"));
-            for(Object p:Json.arr(avatar.get("components"),"components",1,16)){
+            for(Object p:Json.arr(avatar.get("components"),"components",1,32)){
                 Map<String,Object> comp=Json.obj(p,"part");
                 String h=(String)comp.get("ib");
                 if(h.isEmpty())continue;
@@ -53,7 +53,7 @@ public final class DirectImportTest {
             }
             if(entry)entries++;
         }
-        require(parts==196&&hashes.size()==194&&entries==133&&correct==parts,"PC evidence coverage changed");
+        require(parts==314&&hashes.size()==312&&entries==146&&correct==parts,"PC evidence coverage changed");
         System.out.printf(Locale.ROOT,"Direct import database: %d entries, %d IB hashes, %d parts, %d expected targets retained; " +
             "unique character %d, unique official skin %d, multiple candidates %d, shared %d, unrecognized role %d%n",
             entries,hashes.size(),parts,correct,roles,outfits,ambiguous,shared,unknown);
@@ -102,6 +102,29 @@ public final class DirectImportTest {
             File source=GimiPatternsTest.mod(root,"Unlabelled GPU model",GimiPatternsTest.ini("global $creditinfo = 0\n","","",""));
             File emptyBones=new File(root,"no-skeleton-library"),models=new File(root,"models");
             ModelConverter.TextureDecoder decoder=bytes->new byte[]{1,0,0,0,1,0,0,0,1,2,3,-1};
+            for(int mode=0;mode<4;mode++){
+                String base=GimiPatternsTest.ini("global $creditinfo = 0\n","","","")
+                    .replace("handling = skip\ndrawindexed = auto",mode==1?"":"handling = skip")
+                    .replace("ib = ResourceCitlaliHeadIB","ib = ResourceCitlaliHeadIB\ndrawindexed = auto")
+                    .replace("ib = ResourceCitlaliBodyIB","ib = ResourceCitlaliBodyIB\ndrawindexed = auto");
+                String extra="\n[TextureOverrideHidden]\nhash = "+(mode==2?"55555555":"44444444")+"\nmatch_first_index = 6\n"
+                    +(mode==3?"if $creditinfo == 0\nib = null\nendif\n":"ib = null\n");
+                File fixture=GimiPatternsTest.mod(root,"HiddenRange"+mode,base+extra);
+                File converted=Importer.convertAuto(fixture,models,emptyBones,decoder,new StringBuilder(),false).model;
+                Map<String,Object> doc=Json.obj(Json.read(new File(converted,"model.json"),4L<<20),"model");
+                Map<String,Object> logic=Json.obj(doc.get("logic"),"logic");
+                boolean registered=Json.obj(logic.get("fields"),"fields").containsKey("Hidden");
+                require(registered==(mode!=2),"unexpected input range, mode="+mode);
+                for(Object variant:Json.arr(logic.get("variants"),"variants",1,256)){
+                    Object state=Json.obj(Json.obj(variant,"variant").get("draws"),"draws").get("Hidden");
+                    require(Objects.equals(state,mode==2?null:mode==1?"original":"hidden"),"skip decision, mode="+mode);
+                }
+                int routes=0;
+                for(Object part:Json.arr(doc.get("parts"),"parts",1,64))
+                    for(Object rule:Json.arr(Json.obj(part,"part").get("sourceDraws"),"rules",1,64))
+                        if(Double.valueOf(6).equals(Json.obj(rule,"rule").get("first")))routes++;
+                require(routes==(mode==2?0:1),"input slot count, mode="+mode);
+            }
             Importer.Result result=Importer.convertAuto(source,models,emptyBones,decoder,new StringBuilder(),false);
             ModelManifest manifest=ModelManifest.read(result.model);
             require(manifest.character()==0&&manifest.names.isEmpty(),"direct model inherited a character identity");
@@ -175,6 +198,32 @@ public final class DirectImportTest {
                 Map<String,Object> json=Json.obj(Json.read(new File(part,"model.json"),4L<<20),"model");
                 Map<String,Object> logic=Json.obj(json.get("logic"),"logic");
                 require(Json.arr(logic.get("files"),"files",2,2).size()==2,"original INI scope was split");
+            }
+
+            File palettes=new File(root,"recorded-palettes");
+            write(palettes,"device-hashes.json",Json.write(Json.of("meshes",Arrays.asList(
+                Json.of("ib","44444444","bones",2),Json.of("ib","b4444444","bones",2)))));
+            File paletteRoot=new File(palettes,"skeletons");
+            try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+                Importer.convertAuto(combined,models,paletteRoot,decoder,new StringBuilder(),false,review);
+                require(!review.needsConfirmation(),"ordinary bundle should publish without a warning");
+            }
+            File manifestFile=new File(combinedOutput,ModelManifest.BUNDLE);
+            byte[] previous=Files.readAllBytes(manifestFile.toPath());
+            for(String folder:Arrays.asList("base","another")){
+                File blendFile=new File(combined,folder+"/CitlaliBlend.buf");
+                java.nio.ByteBuffer blend=java.nio.ByteBuffer.wrap(Files.readAllBytes(blendFile.toPath()))
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                blend.putFloat(4,.25f).putInt(20,12);
+                Files.write(blendFile.toPath(),blend.array());
+            }
+            try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+                Importer.convertAuto(combined,models,paletteRoot,decoder,new StringBuilder(),false,review);
+                require(review.needsConfirmation()&&review.ignoredLinks()==2,"bundle needs one combined review");
+                require(Arrays.equals(previous,Files.readAllBytes(manifestFile.toPath())),"bundle changed before approval");
+                review.accept();
+                require(!Arrays.equals(previous,Files.readAllBytes(manifestFile.toPath())),"accepted bundle not installed");
+                require(ModelManifest.bundleParts(combinedOutput).size()==2,"lost a bundle member");
             }
 
             File malformed=new File(root,"Section boundary");

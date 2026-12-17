@@ -74,6 +74,7 @@ import com.itos.coui.dialog.CouiDialogAction
 import com.itos.coui.dialog.CouiDialogActionColors
 import com.itos.coui.dialog.CouiDialogActionStyle
 import com.itos.coui.dialog.CouiDialogDefaults
+import com.itos.coui.dialog.CouiDialogPlacement
 import com.itos.coui.dialog.Dialog
 import com.itos.coui.dialog.InputDialog
 import com.itos.coui.dialog.LoadingDialog
@@ -564,7 +565,21 @@ internal fun AppDialogs(state: AppState) {
         title = "重命名", placeholder = "名称", clearContentDescription = "清除名称", onDismissRequest = closeRename,
         confirmAction = primaryDialogAction("保存") { if (name != null) { closeRename(); state.rename(name, renameDraft.text) } },
         dismissAction = CouiDialogAction("取消", closeRename))
-    val busyMessage = state.busy
+    val question = state.bonePrompt
+    var lastQuestion by remember { mutableStateOf<AppState.BonePrompt?>(null) }
+    SideEffect { if (question != null) lastQuestion = question }
+    (question ?: lastQuestion)?.let { review ->
+        val cancel: () -> Unit = { review.answer.complete(false) }
+        Dialog(
+            visible = question != null, placement = CouiDialogPlacement.Center, material = dialogMaterial(),
+            title = "是否忽略骨骼越界",
+            message = "${review.name} 已转换完成，共检测到 ${review.links} 条越界关联，忽略可能导致模组显示异常 (请忽略由模组创建的额外模型) ",
+            onDismissRequest = cancel,
+            confirmAction = primaryDialogAction("忽略") { review.answer.complete(true) },
+            dismissAction = CouiDialogAction("取消", cancel),
+        )
+    }
+    val busyMessage = if (question == null) state.busy else null
     var lastBusyMessage by remember { mutableStateOf("正在处理…") }
     SideEffect { if (busyMessage != null) lastBusyMessage = busyMessage }
     if (hasBeenShown(busyMessage != null)) LoadingDialog(visible = busyMessage != null, material = dialogMaterial(), message = busyMessage ?: lastBusyMessage)
@@ -572,7 +587,7 @@ internal fun AppDialogs(state: AppState) {
     var lastNotice by remember { mutableStateOf("") }
     SideEffect { if (notice != null) lastNotice = notice }
     val closeNotice = { state.notice = null }
-    val showingNotice = currentPrompt == null && name == null && busyMessage == null && notice != null
+    val showingNotice = currentPrompt == null && name == null && state.busy == null && notice != null
     if (hasBeenShown(showingNotice)) Dialog(visible = showingNotice,
         material = dialogMaterial(), message = notice ?: lastNotice, onDismissRequest = closeNotice,
         confirmAction = CouiDialogAction("确定", closeNotice))

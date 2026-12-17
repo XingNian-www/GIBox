@@ -6,17 +6,24 @@
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
 #include "model.hpp"
+#include "lod_rigs.hpp"
 #include "logfmt.hpp"
 #include "texture_diag.hpp"
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
+#include "performance_metrics.hpp"
+#include "material_diag.hpp"
 #include <chrono>
+#include <sstream>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <elf.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <string_view>
 #include <mutex>
 #include <optional>
 #include <sys/stat.h>
@@ -39,7 +46,7 @@ std::string hex(uint64_t v){char b[24];std::snprintf(b,sizeof(b),"0x%llx",static
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
 struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;uint64_t expires=0;bool operator==(const KeyPress& o)const{return expires==o.expires&&seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
 struct TexModControl {std::string paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;std::vector<std::string> vulkanCompatibility;};
-struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
+struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false,upstreamRenderLogic=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0,lodDiagRequest=0,lodForcePinRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -47,6 +54,8 @@ ControlState parseControl(const std::string& raw){
  auto integerOf=[](const Json& j){if(j.type==Json::Null)return 0LL;require(j.type==Json::Number&&std::floor(j.number)==j.number&&std::abs(j.number)<=9007199254740991.,"control.json 计数值无效");return static_cast<long long>(j.number);};
  s.enabled=c.at("enabled").type==Json::Bool&&c.at("enabled").boolean;s.exportBones=integerOf(c.at("exportBones"));
  s.gimiGuideRequest=integerOf(c.at("gimiGuideRequest"));
+ s.lodDiagRequest=integerOf(c.at("lodDiagRequest"));
+ s.lodForcePinRequest=integerOf(c.at("lodForcePinRequest"));
  if(c.at("cameraFade").type==Json::String)s.cameraFadeMode=cameraFade::fromName(c.at("cameraFade").string);
  const auto& synthesis=c.at("synthesisButton");s.synthesisButton=synthesis.type==Json::Bool&&synthesis.boolean;
  s.hideUid=c.at("hideUid").type==Json::Bool&&c.at("hideUid").boolean;
@@ -66,6 +75,10 @@ ControlState parseControl(const std::string& raw){
    if(k.at("expires").type==Json::Number){auto until=integerOf(k.at("expires"));if(until>0)x.expires=uint64_t(until);}
    s.keys[model.first].push_back(x);}}
  s.logLevel=logThreshold(c);
+ const auto& exp=c.at("experiments");
+ if(exp.type==Json::Object){
+  s.upstreamRenderLogic=exp.at("upstreamRenderLogic").type==Json::Bool&&exp.at("upstreamRenderLogic").boolean;
+ }
  const auto& t=c.at("textureMods");if(t.type==Json::Object){
   s.tex.hash=vkcap::modeFrom(t.at("hashMode").type==Json::String?t.at("hashMode").string:std::string(),t.at("ibHash").type==Json::Bool&&t.at("ibHash").boolean,t.at("capture").type==Json::Bool&&t.at("capture").boolean);
   s.tex.capture=s.tex.hash>=vkcap::Mode::Collect;
@@ -194,6 +207,232 @@ std::string logicStatusJson(std::string json,const ControlState& ctl){
  json.pop_back();
  return json+",\"keys\":{"+ks+"},\"keyResults\":{"+results+"},\"liveVariables\":{"+vars+"}}";
 }
+void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vkcap::ShaderDrawSample>& samples,
+                        const std::string& chunk={}){
+ std::filesystem::create_directories(dir);
+ std::string complete;
+ for(size_t i=0;i<samples.size();i++){
+  const auto& sample=samples[i];
+  std::ostringstream report;
+  std::string formats;
+  for(auto format:sample.colorFormats){
+   if(!formats.empty()){formats+=',';}
+   formats+=std::to_string(format);
+  }
+  const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
+   if(!module)return {};
+   const auto* data=reinterpret_cast<const uint8_t*>(module->data());
+   const auto bytes=module->size()*sizeof(uint32_t);
+   const auto hash=hex8(vkcap::crc32c(0,data,bytes));
+   const auto file=((sample.evidence||!chunk.empty())?"native":std::to_string(first+i))+stage+hash+".spv";
+   const auto path=dir+"/"+file;
+   if(!std::filesystem::exists(path)){
+    if(chunk.empty()){write(path,data,bytes);}
+    else{writeAtomic(path,std::string(reinterpret_cast<const char*>(data),bytes));}
+   }
+   return {file,hash};
+  };
+  const auto [file,hash]=emit(sample.fragment,"-");
+  const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
+  const auto& draw=sample.draw;
+  report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
+        <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
+        <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
+        <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
+        <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+  if(const auto& evidence=sample.evidence){
+   const auto submitted=evidence->recording?evidence->recording->submitUs.load(std::memory_order_acquire):0;
+   if(evidence->recording){
+    report<<",\"recording\":"<<evidence->recording->id<<",\"windowCall\":"<<evidence->windowCall
+          <<",\"submittedUs\":"<<submitted;
+    if(submitted){
+     report<<",\"firstQueue\":"<<quote(hex(evidence->recording->queue))
+           <<",\"firstSubmitOrder\":"<<evidence->recording->submittedOrder
+           <<",\"executionsAtExport\":"<<evidence->recording->submittedCount.load(std::memory_order_relaxed);
+    }
+   }
+   const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
+   constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
+                                 "drawmulti","drawmultiindexed"};
+   report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
+         <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
+         <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
+         <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
+         <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
+   for(size_t j=0;j<evidence->arguments.size();++j){
+    if(j)report<<',';
+    if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
+    else{report<<evidence->arguments[j];}
+   }
+   report<<"],\"bindings\":[";
+   bool comma=false;
+   for(const auto& item:evidence->bindings){
+    if(std::exchange(comma,true))report<<',';
+    report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
+          <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
+    if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
+    report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+    if(evidence->textureProbe&&evidence->textureProbe->slot==item.slot&&item.hash==evidence->textureProbe->hash)
+     report<<",\"validationTexture\":true";
+    if(item.set)report<<",\"set\":"<<quote(hex(item.set))<<",\"setGeneration\":"<<item.setGeneration<<",\"dynamicOffset\":"<<item.dynamic;
+    if(item.width)report<<",\"width\":"<<item.width<<",\"height\":"<<item.height<<",\"format\":"<<item.format
+                       <<",\"mips\":"<<item.mips<<",\"layers\":"<<item.layers<<",\"baseMip\":"<<item.mip<<",\"baseLayer\":"<<item.layer;
+    if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
+    if(item.slot.kind==vkcap::ResourceKind::Constant){
+     const auto* snapshot=submitted?item.uniform.get():nullptr;
+     if(evidence->waterMode&&evidence->waterMode->slot==item.slot){
+      const auto offset=evidence->waterMode->byte;
+      const auto i=offset/4;
+      std::optional<uint32_t> bits;
+      if(snapshot&&std::string_view(snapshot->source)=="coherent-submit"){
+       const auto start=snapshot->id.relative/4;
+       if(i>=start&&i-start<snapshot->words.size())bits=snapshot->words[i-start];
+      }
+      else if(submitted&&i<item.words.size())bits=item.words[i];
+      report<<",\"waterModeByte\":"<<offset<<",\"waterModeBits\":"<<(bits?quote(hex8(*bits)):"null");
+     }
+     if(item.uniform)report<<",\"wordSource\":"<<quote(snapshot?snapshot->source:"unsubmitted");
+     report<<",\"words\":";
+     if(snapshot&&snapshot->words.size()*4==snapshot->id.bound.size&&std::string_view(snapshot->source)=="coherent-submit"){
+      report<<'[';
+      for(size_t j=0;j<snapshot->words.size();++j){
+       if(j)report<<',';
+       report<<quote(hex8(snapshot->words[j]));
+      }
+      report<<']';
+     }else if(item.words.empty()){report<<"null";}
+     else{
+      report<<'[';
+      for(size_t j=0;j<item.words.size();++j){
+       if(j)report<<',';
+       if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
+      }
+      report<<']';
+     }
+    }
+    report<<'}';
+   }
+   report<<']';
+  }
+  if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
+  report<<"}\n";
+  if(!chunk.empty()&&complete.size()+size_t(report.tellp())>192*1024)break;
+  complete+=report.str();
+ }
+ if(!chunk.empty()){writeAtomic(dir+"/"+chunk,complete);return;}
+ std::ofstream file(dir+"/draws.jsonl",std::ios::app);
+ file<<complete;file.flush();
+ require(bool(file),"无法写入 ShaderRegex 抓取清单");
+}
+
+// Advisory record locks work on Android shared storage even where flock
+// isn't available. If a session cannot be claimed, never prune its files.
+struct ValidationLease {
+ static constexpr const char* marker=".gibox-public-cache";
+ int fd=-1;
+ ValidationLease()=default;
+ ValidationLease(const ValidationLease&)=delete;
+ ValidationLease& operator=(const ValidationLease&)=delete;
+ ~ValidationLease(){if(fd>=0)::close(fd);}
+ bool take(const std::filesystem::path& dir,bool create){
+  const auto name=dir.filename().string();
+  fd=::open((dir/marker).c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|(create?O_CREAT|O_EXCL:0),0600);
+  struct stat st{};
+  struct flock lock{};
+  lock.l_type=F_WRLCK;lock.l_whence=SEEK_SET;
+  if(fd<0||::fstat(fd,&st)||!S_ISREG(st.st_mode)||::fcntl(fd,F_SETLK,&lock)<0)return false;
+  if(create)return ::write(fd,name.data(),name.size())==ssize_t(name.size());
+  char id[64]{};
+  return ::pread(fd,id,sizeof(id),0)==ssize_t(name.size())&&std::string_view(id,name.size())==name;
+ }
+};
+bool validationPayload(std::string_view name){
+ auto ends=[&](std::string_view suffix){return name.size()>=suffix.size()&&name.substr(name.size()-suffix.size())==suffix;};
+ if(ends(".tmp"))name.remove_suffix(4);
+ if(name=="session.json"||name=="events.json")return true;
+ if(name.substr(0,6)=="draws-"&&ends(".jsonl")&&name.size()>=13&&name.size()<=15)
+  return name.substr(6,name.size()-12).find_first_not_of("0123456789")==std::string_view::npos;
+ if(name.substr(0,7)!="native-"||!ends(".spv"))return false;
+ name.remove_prefix(7);
+ if(name.substr(0,3)=="vs-"||name.substr(0,3)=="cs-")name.remove_prefix(3);
+ return name.size()==12&&name.substr(0,8).find_first_not_of("0123456789abcdefABCDEF")==std::string_view::npos;
+}
+void pruneValidation(const std::filesystem::path& base){
+ namespace fs=std::filesystem;
+ // Locks are per process. Never open another local writer's lease.
+ const auto self=std::to_string(::getpid())+"-";
+ std::vector<std::pair<fs::file_time_type,fs::path>> old;
+ for(const auto& entry:fs::directory_iterator(base)){
+  const auto name=entry.path().filename().string();
+  const auto dash=name.find('-');
+  if(!dash||dash==std::string::npos||dash+1>=name.size()||name.size()>41||name.rfind(self,0)==0||
+     name.find_first_not_of("0123456789-")!=std::string::npos||name.rfind('-')!=dash||
+     !fs::is_directory(entry.symlink_status()))continue;
+  const auto marker=entry.path()/ValidationLease::marker;
+  if(fs::is_regular_file(fs::symlink_status(marker)))old.emplace_back(fs::last_write_time(marker),entry.path());
+ }
+ std::sort(old.rbegin(),old.rend());
+ unsigned kept=0;
+ for(const auto& dir:old){
+  ValidationLease lease;
+  if(!lease.take(dir.second,false)||kept++<2)continue;
+  for(const auto& item:fs::directory_iterator(dir.second)){
+   if(fs::is_regular_file(item.symlink_status())&&validationPayload(item.path().filename().string()))fs::remove(item.path());
+  }
+  fs::remove(dir.second/ValidationLease::marker);
+  std::error_code ec;
+  fs::remove(dir.second,ec); // Unrelated or user-added files always survive.
+ }
+}
+
+// This worker continues across loading screens. No filesystem access in Draw,
+// dispatch, QueueSubmit or Present. The user exports one bounded session.
+struct PublicAuditWriter {
+ ValidationLease lease;
+ std::string dir;
+ uint64_t at=0,epoch=0,lastEvent=0;
+ uint64_t savedWindows=0;
+ void poll(vkcap::Tracker& capture,const std::string& shared,uint64_t now){
+  if(!capture.publicAudit.enabled||now<at)return;
+  at=now+1000;
+  const auto base=shared+"/public-validation";
+  if(dir.empty()){
+   const auto name=std::to_string(::getpid())+"-"+std::to_string(clockMs());
+   const auto next=base+"/"+name;
+   std::filesystem::create_directories(next);
+   writeAtomic(next+"/session.json","{\"version\":1,\"session\":"+quote(name)+
+    ",\"clock\":\"monotonic_us\",\"origin\":\"vulkan\",\"startUs\":"+std::to_string(vkcap::PublicAudit::nowUs())+
+    ",\"subject\":\"Tracking,HealthBar,Offset\",\"submittedUsZero\":\"unconfirmed\","
+    "\"order\":\"first successful host submission per recording, not GPU completion\","
+    "\"windowCall\":\"sampled recording order, gaps can include uncaptured operations\"}");
+   writeAtomic(base+"/latest.txt",name);
+   dir=next;
+   try{if(lease.take(dir,true))pruneValidation(base);}
+   catch(const std::filesystem::filesystem_error&){capture.publicAudit.once("storage","Session cache cleanup incomplete");}
+   capture.publicAudit.event("session","Public component verification started");
+  }
+  auto samples=capture.takeShaderDraws();
+  if(!samples.empty()){
+   // Retain the first Offset/module observations even in a busy HUD window.
+   std::stable_partition(samples.begin(),samples.end(),[](const auto& sample){return !sample.evidence;});
+   const unsigned slot=vkcap::PublicAudit::windowSlot(savedWindows++);
+   writeShaderSamples(dir,0,samples,"draws-"+std::to_string(slot)+".jsonl");
+  }
+  const auto snapshot=capture.publicAudit.snapshot(lastEvent);
+  if(snapshot.serial){
+   std::string events="{\"version\":1,\"serial\":"+std::to_string(snapshot.serial)+",\"dropped\":"+
+    std::to_string(snapshot.dropped)+",\"panel\":"+quote(snapshot.display)+",\"events\":[";
+   for(const auto& row:snapshot.entries){
+    if(events.back()!='[')events+=',';
+    events+="{\"n\":"+std::to_string(row.serial)+",\"timeUs\":"+std::to_string(row.us)+
+            ",\"kind\":"+quote(row.kind)+",\"detail\":"+quote(row.detail)+"}";
+   }
+   writeAtomic(dir+"/events.json",events+"]}");
+   lastEvent=snapshot.serial;
+  }
+  capture.publicWindow(epoch++);
+ }
+};
 struct VulkanControlState {
  ControlState ctl;
  std::map<std::string,long long> keys;
@@ -207,6 +446,130 @@ struct VulkanControlState {
   vulkanSettings(ctl,open,choices,finish);
  }
  void route(){routeVulkanKeys(ctl,keys);}
+};
+
+// Read only the kernel counters exposed on this device. Missing counters are omitted.
+static std::string memoryReport(){
+ std::string out,line;
+ for(const char* path:{"/proc/meminfo","/proc/self/status"}){
+  std::ifstream in(path);
+  while(std::getline(in,line)){
+   const char* field=line.rfind("MemAvailable:",0)==0?"availableBytes":line.rfind("MemTotal:",0)==0?"ramBytes":
+                     line.rfind("VmRSS:",0)==0?"rssBytes":nullptr;
+   if(!field)continue;
+   std::istringstream parts(line);std::string label,unit;uint64_t kib=0;
+   if(parts>>label>>kib>>unit&&unit=="kB")out+=",\""+std::string(field)+"\":"+std::to_string(kib*1024);
+  }
+ }
+ return out;
+}
+
+// Sample only from the Vulkan control thread.
+// A registry publication resets the arrays, even if the names and indices did not change.
+struct ModPerfWriter {
+  struct Counts {uint64_t skin=0,texture=0,hits=0,misses=0,skips=0,planNs=0,planCalls=0,waitNs=0,prepareNs=0,logicNs=0,logicSetupNs=0,logicEvalNs=0,logicFinalizeNs=0,assembleNs=0;};
+ struct Row {Counts total,last;uint64_t lastAt=0,lastWindow=0,missSeq=0;const char* reason=nullptr;};
+ std::map<std::string,Row> previous;
+ std::shared_ptr<const vkcap::Profiles> skins;
+ uint64_t sampledAt=0,version=0,selection=0,submits=0,evictions=0;
+ bool initialized=false,enabled=false,ready=false;
+
+ void poll(vkcap::Tracker& gpu,const std::string& shared,uint64_t now,bool master){
+  constexpr uint64_t interval=3000;
+  std::shared_lock<std::shared_mutex> lock(gpu.registryMutex);
+  const bool available=gpu.enabled&&gpu.routesReady.load(std::memory_order_acquire);
+  const auto active=std::atomic_load(&gpu.activeSkins);
+  const bool reset=!initialized||enabled!=master||ready!=available||version!=gpu.registryVersion||
+                   selection!=gpu.renderSelection||skins!=active||now<sampledAt;
+  if(!reset&&now-sampledAt<interval)return;
+  const uint64_t span=reset||now-sampledAt>interval*2?0:now-sampledAt;
+  std::map<std::string,Row> rows;
+  if(master&&available){
+   if(gpu.allSkins)for(unsigned i:*active){
+    if(i>=gpu.skinMods.size()||i>=gpu.profileDraws.size()||i>=gpu.profileEvidence.size())continue;
+     auto& record=rows[gpu.skinMods[i]];
+     auto& row=record.total;
+    row.skin+=gpu.profileDraws[i].load(std::memory_order_relaxed);
+    row.hits+=gpu.profileEvidence[i].hits.load(std::memory_order_relaxed);
+     row.misses+=gpu.profileEvidence[i].misses.load(std::memory_order_acquire);
+     auto seq=gpu.profileEvidence[i].lastMissSeq.load(std::memory_order_acquire);
+     if(seq>record.missSeq){record.missSeq=seq;record.reason=gpu.profileEvidence[i].lastMiss.load(std::memory_order_relaxed);}
+     row.skips+=gpu.profileEvidence[i].skips.load(std::memory_order_relaxed);
+     row.planNs+=gpu.profileEvidence[i].planNs.load(std::memory_order_relaxed);
+      row.planCalls+=gpu.profileEvidence[i].planCalls.load(std::memory_order_relaxed);
+      row.waitNs+=gpu.profileEvidence[i].waitNs.load(std::memory_order_relaxed);
+      row.prepareNs+=gpu.profileEvidence[i].prepareNs.load(std::memory_order_relaxed);
+       row.logicNs+=gpu.profileEvidence[i].logicNs.load(std::memory_order_relaxed);
+       row.logicSetupNs+=gpu.profileEvidence[i].logicSetupNs.load(std::memory_order_relaxed);
+       row.logicEvalNs+=gpu.profileEvidence[i].logicEvalNs.load(std::memory_order_relaxed);
+       row.logicFinalizeNs+=gpu.profileEvidence[i].logicFinalizeNs.load(std::memory_order_relaxed);
+      row.assembleNs+=gpu.profileEvidence[i].assembleNs.load(std::memory_order_relaxed);
+   }
+   const auto textures=std::atomic_load(&gpu.activeRenderMods);
+   if(gpu.renderTextures)for(unsigned i:*textures){
+    if(i>=gpu.renderMods.size()||i>=gpu.renderDraws.size())continue;
+    rows[gpu.renderMods[i]].total.texture+=gpu.renderDraws[i].load(std::memory_order_relaxed);
+   }
+  }
+  version=gpu.registryVersion;selection=gpu.renderSelection;skins=active;
+  lock.unlock();
+  enabled=master;ready=available;sampledAt=now;initialized=true;
+  const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto delta=[span](uint64_t n,uint64_t old){return span&&n>=old?n-old:0;};
+   const auto queues=gpu.queueSubmits.load(std::memory_order_relaxed),evicted=gpu.gpuEvictions.load(std::memory_order_relaxed);
+   const auto perf=ms::performance::snapshot();
+  std::string json="{\"version\":1,\"writtenAtMs\":"+std::to_string(wall)+",\"windowMs\":"+std::to_string(span)+
+    ",\"enabled\":"+(master?"true":"false")+",\"ready\":"+(available?"true":"false")+",\"registryVersion\":"+std::to_string(version)+
+    ",\"gpuTextureBytes\":"+std::to_string(gpu.gpuTextureBytes.load(std::memory_order_relaxed))+
+    ",\"gpuGeometryBytes\":"+std::to_string(gpu.gpuGeometryBytes.load(std::memory_order_relaxed))+
+     ",\"gpuEvictions\":"+std::to_string(delta(evicted,evictions))+",\"queueSubmits\":"+std::to_string(delta(queues,submits))+memoryReport()+
+     ",\"budgetBytes\":"+std::to_string(perf.budgetBytes)+",\"budgetUsedBytes\":"+std::to_string(perf.budgetUsedBytes)+
+     ",\"textureLimitBytes\":"+std::to_string(perf.textureLimitBytes)+",\"textureUsedBytes\":"+std::to_string(perf.textureUsedBytes)+
+     ",\"sharedTextureBytes\":"+std::to_string(perf.sharedTextureBytes)+",\"sharedGeometryBytes\":"+std::to_string(perf.sharedGeometryBytes)+
+     ",\"frameSamples\":"+std::to_string(perf.frameSamples)+",\"fpsMilli\":"+std::to_string(perf.fpsMilli)+
+     ",\"avgFrameUs\":"+std::to_string(perf.avgFrameUs)+",\"p95FrameUs\":"+std::to_string(perf.p95FrameUs)+
+     ",\"p99FrameUs\":"+std::to_string(perf.p99FrameUs)+",\"mods\":[";
+  submits=queues;evictions=evicted;
+  for(auto& [name,row]:rows){
+   Counts d;
+   const auto prior=previous.find(name);
+   if(!reset&&prior!=previous.end()){
+    const auto& p=prior->second;
+    d={delta(row.total.skin,p.total.skin),delta(row.total.texture,p.total.texture),
+       delta(row.total.hits,p.total.hits),delta(row.total.misses,p.total.misses),delta(row.total.skips,p.total.skips),
+        delta(row.total.planNs,p.total.planNs),delta(row.total.planCalls,p.total.planCalls),
+        delta(row.total.waitNs,p.total.waitNs),delta(row.total.prepareNs,p.total.prepareNs),
+         delta(row.total.logicNs,p.total.logicNs),delta(row.total.logicSetupNs,p.total.logicSetupNs),
+         delta(row.total.logicEvalNs,p.total.logicEvalNs),delta(row.total.logicFinalizeNs,p.total.logicFinalizeNs),
+         delta(row.total.assembleNs,p.total.assembleNs)};
+    if(d.skin||d.texture){row.last=d;row.lastAt=wall;row.lastWindow=span;}
+    else{row.last=p.last;row.lastAt=p.lastAt;row.lastWindow=p.lastWindow;}
+   }
+   if(json.back()!='[')json+=',';
+   json+="{\"name\":"+quote(name);
+   if(d.misses&&row.reason)json+=",\"lastMiss\":"+quote(row.reason);
+   if(auto it=perf.mods.find(name);perf.registryVersion==version&&it!=perf.mods.end()){
+    json+=",\"geometryBytes\":"+std::to_string(it->second.geometryBytes)+",\"textureBytes\":"+std::to_string(it->second.textureBytes);
+   }
+    json+=",\"skips\":"+std::to_string(d.skips)+",\"planNs\":"+std::to_string(d.planNs)+",\"planCalls\":"+std::to_string(d.planCalls)+
+      ",\"waitNs\":"+std::to_string(d.waitNs)+",\"prepareNs\":"+std::to_string(d.prepareNs)+
+      ",\"logicNs\":"+std::to_string(d.logicNs)+",\"assembleNs\":"+std::to_string(d.assembleNs)+
+      ",\"logicSetupNs\":"+std::to_string(d.logicSetupNs)+",\"logicEvalNs\":"+std::to_string(d.logicEvalNs)+
+      ",\"logicFinalizeNs\":"+std::to_string(d.logicFinalizeNs)+
+     ",\"skinDraws\":"+std::to_string(d.skin)+",\"textureDraws\":"+std::to_string(d.texture)+
+     ",\"hits\":"+std::to_string(d.hits)+",\"misses\":"+std::to_string(d.misses)+
+     ",\"lastDrawAtMs\":"+std::to_string(row.lastAt)+",\"lastWindowMs\":"+std::to_string(row.lastWindow)+
+     ",\"lastSkinDraws\":"+std::to_string(row.last.skin)+",\"lastTextureDraws\":"+std::to_string(row.last.texture)+
+      ",\"lastSkips\":"+std::to_string(row.last.skips)+",\"lastPlanNs\":"+std::to_string(row.last.planNs)+",\"lastPlanCalls\":"+std::to_string(row.last.planCalls)+
+      ",\"lastWaitNs\":"+std::to_string(row.last.waitNs)+",\"lastPrepareNs\":"+std::to_string(row.last.prepareNs)+
+      ",\"lastLogicNs\":"+std::to_string(row.last.logicNs)+",\"lastAssembleNs\":"+std::to_string(row.last.assembleNs)+
+      ",\"lastLogicSetupNs\":"+std::to_string(row.last.logicSetupNs)+",\"lastLogicEvalNs\":"+std::to_string(row.last.logicEvalNs)+
+      ",\"lastLogicFinalizeNs\":"+std::to_string(row.last.logicFinalizeNs)+
+     ",\"lastHits\":"+std::to_string(row.last.hits)+",\"lastMisses\":"+std::to_string(row.last.misses)+"}";
+  }
+  previous.swap(rows);
+  writeAtomic(shared+"/mod-perf.json",json+"]}");
+ }
 };
 
 // Background thread for all file work. With threaded=false every job runs inline (host tests).
@@ -227,10 +590,82 @@ class Worker {
 };
 }
 
+struct MaterialControl {
+ const std::string session=std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+ std::string previous,target;
+ uint64_t pollAt=0,publishAt=0,lastVersion=0,requestId=0;
+ bool publishedMatch=false,publishedApply=false;
+ void poll(const std::string& dir,uint64_t now,bool enabled,uint64_t version){
+  if(now<pollAt)return;
+  pollAt=now+250;
+  const auto tick=matdiag::nowMs();
+  const auto wall=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  if(version!=lastVersion||!enabled||tick>=matdiag::deadline.load()){
+   if(!target.empty()){matdiag::select(0,0,0,0);target.clear();publishAt=0;}
+   lastVersion=version;
+  }
+  const auto file=dir+"/material-request.json";
+  const auto raw=exists(file)&&std::filesystem::file_size(file)<=2048?text(file):std::string{};
+  const bool changed=raw!=previous;
+  const bool firstMatch=!publishedMatch&&matdiag::matchedCount.load()!=0;
+  const bool firstApply=!publishedApply&&matdiag::appliedCount.load()!=0;
+  if(!changed&&now<publishAt&&!firstMatch&&!firstApply)return;
+  std::map<matdiag::Key,matdiag::Part> parts;
+  {
+   std::lock_guard<std::mutex> lock(matdiag::mutex);
+   if(matdiag::catalog==version&&enabled){
+    for(auto it=matdiag::parts.begin();it!=matdiag::parts.end();){
+     if(it->second.seenAt+12000<tick)it=matdiag::parts.erase(it);
+     else ++it;
+    }
+    parts=matdiag::parts;
+   }
+  }
+  auto id=[&](matdiag::Key key){return session+"-"+std::to_string(version)+"-"+std::to_string(key.first)+"-"+std::to_string(key.second);};
+  if(changed){
+   previous=raw;target.clear();matdiag::select(0,0,0,0);requestId=0;
+   if(!raw.empty()){
+    const auto req=JsonParser(raw).parse();
+    const auto requested=juint(req,"mode",0,6);
+    const auto until=req.at("until").number;
+    if(until>0&&until<9007199254740991.)requestId=uint64_t(until);
+    if(enabled&&requested&&until>wall&&until<=wall+60000){
+     for(const auto& [key,part]:parts)if(req.at("id").string==id(key)){
+      target=id(key);matdiag::select(key.first,key.second,version,requested,uint64_t(until-wall));break;
+     }
+    }
+   }
+  }
+  publishAt=now+1000;
+  std::string rows;
+  bool present=false;
+  for(const auto& [key,part]:parts){
+   const auto name=id(key);present|=target==name;
+   if(!rows.empty())rows+=',';
+   rows+="{\"id\":"+quote(name)+",\"mod\":"+quote(part.mod)+",\"pass\":"+quote(part.pass)+",\"profile\":"+std::to_string(key.first)+",\"slot\":"+std::to_string(key.second)+",\"age\":"+std::to_string(tick>part.seenAt?tick-part.seenAt:0)+"}";
+  }
+  if(!present&&!target.empty()){target.clear();matdiag::select(0,0,0,0);}
+  const auto applied=matdiag::appliedCount.load(),matched=matdiag::matchedCount.load();
+  std::string roles;
+  for(const auto& c:matdiag::channels){
+   if(!roles.empty())roles+=',';
+   roles+="["+std::to_string(c.plans.load())+","+std::to_string(c.restored.load())+","+std::to_string(c.slots.load())+"]";
+  }
+  writeAtomic(dir+"/material-status.json","{\"at\":"+std::to_string(wall)+",\"mode\":"+std::to_string(matdiag::selected.load())+
+    ",\"until\":"+std::to_string(requestId)+",\"matched\":"+std::to_string(matched)+
+    ",\"channels\":["+roles+"],\"indirect\":"+std::to_string(matdiag::indirect.load())+
+    ",\"target\":"+quote(target)+",\"applied\":"+std::to_string(applied)+",\"parts\":["+rows+"]}");
+  publishedMatch=matched!=0;publishedApply=applied!=0;
+ }
+};
+
 struct VulkanControl::Impl {
  explicit Impl(std::string path):shared(std::move(path)){}
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
+ PublicAuditWriter evidence;
+  ModPerfWriter modPerf;
+  MaterialControl material;
  uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
@@ -265,9 +700,20 @@ struct VulkanControl::Impl {
    const auto status=logicStatusJson("{\"active\":true}",control.ctl);
    if(status!=lastStatus||now>=statusAt){
     std::filesystem::create_directories(shared);
-    writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
+    // Android's shared storage can expose the previous inode's mtime after a
+    // rename. Publish the heartbeat in the same snapshot as the key receipts.
+    // Keep it out of the change comparison so idle polls do not rewrite it.
+    writeAtomic(shared+"/vulkan-status.json",withStatusHeartbeat(status));
+    lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
+   modPerf.poll(capture,shared,now,control.ctl.enabled);
+   try{
+    uint64_t version;
+    {std::shared_lock<std::shared_mutex> lock(capture.registryMutex);version=capture.registryVersion;}
+    material.poll(shared,now,control.ctl.enabled,version);
+   }catch(const std::exception&){matdiag::select(0,0,0,0);material.target.clear();}
+   evidence.poll(capture,shared,now);
    if(capture.inspectResources&&now>=resourceAt){
     resourceAt=now+1000;
     std::string lines;
@@ -330,7 +776,7 @@ struct Runtime::Impl {
  // ---- game thread only
  struct Owned {std::vector<uint32_t> handles;};
  struct Character {Ptr entity=0;unsigned runtime=0,config=0;} ch;
- ControlState ctl;std::vector<ModelInfo> models;long long exportSeen=0,boneRefreshDone=0;unsigned boneRefreshDoneId=0;
+ ControlState ctl;std::vector<ModelInfo> models;long long exportSeen=0,boneRefreshDone=0,lodDiagSeen=0,lodForcePinSeen=0;unsigned boneRefreshDoneId=0;
  Recent<std::pair<Ptr,uint32_t>,Fingerprint> fpCache{8192};
  Recent<std::pair<Ptr,Ptr>,std::string> rendererNames{2048};
  std::set<std::string> library;
@@ -603,78 +1049,7 @@ struct Runtime::Impl {
   shaderCaptureCount+=samples.size();
   worker.post([dir=shaderCaptureDir,first,samples=std::move(samples)]{
    try{
-    std::filesystem::create_directories(dir);
-    std::ofstream report(dir+"/draws.jsonl",std::ios::app);
-    require(bool(report),"无法打开 ShaderRegex 抓取清单");
-    for(size_t i=0;i<samples.size();i++){
-     const auto& sample=samples[i];
-     std::string formats;
-     for(auto format:sample.colorFormats){
-      if(!formats.empty()){formats+=',';}
-      formats+=std::to_string(format);
-     }
-     const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
-      if(!module)return {};
-      const auto* data=reinterpret_cast<const uint8_t*>(module->data());
-      const auto bytes=module->size()*sizeof(uint32_t);
-      const auto hash=hex8(vkcap::crc32c(0,data,bytes));
-      const auto file=(sample.evidence?"native":std::to_string(first+i))+stage+hash+".spv";
-      const auto path=dir+"/"+file;
-      if(!std::filesystem::exists(path)){write(path,data,bytes);}
-      return {file,hash};
-     };
-     const auto [file,hash]=emit(sample.fragment,"-");
-     const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
-     const auto& draw=sample.draw;
-     report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
-           <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
-           <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
-           <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
-           <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
-     if(const auto& evidence=sample.evidence){
-      const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
-      constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
-                                    "drawmulti","drawmultiindexed"};
-      report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
-            <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
-            <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
-            <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
-            <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
-      for(size_t j=0;j<evidence->arguments.size();++j){
-       if(j)report<<',';
-       if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
-       else{report<<evidence->arguments[j];}
-      }
-      report<<"],\"bindings\":[";
-      bool comma=false;
-      for(const auto& item:evidence->bindings){
-       if(std::exchange(comma,true))report<<',';
-       report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
-             <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
-       if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
-       report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
-       if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
-       if(item.slot.kind==vkcap::ResourceKind::Constant){
-        report<<",\"words\":";
-        if(item.words.empty()){report<<"null";}
-        else{
-         report<<'[';
-         for(size_t j=0;j<item.words.size();++j){
-          if(j)report<<',';
-          if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
-         }
-         report<<']';
-        }
-       }
-       report<<'}';
-      }
-      report<<']';
-     }
-     if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
-     report<<"}\n";
-    }
-    report.flush();
-    require(bool(report),"无法写入 ShaderRegex 抓取清单");
+    writeShaderSamples(dir,first,samples);
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture",dir+"，新增 "+std::to_string(samples.size())+" 个绘制样本");
    }catch(const std::exception& ex){
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture-error",ex.what());
@@ -829,7 +1204,7 @@ struct Runtime::Impl {
   return tied;}
  void texSay0(const std::string& key,const std::string& state,const std::string& line){if(ibSaid.insert(key).second)log(state,line);}
  void ibHashTick(uint64_t now){auto& T=vkcap::tracker();if(!T.enabled)return;if(!ibSince)ibSince=now;if(now<ibAt)return;ibAt=now+1000;
-  if(T.inspectShaders){shaderCaptureTick(T);}
+  if(T.inspectShaders&&!T.publicAudit.enabled){shaderCaptureTick(T);}
   if(T.probing())drawProbeTick(T,now);
   if(T.probeOnly.load(std::memory_order_relaxed))return;
   auto fresh=T.take();const bool full=ctl.tex.hash==vkcap::Mode::Full;
@@ -1083,7 +1458,7 @@ struct Runtime::Impl {
  struct RigidRef:Owned {Ptr native=0,filter=0,filterNative=0;};std::map<Ptr,RigidRef> rigidRefs;Owned rigidTypeRoots;
  Ptr meshGet(Ptr renderer){return skinnedRenderer(renderer)?e.get(abi::getMesh,renderer):0;}
  Fingerprint fingerprint(Ptr mesh,bool fresh=false){Ptr native=load<Ptr>(mesh+0x10);auto key=std::make_pair(native,load<uint32_t>(native+8));if(!fresh)if(auto* hit=fpCache.find(key))return *hit;
-  Ptr data=load<Ptr>(native+0x48);Fingerprint f;f.mesh=name(mesh);f.vertices=load<uint32_t>(data+0x74);f.submeshes=load<uint32_t>(data+0xc0);f.bones=uint32_t(load<uint64_t>(data+0xe0));
+  Ptr data=load<Ptr>(native+abi::meshData);require(data!=0,"Mesh 数据为空");Fingerprint f;f.mesh=name(mesh);f.vertices=load<uint32_t>(data+0x74);f.submeshes=load<uint32_t>(data+0xc0);f.bones=uint32_t(load<uint64_t>(data+0xe0));
   fpCache.put(key,f);return f;}
  // System.Type of SkinnedMeshRenderer, for FindObjectsOfType. Il2CppClass is laid out differently in this game, so the
  // offset B of byval_arg is found from two independent signs, read from the renderer class and from the element
@@ -1136,12 +1511,17 @@ struct Runtime::Impl {
 
  struct VulkanActivity {uint64_t draws=0,lastAt=0;};
  std::vector<VulkanActivity> vulkanActivity,vulkanTextureActivity;
+ struct SkinWindow {uint64_t hits=0,lastAt=0,reportedHits=0,reportedDraws=0,reportedMisses=0;};
+ std::vector<SkinWindow> skinWindows;
+ std::vector<std::string> keyboardSkins;
+ uint64_t nextSkinReport=0;
  std::vector<bool> vulkanFirstSkinSaid,vulkanWaitingSkinSaid,vulkanFirstTextureSaid,vulkanOriginalSaid;
  std::vector<unsigned> vulkanReportedUi;
  uint64_t vulkanStatusVersion=~0ull;
  void syncVulkanStatus(const vkcap::Tracker& gpu){
   if(vulkanStatusVersion==gpu.registryVersion)return;
   vulkanStatusVersion=gpu.registryVersion;
+  skinWindows.assign(gpu.skinMods.size(),{});nextSkinReport=0;
   vulkanActivity.assign(gpu.skinMods.size(),{});vulkanTextureActivity.assign(gpu.renderMods.size(),{});
   vulkanFirstSkinSaid.assign(gpu.skinMods.size(),false);vulkanWaitingSkinSaid.assign(gpu.skinMods.size(),false);
   vulkanFirstTextureSaid.assign(gpu.renderMods.size(),false);
@@ -1207,9 +1587,28 @@ struct Runtime::Impl {
   auto& capture=vkcap::tracker();
   {
    std::shared_lock<std::shared_mutex> lock(capture.registryMutex);syncVulkanStatus(capture);
+   keyboardSkins.clear();
+   const bool report=now>=nextSkinReport;
+   if(report)nextSkinReport=now+5000;
    if(capture.skinBackendReady())for(size_t i=0;i<capture.skinMods.size();i++){
    auto& activity=vulkanActivity[i];const auto count=capture.profileDraws[i].load(std::memory_order_relaxed);
-   if(!capture.skinActive(unsigned(i))){activity={count,0};continue;}
+   const bool enabled=capture.skinActive(unsigned(i));
+   if(i<capture.profileEvidence.size()){
+    auto& window=skinWindows[i];const auto& ev=capture.profileEvidence[i];
+    const auto hits=ev.hits.load(std::memory_order_relaxed),misses=ev.misses.load(std::memory_order_relaxed);
+    if(!enabled){window={hits,0,hits,count,misses};activity={count,0};continue;}
+    if(hits!=window.hits){window.hits=hits;window.lastAt=now;}
+    const auto& name=capture.skinMods[i];
+    if(window.lastAt&&now-window.lastAt<=750&&std::find(keyboardSkins.begin(),keyboardSkins.end(),name)==keyboardSkins.end())keyboardSkins.push_back(name);
+    if(report&&(hits!=window.reportedHits||count!=window.reportedDraws||misses!=window.reportedMisses)){
+     const auto why=ev.lastMiss.load(std::memory_order_relaxed);
+     log("vulkan-skin-window",name+" profile="+std::to_string(i)+" world="+std::to_string(ch.config)+
+         " hits="+std::to_string(hits-window.reportedHits)+" swaps="+std::to_string(count-window.reportedDraws)+
+         " misses="+std::to_string(misses-window.reportedMisses)+" last="+(misses!=window.reportedMisses&&why?why:"-"));
+     window.reportedHits=hits;window.reportedDraws=count;window.reportedMisses=misses;
+    }
+   }
+   if(!enabled){activity={count,0};continue;}
    if(count!=activity.draws)activity={count,now};
    if(activity.lastAt&&now-activity.lastAt<=1000){
     const auto& name=capture.skinMods[i];if(std::find(active.begin(),active.end(),name)==active.end())active.push_back(name);
@@ -1390,6 +1789,151 @@ struct Runtime::Impl {
  void forgetLibrary(unsigned id){auto k=std::to_string(id)+"|";for(auto it=library.begin();it!=library.end();){if(it->compare(0,k.size(),k)==0)it=library.erase(it);else ++it;}
   for(auto it=previewCaptures.begin();it!=previewCaptures.end();)it=previewCaptures.erase(it);}
  // Archive/party previews: resolve the preview avatar to its own character ID; capture only missing built-ins or an explicit refresh.
+ // Read the full-detail reference on the worker. A missing or partial record gives no route.
+ using LodRigs=std::vector<SkeletonRenderer>;
+ std::shared_ptr<const LodRigs> lodRigs;
+ std::string lodOwner;
+ std::vector<pcdb::Mesh> lodMeshes;
+ std::shared_ptr<const pcdb::DeviceMap> lodTable;
+ LodRigCache lodCache;
+ std::atomic<bool> lodRescan{false};
+ void lodOwnerChanged(const std::string& owner){
+  if(lodOwner==owner&&lodTable==bundledMap)return;
+  lodTable=bundledMap;lodMeshes.clear();
+  if(lodTable&&!owner.empty())lodTable->each([&](const auto& m){if(m.avatar==owner&&m.variant.rfind("as uploaded,",0)==0)lodMeshes.push_back(m);});
+  bool hit=false;
+  {
+   std::lock_guard<std::mutex> lock(sm);
+   lodOwner=owner;lodRigs=lodCache.lookup(owner);hit=bool(lodRigs);
+   if(lodMeshes.empty()||(!hit&&!lodCache.begin(owner)))return;
+  }
+  if(hit){log("vulkan-lod-cache",owner+" hit");return;}
+  worker.post([this,owner]{
+   LodRigCache::Snapshot rigs;
+   try{rigs=std::make_shared<LodRigs>(fullRig(shared+"/offline-skeletons.json",owner));}
+   catch(const std::exception& ex){log("vulkan-lod-library",ex.what());}
+   std::lock_guard<std::mutex> lock(sm);
+   lodCache.finish(owner,rigs);
+   if(rigs&&lodOwner==owner){lodRigs=std::move(rigs);lodRescan.store(true);}
+  });
+ }
+ std::optional<vkcap::LodRoute> worldLod(Ptr r,Ptr mesh,const Fingerprint& fp,const texdiag::MeshLayout& info,std::string& layout){
+  if(!ch.entity||!fp.vertices||!fp.bones||fp.bones>512||fp.submeshes!=info.subs.size()||info.vertexCount!=std::to_string(fp.vertices))return {};
+  const auto owner=avatarIdentity(r);if(owner.empty())return {};
+  lodOwnerChanged(owner);
+  std::shared_ptr<const LodRigs> rigs;
+  {std::lock_guard<std::mutex> lock(sm);rigs=lodRigs;}
+  if(!rigs){layout+=" rig-pending";return {};}
+  const auto rn=normalize(name(r));const auto base=meshName(fp.mesh);
+  const SkeletonRenderer* full=nullptr;
+  for(const auto& rec:*rigs){
+   if(normalize(rec.name)!=rn||meshName(rec.target.mesh)!=base||rec.target.submeshes!=fp.submeshes)continue;
+   if(full)return {};
+   full=&rec;
+  }
+  if(!full){layout+=" no-rig";return {};}
+  vkcap::LodRoute route;route.evidence={fp.vertices,fp.bones,full->target.vertices,full->target.bones};
+  for(auto& sub:info.subs)route.live.emplace_back(sub.start,sub.count);
+  for(const auto& m:lodMeshes){
+   if(m.renderer!=rn||meshName(m.mesh)!=base||m.subs.size()!=fp.submeshes)continue;
+   auto hash=vkcap::drawHash(m.ib);if(!hash)continue;
+   if(lowerLod(m.mesh)){
+    if(pcdb::lower(m.mesh)==pcdb::lower(fp.mesh)&&m.vertices==fp.vertices&&(!m.bones||m.bones==fp.bones)&&m.subs==route.live)
+     route.liveHashes.insert(*hash);
+   }else if(m.vertices==full->target.vertices&&(!m.bones||m.bones==full->target.bones)){
+    if(!route.full.empty()&&route.full!=m.subs)return {};
+    route.full=m.subs;route.fullHashes.insert(*hash);
+   }
+  }
+  if(route.liveHashes.empty()||route.fullHashes.empty()){layout+=" no-hash";return {};}
+  for(const auto* ranges:{&route.live,&route.full}){
+   uint64_t next=0;for(auto [start,n]:*ranges){if(start!=next||!n||n%3)return {};next+=n;}
+   if(next>(1u<<20))return {};
+  }
+  Owned roots;bool same=false;
+  try{
+   Ptr ba=bonesGet(r);if(ba)pin(roots,ba);auto bones=pointers(ba,512);
+   Ptr binds=e.get(abi::getBindposes,mesh);if(binds)pin(roots,binds);
+   std::vector<std::string> names;
+   for(auto b:bones){if(!alive(b))break;names.push_back(name(b));}
+   same=names.size()==fp.bones&&lodPalette(*full,names,arrayBytes(binds,64,512))&&meshGet(r)==mesh;
+  }catch(...){freeOwned(roots);throw;}
+  freeOwned(roots);
+  layout+=" bones="+std::to_string(fp.bones)+"/"+std::to_string(full->target.bones)+(same?" lod-ready":" palette-mismatch");
+  if(!same)return {};
+  return route;
+ }
+ unsigned rangeCharacter=0;
+ bool rangeUpstream=false;
+ uint64_t rangeProbeAt=0,rangeChangedAt=0;
+ Ptr rangeEntity=0;
+ unsigned rangeRuntime=0;
+ using MeshIdentity=std::array<Ptr,4>;
+ std::vector<MeshIdentity> rangeMeshes;
+ std::shared_ptr<const pcdb::DeviceMap> rangeTable;
+ bool rangeReady=false,rangeIncomplete=false;
+ std::string lastWorldLayout;
+ void worldIndexTick(uint64_t now){
+  const unsigned id=ctl.enabled?ch.config:0;
+  const bool upstream=ctl.upstreamRenderLogic;
+  const bool modeChanged=upstream!=rangeUpstream;
+  if(upstream){
+   if(!modeChanged&&!rangeCharacter&&rangeMeshes.empty())return;
+   rangeUpstream=true;rangeCharacter=0;rangeEntity=0;rangeRuntime=0;rangeTable.reset();
+   rangeReady=false;rangeIncomplete=false;rangeMeshes.clear();lodRescan.store(false);
+   vkcap::tracker().setWorldRanges({},{});
+   const std::string layout="mode=upstream world="+std::to_string(id);
+   if(layout!=lastWorldLayout){lastWorldLayout=layout;log("vulkan-world-layout",layout);}
+   return;
+  }
+  const bool refreshed=lodRescan.exchange(false);
+  const bool changed=modeChanged||id!=rangeCharacter||(id&&(rangeEntity!=ch.entity||rangeRuntime!=ch.runtime||rangeTable!=bundledMap));
+  if(!changed&&!refreshed&&(!id||now<rangeProbeAt))return;
+  if(changed){rangeChangedAt=now;rangeReady=false;}
+  rangeUpstream=false;rangeCharacter=id;rangeEntity=ch.entity;rangeRuntime=ch.runtime;rangeTable=bundledMap;
+  const auto elapsed=now-rangeChangedAt;
+  rangeProbeAt=now+(elapsed<1200?100:500);
+  vkcap::Tracker::WorldRanges ranges;std::vector<vkcap::LodRoute> lods;
+  std::string layout="mode=lod1-compat world="+std::to_string(id);
+  if(id)try{
+   // Unity may swap renderers after the entity event. Compare identities only;
+   // never dereference a pointer retained from a previous probe.
+   std::vector<MeshIdentity> currentMeshes;
+   for(auto r:worldRenderers()){
+    if(!alive(r))continue;
+    const auto mesh=meshGet(r);if(!alive(mesh))continue;
+    currentMeshes.push_back({r,load<Ptr>(r+0x10),mesh,load<Ptr>(mesh+0x10)});
+   }
+   std::sort(currentMeshes.begin(),currentMeshes.end());
+   if(!changed&&!refreshed&&!rangeIncomplete&&currentMeshes==rangeMeshes)return;
+   rangeMeshes.swap(currentMeshes);rangeIncomplete=false;
+   std::set<Ptr> seen;
+   for(const auto& entry:rangeMeshes){
+    const auto r=entry[0],mesh=entry[2];if(!seen.insert(mesh).second)continue;
+    texdiag::MeshLayout info;texDiagMesh(mesh,info);
+    if(info.status!="read"){rangeIncomplete|=elapsed<1200;continue;}
+    uint64_t total=0;
+    for(const auto& sub:info.subs)total=std::max(total,uint64_t(sub.start)+sub.count);
+    if(!total||total>(1u<<20))continue;
+    const auto fp=fingerprint(mesh,true);
+    layout+=" "+fp.mesh+"("+std::to_string(total)+")";
+    if(lowerLod(fp.mesh))try{
+     if(auto route=worldLod(r,mesh,fp,info,layout))lods.push_back(std::move(*route));
+    }catch(const std::exception& ex){layout+=" lod-error="+std::string(ex.what());}
+    for(const auto& sub:info.subs){
+     if(!sub.count||sub.count%3)continue;
+     layout+=" "+std::to_string(sub.start)+"+"+std::to_string(sub.count);
+     ranges[uint32_t(sub.count)].emplace(uint32_t(sub.start),uint32_t(total));
+    }
+   }
+  }catch(const std::exception& ex){rangeIncomplete=true;ranges.clear();lods.clear();layout+=" error="+std::string(ex.what());}
+  if(!rangeReady&&!lods.empty()){
+   rangeReady=true;
+   log("vulkan-lod-ready","world="+std::to_string(id)+" routes="+std::to_string(lods.size())+" elapsed_ms="+std::to_string(elapsed));
+  }
+  vkcap::tracker().setWorldRanges(std::move(ranges),std::move(lods));
+  if(layout!=lastWorldLayout){lastWorldLayout=layout;log("vulkan-world-layout",layout);}
+ }
  uint64_t previewScanAt=0;
  void previewTick(uint64_t now){
   if(now<previewScanAt){return;}previewScanAt=now+2000;
@@ -1446,6 +1990,8 @@ struct Runtime::Impl {
   catch(const std::exception& ex){log("lod-pin-error",it->second.where+"：恢复失败："+ex.what());}
   e.call<void>(abi::unpin,it->second.handle);lodPins.erase(it);}
  void lodUnpinAll(const char* why){std::vector<Ptr> all;for(auto& kv:lodPins)all.push_back(kv.first);for(Ptr l:all)lodUnpin(l,why);lodSearched.clear();lodNoneSaid.clear();}
+ struct LodCheck {Ptr native=0;uint64_t since=0;unsigned attempts=0;};
+ std::map<Ptr,LodCheck> lodChecks;
  void lodPinTick(uint64_t now){
   if(now<lodPinAt){return;}
   lodPinAt=now+1000;
@@ -1466,12 +2012,32 @@ struct Runtime::Impl {
    }
   }
   if(mine)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  // A paused request for level zero does not guarantee that the mesh has arrived.
+  std::set<Ptr> watched;
+  auto verify=[&](Ptr loader,Ptr renderer){
+   if(!skinnedRenderer(renderer))return;
+   const Ptr mesh=meshGet(renderer);if(!alive(mesh))return;
+   const auto actual=fingerprint(mesh,true).mesh;
+   if(!lowerLod(actual))return;
+   if(!watched.insert(loader).second)return;
+   auto& check=lodChecks[loader];const Ptr native=load<Ptr>(loader+0x10);
+   if(check.native!=native){
+    check={native,now,0};
+    log("lod-verify","requested=0 mesh="+actual+" world="+std::to_string(ch.config));
+   }
+   if(check.attempts>=3||now-check.since<2000u*(1u<<check.attempts))return;
+   check.since=now;++check.attempts;
+   const unsigned level=e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff;
+   log("lod-retry","mesh="+actual+" current="+std::to_string(level)+" attempt="+std::to_string(check.attempts));
+   e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));
+  };
   std::vector<Ptr> drop;
   for(auto& [loader,pin]:lodPins){
    for(auto it=pin.renderers.begin();it!=pin.renderers.end();){if(!renderers.count(it->first)||load<Ptr>(it->first+0x10)!=it->second)it=pin.renderers.erase(it);else ++it;}
    if(pin.renderers.empty()){drop.push_back(loader);continue;}
    if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native){for(auto& [renderer,native]:pin.renderers){(void)native;lodSearched.erase(renderer);}drop.push_back(loader);continue;}
-   try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}}
+   try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}
+    else if(held==0)for(const auto& entry:pin.renderers)verify(loader,entry.first);}
    catch(const std::exception& ex){log("lod-pin-error",pin.where+"："+ex.what());}
   }
   for(Ptr l:drop)lodUnpin(l,"该角色不再被替换");
@@ -1481,20 +2047,155 @@ struct Runtime::Impl {
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
     for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
      const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已固定在完整模型（LOD0），不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
+     if(held==0){lodSearched[r].second=now+1000;verify(l,r);continue;}
+     if(held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+"：无法确认游戏原来固定的 LOD");lodSearched[r].second=now+30000;continue;}
      LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
      p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
      try{e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
      lodPins.emplace(l,std::move(p));
      log("lod-pin",where+"：固定在完整模型（LOD0，"+(held>=0?"游戏原固定在 LOD"+std::to_string(held)+"，结束后恢复":"原为自动切换")+(before<=7?"，当前显示 LOD"+std::to_string(before):"")+"），"+rendererName(r)+" 不再切换到低精度网格");}}
    catch(const std::exception& ex){lodSearched[r].second=now+30000;log("lod-pin-error",rendererName(r)+"："+ex.what());}}
+  for(auto it=lodChecks.begin();it!=lodChecks.end();)if(!watched.count(it->first))it=lodChecks.erase(it);else ++it;
   for(auto it=lodSearched.begin();it!=lodSearched.end();)if(!renderers.count(it->first)){lodNoneSaid.erase(it->first);it=lodSearched.erase(it);}else ++it;}
+ void forceLodPinNow(){
+  unsigned kicked=0;
+  if(lodApiReady()){
+   for(auto& [loader,pin]:lodPins){
+    if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native)continue;
+    bool hasLower=false;
+    for(const auto& [r,rn]:pin.renderers){
+     if(!alive(r)||load<Ptr>(r+0x10)!=rn||!skinnedRenderer(r))continue;
+     const Ptr mesh=meshGet(r);
+     if(alive(mesh)&&lowerLod(fingerprint(mesh,true).mesh)){hasLower=true;break;}
+    }
+    if(hasLower){
+     try{e.call<void>(abi::lodResume,loader,Ptr(0));e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));++kicked;}
+     catch(const std::exception& ex){log("lod-pin-error",pin.where+"：强制重锁失败："+ex.what());}
+    }
+   }
+  }
+  lodSearched.clear();lodNoneSaid.clear();lodChecks.clear();
+  lodPinAt=0;rangeProbeAt=0;lodRescan.store(true);
+  log("lod-force-pin","world="+std::to_string(ch.config)+" kicked="+std::to_string(kicked));
+ }
+ void captureLodDiag(long long seq){
+  auto hex32=[](uint32_t v){char b[16];std::snprintf(b,sizeof(b),"%08x",v);return std::string(b);};
+  const std::string mode=ctl.upstreamRenderLogic?"upstream":"lod1-compat";
+  const std::string outfit=worldOutfit();
+  std::set<std::string> targetMods;
+  for(const auto& m:models){
+   if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end())continue;
+   bool match=ch.config&&(m.id==ch.config&&outfitMatchesWorld(m));
+   if(!match&&ch.config)for(const auto& [id,o]:m.lodTargets)if(id==ch.config&&(o.empty()||o==outfit)){match=true;break;}
+   if(match)targetMods.insert(m.name);
+  }
+  std::string body;
+  unsigned rCount=0,lowerCount=0;
+  std::vector<Ptr> rs;
+  if(ch.entity)try{rs=worldRenderers();}catch(const std::exception& ex){body+="worldRenderers error: "+std::string(ex.what())+"\n";}
+  std::set<Ptr> seenMesh;
+  for(Ptr r:rs){
+   if(!alive(r))continue;
+   const Ptr mesh=meshGet(r);if(!alive(mesh)||!seenMesh.insert(mesh).second)continue;
+   ++rCount;
+   const auto fp=fingerprint(mesh,true);
+   const bool isLower=lowerLod(fp.mesh);
+   if(isLower)++lowerCount;
+   texdiag::MeshLayout info;texDiagMesh(mesh,info);
+   body+="renderer["+std::to_string(rCount-1)+"]: "+rendererName(r)+" mesh="+fp.mesh+(isLower?" [LOWER_LOD]":" [FULL]")
+       +" v="+std::to_string(fp.vertices)+" sub="+std::to_string(fp.submeshes)+" b="+std::to_string(fp.bones)
+       +" layout="+info.status;
+   if(!info.subs.empty()){
+    body+=" ranges=[";
+    for(size_t i=0;i<info.subs.size();++i)body+=(i?",":"")+std::to_string(info.subs[i].start)+"+"+std::to_string(info.subs[i].count);
+    body+="]";
+   }
+   body+="\n";
+   if(lodApiReady()){
+    try{
+     auto loaders=lodLoadersOf(r);
+     if(loaders.empty()){body+="  loader: none\n";}
+     else for(const auto& [l,where]:loaders){
+      const uint32_t selfPaused=e.call<uint32_t>(abi::lodSelfPaused,l,Ptr(0));
+      const int held=lodHeldLevel(l);
+      const unsigned cur=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
+      std::string rawInfo;
+      if(!e.resolver){
+       const Ptr ln=load<Ptr>(l+0x10);
+       if(ln)rawInfo=" b93="+std::to_string(unsigned(load<uint8_t>(ln+0x93)));
+      }
+      body+="  loader: "+where+" selfPaused="+std::to_string(selfPaused&1)+" held="+std::to_string(held)
+          +rawInfo+" cur="+std::to_string(cur)+(lodPins.count(l)?" pinned=yes":" pinned=no")+"\n";
+     }
+    }catch(const std::exception& ex){body+="  loader: error="+std::string(ex.what())+"\n";}
+   }else{
+    std::string bad;
+    if(!e.resolver)for(abi::Offset o:{abi::componentByName,abi::lodPause,abi::lodResume,abi::lodSelfPaused,abi::lodCurrent}){
+     uint32_t w=load<uint32_t>(e.base+abi::at(o));
+     if((w&0xfc000000u)!=0x14000000u)bad+=(bad.empty()?"":",")+hex(abi::at(o))+"="+hex(w);
+    }
+    body+="  loader: api-unavailable("+bad+")\n";
+   }
+   const auto owner=avatarIdentity(r);
+   if(!owner.empty())lodOwnerChanged(owner);
+   std::shared_ptr<const LodRigs> rigs;
+   {std::lock_guard<std::mutex> lock(sm);rigs=lodRigs;}
+   const auto rn=normalize(name(r));const auto base=meshName(fp.mesh);
+   const SkeletonRenderer* full=nullptr;
+   if(rigs){
+    for(const auto& rec:*rigs){
+     if(normalize(rec.name)==rn&&meshName(rec.target.mesh)==base&&rec.target.submeshes==fp.submeshes){full=&rec;break;}
+    }
+   }
+   body+="  offlineRig: ";
+   if(!rigs)body+="pending(owner="+owner+")";
+   else if(!full)body+="none(owner="+owner+" rn="+rn+" base="+base+")";
+   else body+="full="+full->target.mesh+"("+std::to_string(full->target.vertices)+"v/"+std::to_string(full->target.bones)+"b)";
+   std::vector<std::pair<uint32_t,uint32_t>> liveSubs;
+   for(const auto& s:info.subs)liveSubs.emplace_back(s.start,s.count);
+   std::set<uint32_t> liveH,fullH;
+   for(const auto& m:lodMeshes){
+    if(m.renderer!=rn||meshName(m.mesh)!=base||m.subs.size()!=fp.submeshes)continue;
+    auto h=vkcap::drawHash(m.ib);if(!h)continue;
+    if(lowerLod(m.mesh)){
+     if(pcdb::lower(m.mesh)==pcdb::lower(fp.mesh)&&m.vertices==fp.vertices&&(!m.bones||m.bones==fp.bones)&&m.subs==liveSubs)liveH.insert(*h);
+    }else if(full&&m.vertices==full->target.vertices&&(!m.bones||m.bones==full->target.bones))fullH.insert(*h);
+   }
+   body+=" liveH=[";bool first=true;for(auto h:liveH){body+=(first?"":",")+hex32(h);first=false;}
+   body+="] fullH=[";first=true;for(auto h:fullH){body+=(first?"":",")+hex32(h);first=false;}
+   body+="]\n";
+   if(isLower&&full){
+    Owned roots;
+    try{
+     Ptr ba=bonesGet(r);if(ba)pin(roots,ba);auto bones=pointers(ba,512);
+     Ptr binds=e.get(abi::getBindposes,mesh);if(binds)pin(roots,binds);
+     std::vector<std::string> names;for(auto b:bones){if(!alive(b))break;names.push_back(name(b));}
+     body+="  palette: "+lodPaletteDiff(*full,names,arrayBytes(binds,64,512))+"\n";
+    }catch(const std::exception& ex){body+="  palette: error="+std::string(ex.what())+"\n";}
+    freeOwned(roots);
+   }
+  }
+  std::string header="#seq="+std::to_string(seq)+" char="+std::to_string(ch.config)
+      +" outfit="+(outfit.empty()?"none":outfit)+" mode="+mode
+      +" enabled="+(ctl.enabled?"1":"0")+" renderers="+std::to_string(rCount)
+      +" lowerLod="+std::to_string(lowerCount)+" build="+std::string(abi::buildId)+"\n";
+  if(!targetMods.empty()){
+   header+="mods:";for(const auto& m:targetMods)header+=" "+m;header+="\n";
+  }
+  const std::string report=header+body+vkcap::tracker().lodDiagSummary(targetMods);
+  log("lod-diag-snapshot","seq="+std::to_string(seq)+" char="+std::to_string(ch.config)+" mode="+mode+" lowerLod="+std::to_string(lowerCount)+"/"+std::to_string(rCount));
+  auto dir=shared;
+  worker.post([dir,report]{writeAtomic(dir+"/lod-diag.txt",report);});
+ }
 
  // ---------------------------------------------------------------- status
  void status(const std::string& state,const std::string& detail,const std::vector<std::string>& active,const std::vector<std::string>& errors){
   const std::string model=active.empty()?std::string{}:active.front();
   auto list=[](const std::vector<std::string>& v){std::string s="[";for(size_t i=0;i<v.size();i++)s+=(i?",":"")+quote(v[i]);return s+"]";};
   std::string s="{\"state\":"+quote(state)+",\"detail\":"+quote(detail)+",\"characterId\":"+std::to_string(ch.config)+",\"model\":"+quote(model)+",\"models\":"+list(active)+",\"errors\":"+list(errors)+",\"scan\":"+quote(rendererTypeObject?"ok":"pending")+",\"buildId\":"+quote(abi::buildId)+"}";
+  if((state=="active"||state=="waiting")&&!keyboardSkins.empty()){
+   s.pop_back();s+=",\"keyboardSkins\":"+list(keyboardSkins)+"}";
+  }
   std::string refreshState,refreshDetail;
   if(ctl.refreshBones){
    if(!boneRefreshPending()){refreshState="complete";refreshDetail="骨骼已重新采集";}
@@ -1507,7 +2208,7 @@ struct Runtime::Impl {
   if(full==lastStatus&&tickAt<statusHeartbeatAt)return;
   lastStatus=full;statusHeartbeatAt=tickAt+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
-  auto dir=shared;worker.post([dir,full]{write(dir+"/status.json.tmp",full);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");});}
+  auto dir=shared;worker.post([dir,snapshot=withStatusHeartbeat(full)]{writeAtomic(dir+"/status.json",snapshot);});}
 
  // ---------------------------------------------------------------- tick
  bool boneRefreshPending()const{return ctl.refreshBones&&(boneRefreshDone!=ctl.refreshBones||boneRefreshDoneId!=ctl.refreshBonesCharacter);}
@@ -1531,7 +2232,7 @@ struct Runtime::Impl {
    else{if(b.library)library.erase(key);auto& last=b.library?libraryError[b.id]:manualWait;if(last!=b.error){last=b.error;log(b.library?"bone-library-error":"bone-export-error",std::to_string(b.id)+"："+b.error+"；自动重试");}}}
   // A bone export is a request made while the game runs: the count found at start-up is not one.
   const bool openGuide=control&&controlSeen&&control->enabled&&control->gimiGuideRequest>ctl.gimiGuideRequest;
-  if(control&&!controlSeen){controlSeen=true;exportSeen=control->exportBones;
+  if(control&&!controlSeen){controlSeen=true;exportSeen=control->exportBones;lodDiagSeen=control->lodDiagRequest;lodForcePinSeen=control->lodForcePinRequest;
    // Key presses already in control.json were made before this game start: taken as done, never replayed.
    for(auto& kv:control->keys)for(auto& k:kv.second)keySeen[kv.first]=std::max(keySeen[kv.first],k.seq);}
   if(control&&control->exportBones!=exportSeen&&control->exportBones!=ctl.exportBones){boneCandidate.clear();manualRetryAt=0;manualWait.clear();}
@@ -1579,9 +2280,16 @@ struct Runtime::Impl {
     libraryRetry[ch.config]=now+500;
     try{if(!exportBones(now,true)){libraryRetry[ch.config]=now+500;auto& last=libraryWait[ch.config];if(last.first!=exportWait||now>=last.second+30000){last={exportWait,now};log("bone-library-wait",std::to_string(ch.config)+(exportWait.empty()?"":"："+exportWait));}}}
     catch(const std::exception& ex){libraryRetry[ch.config]=now+500;auto& last=libraryError[ch.config];if(last!=ex.what()){last=ex.what();log("bone-library-error",std::to_string(ch.config)+"："+ex.what()+"；自动重试");}}}
+   if(ctl.lodForcePinRequest>lodForcePinSeen){lodForcePinSeen=ctl.lodForcePinRequest;forceLodPinNow();}
+   worldIndexTick(now);
    if(ctl.enabled||bonePolicy||boneRefreshPending())previewTick(now);
-   if(!ctl.enabled){if(!lodPins.empty())lodUnpinAll("模型替换已关闭");status("disabled","",{},{});inTick=false;return;}
+   if(!ctl.enabled){
+    if(!lodPins.empty())lodUnpinAll("模型替换已关闭");
+    if(ctl.lodDiagRequest>lodDiagSeen){lodDiagSeen=ctl.lodDiagRequest;tickPhase="LOD 诊断";try{captureLodDiag(lodDiagSeen);}catch(const std::exception& ex){log("lod-diag-error",ex.what());}}
+    status("disabled","",{},{});inTick=false;return;
+   }
    tickPhase="LOD 固定";lodPinTick(now);
+   if(ctl.lodDiagRequest>lodDiagSeen){lodDiagSeen=ctl.lodDiagRequest;tickPhase="LOD 诊断";try{captureLodDiag(lodDiagSeen);}catch(const std::exception& ex){log("lod-diag-error",ex.what());}}
    std::vector<std::string> active;
    const auto waiting=vulkanModelStatus(active,now);
    vulkanTextureStatus(active,now);vulkanFirstSkinTimes();

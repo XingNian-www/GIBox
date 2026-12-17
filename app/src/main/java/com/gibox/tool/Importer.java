@@ -54,9 +54,9 @@ public final class Importer {
             @Override public String name() { return source.getName(); }
             @Override public void copyTo(File dir, StringBuilder log) throws Exception {
                 if (!source.exists()) throw new IllegalArgumentException("找不到：" + source);
-                if (source.isFile() && source.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) { ModLibrary.unzip(source, dir); log.append("已解压：").append(source.getName()).append('\n'); }
+                if (source.isFile() && !stripZip(name()).equals(name())) { ModLibrary.unpack(source, dir); log.append("已解压：").append(source.getName()).append('\n'); }
                 else if (source.isDirectory()) { copy(source, dir, 0); log.append("已复制：").append(source).append('\n'); }
-                else throw new IllegalArgumentException("请选择 MOD 的 .zip 压缩包（rar / 7z 请先重新压缩成 .zip）");
+                else throw new IllegalArgumentException("请选择 MOD 的 ZIP 或 7z 压缩包");
             }
         };
     }
@@ -69,7 +69,13 @@ public final class Importer {
         File root = pendingRoot(modsRoot); if (!root.isDirectory() && !root.mkdirs()) throw new IllegalStateException("无法创建：" + root);
         File dir = new File(root, ModLibrary.modelName(stripZip(source.name()))); ModelConverter.remove(dir);
         if (!dir.mkdirs()) throw new IllegalStateException("无法创建：" + dir);
-        try { source.copyTo(dir, log); ModLibrary.check(dir); return dir; }
+        try {
+            source.copyTo(dir, log);
+            ModLibrary.check(dir);
+            HashHistory.Stats updated = HashHistory.updateMod(dir, log);
+            if (updated.changedFiles > 0) log.append("已按 7.2 修复映射更新旧版哈希：").append(updated.summary()).append('\n');
+            return dir;
+        }
         catch (Exception e) { ModelConverter.remove(dir); throw e; }
     }
     /** Moves a prepared mod to Mods/<name>, replacing a previous copy of that name; the old copy's modelswap.txt is kept. */
@@ -86,7 +92,10 @@ public final class Importer {
     public static void discard(File pending) { try { if (pending != null) ModelConverter.remove(pending); } catch (Exception ignored) {} }
     /** Leftovers of imports that were never confirmed (app closed on the character page). */
     public static void discardAll(File modsRoot) { discard(pendingRoot(modsRoot)); }
-    static String stripZip(String n) { return n.toLowerCase(Locale.ROOT).endsWith(".zip") ? n.substring(0, n.length() - 4) : n; }
+    static String stripZip(String n) {
+        String lower = n.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".zip") || lower.endsWith(".7z") ? n.substring(0, n.lastIndexOf('.')) : n;
+    }
 
     /**
      * Copies a mod folder, or unpacks a .zip, into modsRoot/name in one step (prepare + commit). A folder that already
@@ -149,6 +158,10 @@ public final class Importer {
     /** The ordinary import route. The library labels never supply conversion inputs. */
     public static Result convertAuto(File mod, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder,
                                      StringBuilder log, boolean use3dm) throws Exception {
+        return convertAuto(mod,modelsRoot,boneRoot,decoder,log,use3dm,null);
+    }
+    public static Result convertAuto(File mod,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
+                                     StringBuilder log,boolean use3dm,ModelConverter.BoneReview review)throws Exception{
         File shared=boneRoot.getAbsoluteFile().getParentFile();
         TextureMod.prepareComponents(shared,decoder,log);
         String name=ModLibrary.modelName(ModLibrary.overrides(mod).getOrDefault("name",mod.getName()));
@@ -184,10 +197,12 @@ public final class Importer {
         if(meshes.size()==1&&entries.size()==1&&dedicated==0&&!ModConfig.standaloneTextures(main)){
             File src=ModConfig.switchedOn(mod,main);
             if(SceneModels.otherHashes(ModelConverter.overrideHashes(src,main))){
-                return SceneModels.convert(mod,src,main,dest,shared,decoder,log);
+                return SceneModels.convert(mod,src,main,dest,shared,decoder,log,review);
             }
             Result result=new Result();
-            result.model=ModelConverter.convert(mod,null,dest,0,directOptions(mod,main,shared,use3dm,false),decoder,log);
+            ModelConverter.Options options=directOptions(mod,main,shared,use3dm,false);
+            options.review=review;
+            result.model=ModelConverter.convert(mod,null,dest,0,options,decoder,log);
             result.summary="已安装 Vulkan 模型，蒙皮使用通过原始输入校验的游戏实时矩阵";
             return result;
         }
@@ -201,6 +216,7 @@ public final class Importer {
                 String path=Integer.toString(parts.size());
                 File output=new File(staging,path);
                 ModelConverter.Options options=directOptions(mod,ini,shared,use3dm,true);
+                options.review=review;
                 for(File mesh:meshes)options.bundleMeshes.add(mesh.getCanonicalFile());
                 ModelConverter.convert(mod,null,output,0,options,decoder,log);
                 parts.add(path);
@@ -261,11 +277,18 @@ public final class Importer {
                 LoadingImages.Profile.install(mod,profile,new File(staging,path),decoder,log);parts.add(path);
             }
             Json.check(!parts.isEmpty()&&parts.size()<=32,"合集转换产物数量无效");
+            // A single geometry owner can have auxiliary texture / menu INIs. The
+            // keyboards look for the packaged menu at the root, not under part 0.
+            if (meshes.size() == 1) {
+                File primary = meshes.get(0);
+                MenuPackage.packageMenu2d(new ModelConverter.Ini(primary.getParentFile(), primary), mod, staging, log);
+            }
             poolAssets(staging,parts,log);
             Map<String,Object> manifest=Json.of("format","gibox-mod-bundle","version",1,"name",name,
                 "generation",UUID.randomUUID().toString(),"parts",parts);
             Files.write(new File(staging,ModelManifest.BUNDLE).toPath(),Json.write(manifest).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            ModelConverter.commit(staging,dest,true);
+            if(review!=null)review.finish(staging,dest,true);
+            else ModelConverter.commit(staging,dest,true);
         }finally{ModelConverter.remove(staging);}
         Result result=new Result();result.model=dest;
         result.summary="已安装一个 MOD，包含原始模型、贴图或 UI 配置";
@@ -309,6 +332,7 @@ public final class Importer {
         ModelConverter.Options options=new ModelConverter.Options().variants(true).replace(true).ini(ini).textureMods(true);
         options.indexedVulkan=true;options.resourceOnly=true;options.sharedIni=multiple;
         ModTargets.Index resourceIndex=ModTargets.index(shared);
+        options.deviceBones=resourceIndex.deviceBones;
         options.pcSkin=resourceIndex.skin;options.pcMatrixViews=resourceIndex.pcMatrixViews;
         options.lodTargets=ModTargets.lodTargets(ini,resourceIndex);
         options.pcTextures(DeviceHashes.pcTextures(shared));
@@ -326,9 +350,13 @@ public final class Importer {
 
     public static Result reconvert(Mod mod,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
                                    StringBuilder log,boolean use3dm) throws Exception {
+        return reconvert(mod,modelsRoot,boneRoot,decoder,log,use3dm,null);
+    }
+    public static Result reconvert(Mod mod,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
+                                   StringBuilder log,boolean use3dm,ModelConverter.BoneReview review)throws Exception{
         if(ModLibrary.overrides(mod.source).containsKey("id")&&mod.id!=0)
-            return convert(mod.source,mod.id,modelsRoot,boneRoot,decoder,log,use3dm);
-        return convertAuto(mod.source,modelsRoot,boneRoot,decoder,log,use3dm);
+            return convert(mod.source,mod.id,modelsRoot,boneRoot,decoder,log,use3dm,true,review);
+        return convertAuto(mod.source,modelsRoot,boneRoot,decoder,log,use3dm,review);
     }
 
     public static Result convert(File mod, int id, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder, StringBuilder log) throws Exception {
@@ -336,10 +364,10 @@ public final class Importer {
     }
     public static Result convert(File mod, int id, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder,
                                  StringBuilder log, boolean use3dm) throws Exception {
-        return convert(mod,id,modelsRoot,boneRoot,decoder,log,use3dm,true);
+        return convert(mod,id,modelsRoot,boneRoot,decoder,log,use3dm,true,null);
     }
     private static Result convert(File mod,int id,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
-                                  StringBuilder log,boolean use3dm,boolean saveSelection) throws Exception {
+                                  StringBuilder log,boolean use3dm,boolean saveSelection,ModelConverter.BoneReview review) throws Exception {
         if (!Characters.isScene(id) && !Characters.isLoading(id) && (id < 10000000 || id > 10001999)) throw new IllegalArgumentException("角色 ID 无效：" + id);
         if(saveSelection)TextureMod.prepareComponents(boneRoot.getAbsoluteFile().getParentFile(),decoder,log);
         if(GliderMod.ini(mod)!=null){Json.check(Characters.isScene(id),"此风之翼包请导入到场景 MOD");Map<String,String> o=ModLibrary.overrides(mod);String name=ModLibrary.modelName(o.getOrDefault("name",mod.getName()));if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));return GliderMod.install(mod,new File(modelsRoot,name),decoder,log);}
@@ -351,7 +379,7 @@ public final class Importer {
             else if(ini.equals(LoadingImages.Profile.ini(mod)))result=LoadingImages.Profile.install(mod,ini,dest,decoder,log);
             else {
                 Json.check(Characters.isScene(id)||SceneModels.otherHashes(ModelConverter.overrideHashes(src,ini)),"「其他」支持加载图片、头像和名片、天空门及浪船");
-                result=SceneModels.convert(mod,src,ini,dest,boneRoot.getAbsoluteFile().getParentFile(),decoder,log);
+                result=SceneModels.convert(mod,src,ini,dest,boneRoot.getAbsoluteFile().getParentFile(),decoder,log,review);
             }
             if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(result.id));return result;
         }
@@ -381,6 +409,8 @@ public final class Importer {
         String lodLibrary = recorded != null ? recorded.lodMesh : ""; if (!lodLibrary.isEmpty()) recorded = null;
         ModelConverter.Options opt = new ModelConverter.Options().mapping(o.containsKey("map") ? o.get("map") : "").variants(true).replace(true).fallback("Body").ini(ini);
         opt.indexedVulkan=true;
+        opt.review=review;
+        if(review!=null)opt.deviceBones=ModTargets.index(sharedDir).deviceBones;
         opt.shaderLibraryRoot=sharedDir;
         File modLibrary=mod.getAbsoluteFile().getParentFile();
         if(modLibrary!=null&&modLibrary.getParentFile()!=null&&Control.mods(modLibrary.getParentFile()).equals(modLibrary)){
@@ -403,8 +433,9 @@ public final class Importer {
         log.append("角色：").append(Characters.nameOf(id)).append("（").append(id).append("）").append(r.library ? "，使用骨骼库：" + recorded.bones : lodLibrary.isEmpty() ? (outfit != null ? "，骨骼库中尚无此外观" : "，骨骼库中尚无此角色") + "：按游戏原骨骼顺序转换" : "，骨骼库中此角色的记录为低精度模型 " + lodLibrary + "，不使用：按游戏原骨骼顺序转换").append('\n');
         if (!r.library && avatar != null && !avatar.model.isEmpty()) opt.names(avatar.model);
         r.model = ModelConverter.convert(src, r.library ? recorded.bones : null, new File(modelsRoot, name), id, opt, decoder, log);
-        if (TextureMod.is(r.model)) {
-            r.summary = Characters.nameOf(id) + "（" + id + "）：" + (TextureMod.hasGeometry(r.model)
+        File converted=review==null?r.model:review.output(r.model);
+        if (TextureMod.is(converted)) {
+            r.summary = Characters.nameOf(id) + "（" + id + "）：" + (TextureMod.hasGeometry(converted)
                 ? "Vulkan 原始 INI 绘制，按 hash 匹配独立几何资源"
                 : "纯贴图 MOD，Vulkan 优先按原始 INI 的 hash 匹配 GPU 资源");
             return r;
@@ -428,7 +459,7 @@ public final class Importer {
             String signature=ModLibrary.signature(mod.source);
             Json.check(old.sourceSignature==null||old.sourceSignature.isEmpty()||old.sourceSignature.equals(signature),
                        "原始 MOD 已变更，需手动重新转换");
-            built=convert(mod.source,old.character(),staging,boneRoot,decoder,log,use3dm,false).model;
+            built=convert(mod.source,old.character(),staging,boneRoot,decoder,log,use3dm,false,null).model;
             Json.check(signature.equals(ModLibrary.signature(mod.source)),"升级期间原始 MOD 已变更");
             if(new File(mod.model,"model.json").isFile()){
                 Map<String,Object> before=Json.obj(Json.read(new File(mod.model,"model.json"),16L<<20),"model.json");

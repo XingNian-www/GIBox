@@ -1,4 +1,5 @@
 import org.gradle.process.ExecOperations
+import java.security.MessageDigest
 import javax.inject.Inject
 
 // AGP 9 compiles Kotlin itself (built-in Kotlin); only the Compose compiler plugin is applied.
@@ -10,6 +11,7 @@ plugins {
 abstract class PackageGimiLibraries @Inject constructor(private val processes: ExecOperations) : DefaultTask() {
     @get:InputFile abstract val script: RegularFileProperty
     @get:InputFile abstract val textBackend: RegularFileProperty
+    @get:InputFile abstract val publicShaderAliases: RegularFileProperty
     @get:InputFile abstract val publicTextureAliases: RegularFileProperty
     @get:InputDirectory abstract val upstream: DirectoryProperty
     @get:Input abstract val glslang: Property<String>
@@ -25,9 +27,47 @@ abstract class PackageGimiLibraries @Inject constructor(private val processes: E
     }
 }
 
+// Receipts track converter inputs, not the path or timestamp of the installed APK.
+abstract class ConverterRevision : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+    @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
+    @TaskAction fun fingerprint() {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val base = baseDir.get().asFile
+        val files = sources.files.sortedBy { it.relativeTo(base).invariantSeparatorsPath }
+        for (file in files) {
+            hash.update((file.relativeTo(base).invariantSeparatorsPath + "\u0000" + file.length() + "\u0000").toByteArray())
+            file.inputStream().buffered().use { stream ->
+                val bytes = ByteArray(65536)
+                while (true) {
+                    val count = stream.read(bytes)
+                    if (count < 0) break
+                    hash.update(bytes, 0, count)
+                }
+            }
+        }
+        val dest = outputDirectory.file("converter-revision.txt").get().asFile
+        dest.parentFile.mkdirs()
+        dest.writeText(hash.digest().joinToString("") { "%02x".format(it) })
+    }
+    @get:Internal abstract val baseDir: DirectoryProperty
+}
+
+val converterRevision = tasks.register<ConverterRevision>("converterRevision") {
+    baseDir.set(rootProject.layout.projectDirectory)
+    sources.from(fileTree("src/main") {
+        include("java/**/*.java", "cpp/**", "assets/hash-history.json")
+        exclude("java/**/Keyboard*.java", "java/**/MaterialDiag.java", "java/**/PerformanceReport.java",
+                "cpp/vk_hook.cpp", "cpp/runtime.cpp", "cpp/material_diag.hpp")
+    }, rootProject.fileTree("third_party") { include("archives/*.jar", "bcdec/**") })
+    outputDirectory.set(layout.buildDirectory.dir("generated/converterRevision"))
+}
+
 val packageGimiLibraries = tasks.register<PackageGimiLibraries>("packageGimiLibraries") {
     script.set(rootProject.layout.projectDirectory.file("tools/package_gimi_libraries.py"))
     textBackend.set(rootProject.layout.projectDirectory.file("tools/shaders/gimi_text.hlsl"))
+    publicShaderAliases.set(rootProject.layout.projectDirectory.file("tools/public_shader_aliases.json"))
     publicTextureAliases.set(rootProject.layout.projectDirectory.file("tools/public_texture_aliases.json"))
     upstream.set(rootProject.layout.projectDirectory.dir("third_party/gimi-libraries"))
     glslang.set(providers.environmentVariable("GIBOX_GLSLANG").orElse(""))
@@ -47,8 +87,8 @@ android {
         applicationId = "com.gibox.tool"
         minSdk = 31
         targetSdk = 34
-        versionCode = 152
-        versionName = "1.1.0"
+        versionCode = 153
+        versionName = "1.2.0"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
@@ -102,10 +142,12 @@ android {
 }
 
 androidComponents.onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(converterRevision, ConverterRevision::outputDirectory)
     variant.sources.assets?.addGeneratedSourceDirectory(packageGimiLibraries, PackageGimiLibraries::outputDirectory)
 }
 
 dependencies {
+    implementation(fileTree("../third_party/archives") { include("*.jar") })
     compileOnly("de.robv.android.xposed:api:82")
     // Modern Xposed API (ModernEntry, META-INF/xposed) and its service (the LSPosed scope in the app). Apache-2.0.
     compileOnly("io.github.libxposed:api:102.0.0")

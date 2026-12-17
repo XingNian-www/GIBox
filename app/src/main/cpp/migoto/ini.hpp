@@ -48,7 +48,7 @@ inline bool namespacedSection(const std::string& section,const std::string& ns,s
  size_t n=std::string(p).size();out=std::string(p)+"\\"+ns+"\\"+section.substr(n);return true;}
 inline std::string namespacedVar(const std::string& lowName,const std::string& ns){return "$\\"+lower(ns)+"\\"+lowName.substr(1);}
 
-struct IniFile {std::string path,text;bool library=false,texFxLifecycle=false;};   // "" denotes d3dx.ini
+struct IniFile {std::string path,text;bool library=false,texFxLifecycle=false,offsetLifecycle=false;};   // "" denotes d3dx.ini
 
 // All sections of all files. Lookup is case-insensitive (3DMigoto lowercases section ids for lookups).
 struct IniSet {

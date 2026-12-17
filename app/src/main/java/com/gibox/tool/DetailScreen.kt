@@ -5,6 +5,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
 import com.itos.coui.dialog.CouiDialogDefaults
 import com.itos.coui.layout.Divider
 import com.itos.coui.layout.Footer
@@ -23,6 +26,45 @@ private data class ModDetails(
     val scheme: String,
     val record: File?,
 )
+
+@Composable
+private fun ModPerformance(state: AppState, name: String, model: File?, enabled: Boolean, active: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+    val pkg = state.game
+    Group {
+        ActionRow("性能分析", if (expanded) "收起分析" else "查看绘制频率、蒙皮匹配与资源占用") { expanded = !expanded }
+        if (expanded) {
+            val report by produceState<PerformanceReport.Summary?>(null, active, pkg, name) {
+                while (active && isActive) {
+                    value = withContext(Dispatchers.IO) { PerformanceReport.one(pkg, name) }
+                    delay(3000)
+                }
+            }
+            val storage by produceState("正在统计…", model, state.revision) {
+                value = withContext(Dispatchers.IO) { PerformanceReport.storage(model) }
+            }
+            Divider()
+            if (!enabled) Footer(text = "当前 MOD 未启用。启用后在游戏内显示目标角色或场景，再查看采样。")
+            report?.let { sample ->
+                ActionRow(sample.time, sample.global.ifBlank { sample.activity })
+                if (sample.global.isNotEmpty()) {
+                    Divider()
+                    ActionRow(sample.activity)
+                }
+                if (sample.detail.isNotEmpty()) Footer(text = sample.detail)
+                if (sample.global.isNotEmpty()) {
+                    Divider()
+                    ActionRow("复制本 MOD 性能报告") {
+                        val title = listOf(state.label(name), name).distinct().joinToString(" · ")
+                        state.copy("MOD 性能报告", "$title\n${sample.text}\n$storage")
+                    }
+                }
+            }
+            ActionRow("转换产物", storage)
+            Footer(text = "约每 3 秒采样。贴图额度包含在总预算内。命中和跳过仅统计蒙皮，计数可重叠。计划耗时含 CPU 侧等待。")
+        }
+    }
+}
 
 @Composable
 internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
@@ -53,9 +95,20 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val modEnabled = mod?.converted == true && state.selected(name)
     val steps = remember(revision) { state.experiment("keySteps") }
     val showKeyPanel = modEnabled && keys.isNotEmpty()
-    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
+    val request = state.keyRequest?.takeIf { it.game == pkg && it.model == name }
+    val sequence = request?.sequence ?: 0L
+    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name, request, sequence) {
         while (isActive) {
-            state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
+            val readAt = android.os.SystemClock.elapsedRealtime()
+            val status = withContext(Dispatchers.IO) { Control.status(Control.shared(pkg), name, sequence) }
+            state.acceptStatus(pkg, status)
+            // A paused detail page does not poll. Check the first snapshot
+            // after resuming before timing out a press made before the pause.
+            if (request != null && sequence > 0 && state.keyRequest === request &&
+                readAt - request.created >= 16_000L && status.keySequences[name] != sequence) {
+                state.notice = "未收到游戏回执，请确认游戏正在运行"
+                state.clearRequest(request)
+            }
             delay(500)
         }
     }
@@ -70,6 +123,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 if (mod.converted) state.targetLabels(mod).joinToString("、").ifBlank { who(mod) } else "尚未转换",
                 enabled = mod.converted) { state.setSelected(mod, it) }
         }
+        key(pkg, name) { ModPerformance(state, name, model, modEnabled, active) }
         Group(title = "名称") {
             ActionRow("重命名", state.label(mod.name), Glyph.Edit, showNext = true) { state.renaming = mod.name }
         }
@@ -77,8 +131,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             Group(title = "分类") {
                 ActionRow("编辑分类", state.targetLabels(mod).joinToString("、").ifBlank { "未分类" },
                     showNext = true) { state.chooseCharacter(mod) }
-                Divider()
-                ActionRow("重新识别") { state.identifyAgain(mod) }
                 if (mod.targets.manual != null) {
                     Divider()
                     ActionRow("恢复自动分类") { state.clearManualCategory(mod) }

@@ -46,15 +46,47 @@ public final class CompatibilityTest {
                 if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native NNFix material snapshots");}
             for(int state=0;state<5;state++)for(Object raw:Fixtures.draws(out,0,Fixtures.set("$swapvar",state))){
                 Map<String,Object> draw=Json.obj(raw,"draw"),m=Fixtures.material(out,(String)draw.get("material"));
-                if(mode==0){ok(pixel(out,m,"main")== (state==4?44:22),"legacy IB must select real color across variants");
-                    ok(pixel(out,m,"lightmap")==33&&pixel(out,m,"normalmap")==11,"legacy mask/normal roles");}
-                else {ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"explicit NNFix and unknown IB preserve their conventions");
-                    ok(!m.containsKey("normalmap"),"no inferred normal on NNFix or unknown layout");}
+                ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"material roles must not depend on IB identity");
+                ok(!m.containsKey("normalmap"),"no implicit normal substitution");
             }
-            ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
+            ok(!log.toString().contains("8b268d05 识别贴图"),"unexpected IB-specific remap");
         }
     }
+    private static void inputOnlyCommands(File base)throws Exception{
+        if(nativeChecker==null)return;
+        String text=GimiPatternsTest.ini("global persist $switch = 0\n","","","namespace = InputOnly\n")
+            .replace("handling = skip\ndrawindexed = auto","")
+            .replace("ib = ResourceCitlaliHeadIB","handling = skip\nib = ResourceCitlaliHeadIB\ndrawindexed = auto")
+            .replace("ib = ResourceCitlaliBodyIB","handling = skip\nib = ResourceCitlaliBodyIB\nif $switch == 1\ndrawindexed = auto\nendif")
+            +"\n[KeySwitch]\nkey = K\ntype = cycle\n$switch = 0,1\n"
+            +"[TextureOverrideExtra]\nhash = 44444444\nmatch_first_index = 12\nrun = CommandListVisibility\n"
+            +"[CommandListVisibility]\nif $switch == 1\nhandling = skip\nendif\n";
+        File src=GimiPatternsTest.mod(base,"input-only",text),out=new File(base,"input-only-result");
+        ModelConverter.Options opts=new ModelConverter.Options().variants(true).mapping("CitlaliHead=Body;CitlaliBody=Body");
+        opts.indexedVulkan=true;opts.core(req->runNative("--draws",req,base));
+        ModelConverter.convert(src,null,out,10000107,opts,DECODE,new StringBuilder());
+        Map<String,Object> logic=Json.obj(Fixtures.manifest(out).get("logic"),"logic");
+        // Projected geometry stores a single default variant. Exercise its actual
+        // pass list under both assignments, including a return to the initial state.
+        List<Object> files=new ArrayList<>();
+        for(Object raw:Json.arr(logic.get("files"),"files",1,64)){
+            Map<String,Object> f=Json.obj(raw,"file");
+            String body=new String(Files.readAllBytes(new File(out,(String)f.get("file")).toPath()),StandardCharsets.UTF_8);
+            files.add(Json.of("namespace",f.get("namespace"),"text",body));
+        }
+        Map<String,Object> request=Json.of("main",logic.get("main"),"files",files,"passes",logic.get("passes"),
+            "assignments",Arrays.asList(Json.of("$switch",0),Json.of("$switch",1),Json.of("$switch",0)));
+        Map<String,Object> reply=Json.obj(Json.parse(runNative("--draws",Json.write(request),base)),"reply");
+        List<Boolean> skipped=new ArrayList<>();
+        for(Object row:Json.arr(reply.get("results"),"results",3,3))
+            for(Object raw:Json.arr(Json.obj(row,"result").get("passes"),"passes",1,256)){
+                Map<String,Object> pass=Json.obj(raw,"pass");
+                if("Extra".equals(pass.get("name")))skipped.add((Boolean)pass.get("skip"));
+            }
+        ok(skipped.equals(Arrays.asList(false,true,false)),"command list skip state: "+skipped);
+    }
     private static void materialSnapshots(File base)throws Exception{
+        inputOnlyCommands(base);
         for(boolean named:new boolean[]{false,true}){
             String apply=named?"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
                 +"Resource\\GIMI\\LightMap = ref null unless_null\nrun = CommandList\\GIMI\\SetTextures\n"
@@ -645,6 +677,8 @@ public final class CompatibilityTest {
         GimiPatternsTest.put(pc,"pc-hashes.json",Json.write(database));
         ModTargets.Index references=ModTargets.index(pc);
         direct.pcSkin=references.skin;direct.pcMatrixViews=references.pcMatrixViews;
+        direct.review=new ModelConverter.BoneReview();
+        direct.deviceBones=Collections.singletonMap("44444444",2);
         File authored=new File(base,"direct-animation");
         for(int i=0;i<6;i++){
             skin.putFloat(i*32,.5f).putFloat(i*32+4,1f).putInt(i*32+16,i%2).putInt(i*32+20,i%2==0?119:-1);
@@ -652,6 +686,7 @@ public final class CompatibilityTest {
         }
         GimiPatternsTest.put(src,"CitlaliBlend.buf",skin.array());
         ModelConverter.convert(src,null,authored,0,direct,DECODE,new StringBuilder());
+        ok(!direct.review.needsConfirmation(),"verified PC reads must not trigger lossy repair");
         Map<String,Object> directManifest=Fixtures.manifest(authored);
         for(Object frame:Json.arr(Json.obj(directManifest.get("animation"),"animation").get("frames"),"frames",3,3)){
             Map<String,Object> row=Json.obj(Json.arr(Json.obj(frame,"frame").get("parts"),"parts",1,1).get(0),"part");
@@ -684,6 +719,43 @@ public final class CompatibilityTest {
         ok(rejected&&installedGeneration.equals(ModelManifest.read(result.model).generation),
             "retired setting cannot bypass validation or replace the previous model");
         ok(Arrays.equals(originalBlend,Files.readAllBytes(new File(src,"CitlaliBlend.buf").toPath())),"source blend data remains untouched");
+        // Only a completed, explicitly accepted repair can replace an installed conversion.
+        ModelConverter.Options checked=new ModelConverter.Options().replace(true).variants(true);
+        try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+            checked.review=review;
+            ModelConverter.convert(src,library,out,10000107,checked,DECODE,new StringBuilder());
+            ok(review.needsConfirmation()&&review.ignoredLinks()==18,"review all three animation frames once");
+            ok(generation.equals(ModelManifest.read(out).generation),"published before confirmation");
+        }
+        ok(generation.equals(ModelManifest.read(out).generation),"cancel replaced the old installation");
+        ok(base.listFiles(f->f.getName().startsWith(".bone-review-")).length==0,"cancel leaked its staging area");
+        File shared=new File(base,"review-shared");ok(shared.mkdir(),"create Android reference fixture");
+        GimiPatternsTest.put(shared,"device-hashes.json",Json.write(Json.of("meshes",Arrays.asList(
+            Json.of("ib","44444444","bones",2),Json.of("ib","66666666","bones",2),Json.of("ib","66666666","bones",3)))));
+        ok(ModTargets.index(shared).deviceBones.get("66666666")==0,"conflicting palettes cannot supply an upper bound");
+        File reviewed=new File(base,"review-models");
+        try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+            Importer.Result candidate=Importer.convertAuto(src,reviewed,new File(shared,"skeletons"),DECODE,new StringBuilder(),false,review);
+            ok(review.needsConfirmation()&&!candidate.model.exists(),"direct Vulkan import bypassed confirmation");
+            review.accept();
+            ok(!review.needsConfirmation()&&candidate.model.isDirectory(),"confirmed package not published");
+            ByteBuffer repaired=Fixtures.data(candidate.model,0,"weights");
+            for(int i=0;i<6;i++){
+                int at=i*32;
+                ok(repaired.getFloat(at)==0&&repaired.getInt(at+16)==0&&repaired.getFloat(at+4)==1&&repaired.getInt(at+20)==i%2,
+                    "only affected vertices should be renormalized");
+            }
+        }
+        ok(Arrays.equals(originalBlend,Files.readAllBytes(new File(src,"CitlaliBlend.buf").toPath())),"confirmed repair edited the source");
+        try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+            float[] valid={.5f,1f,0,0};int[] ids={0,1,900,900};
+            review.repair(valid,ids,2,"test",0);
+            ok(valid[0]==.5f&&valid[1]==1f&&review.ignoredLinks()==0,"valid non-unit blend or inactive slot changed");
+            rejected=false;
+            try{review.repair(new float[]{1,0,0,0},new int[]{99,0,0,0},2,"test",1);}
+            catch(IllegalArgumentException e){rejected=e.getMessage().contains("没有可保留");}
+            ok(rejected,"cannot invent an attachment for an entirely invalid vertex");
+        }
     }
     // A texture-only face override (GIMI FaceHeadDiffuse) becomes a material and a texture swap onto the game's Face renderer.
     // One that changes with a value only the face section reads is left out and said so; two face files at once are refused.
@@ -999,6 +1071,19 @@ public final class CompatibilityTest {
         Set<Object> names=new HashSet<>();
         for(Object row:files)names.add(Json.obj(row,"live").get("resource"));
         ok(names.contains("resource\\mesh\\live")&&names.contains("resource\\independent\\file"),"independent stream ownership");
+        String nested=main.replace("vb0 = ResourcePacked","run = CommandListNested")
+            +"[CommandListNested]\nrun = CommandListFrame\n[CommandListFrame]\nib = ResourcePacked\n";
+        for(boolean shared:new boolean[]{false,true}){
+            File target=new File(base,"nested-"+shared);ok(target.mkdir(),"create nested dependency test");
+            String source=nested+(shared?"[Present]\nrun = CommandListNested\n":"");
+            Map<String,Object> model=Json.of("passes",Collections.singletonList(Json.of("bindings",Json.of("ib","aabbccdd"))));
+            TextureIni.writeModelStages(root,null,null,Collections.singletonList(mesh),Collections.singletonList(source),
+                Collections.singletonList("mesh"),target,model,new StringBuilder());
+            List<Object> buffers=Json.arr(model.get("gpuBuffers"),"nested buffers",1,2);
+            ok(buffers.size()==(shared?2:1),"only independent callers require the separate index stream");
+            ok(buffers.stream().anyMatch(row->"resource\\mesh\\live".equals(((Map<?,?>)row).get("resource"))),
+                "nested command lost its compute input");
+        }
         List<String> issues=new ArrayList<>();
         String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[ResourceNext]\n";
         TextureIni.diagnose(new File(root,"broken.ini"),bad,issues);

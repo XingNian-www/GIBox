@@ -21,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import java.io.File
 import java.io.Serializable
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.drop
@@ -123,6 +124,11 @@ class AppState private constructor(private val context: Context) {
     val appVersion: String = packageInfo(context.packageName)?.versionName ?: "?"
     var busy by mutableStateOf<String?>(null)
         private set
+    internal class BonePrompt(val name: String, val links: Long) {
+        val answer = CompletableDeferred<Boolean>()
+    }
+    internal var bonePrompt by mutableStateOf<BonePrompt?>(null)
+        private set
     var prompt by mutableStateOf<Prompt?>(null)
     var notice by mutableStateOf<String?>(null)
     /** Mods entry whose name is being edited (RenameDialog). */
@@ -156,8 +162,14 @@ class AppState private constructor(private val context: Context) {
     var externalLibraryNames by mutableStateOf(externalLibraries.names())
         private set
 
+    private val textureDir = File(context.cacheDir, "decoded-textures")
+    private val cachePrefs = context.getSharedPreferences("conversion-storage", Context.MODE_PRIVATE)
+    var diskCacheMiB by mutableStateOf(cachePrefs.getInt("mib", 0))
+        private set
     private val initialGame = game
     private val startup = scope.async(Dispatchers.IO) {
+        runCatching { TextureCache.configure(textureDir, diskCacheMiB) }
+            .onFailure { AppLog.warning(initialGame, LOGGER, "texture-cache ${it.message}") }
         AppLog.debug(initialGame, "app", "app-start 版本 $appVersion")
         runCatching { Outfits.use(Outfits.parse(context.assets.open("outfits.json").use { it.readBytes() }.toString(Charsets.UTF_8))) }
             .onFailure { AppLog.warning(initialGame, LOGGER, "outfits-error 外观对照表读取失败：${it.message}") }
@@ -166,6 +178,8 @@ class AppState private constructor(private val context: Context) {
     }
 
     init {
+        runCatching { HashHistory.use(HashHistory.parse(context.assets.open(HashHistory.ASSET).use { it.readBytes().toString(Charsets.UTF_8) })) }
+            .onFailure { AppLog.warning(game, LOGGER, "hash-history-error 哈希历史表读取失败：${it.message}") }
         val card = aboutCard
         if (card.config.characters.isNotEmpty() && card.config.transparency < 100) {
             scope.launch(Dispatchers.IO) { card.stickerAtlas }
@@ -271,16 +285,38 @@ class AppState private constructor(private val context: Context) {
         }.onFailure { AppLog.warning(target, LOGGER, "bundled-libraries-error ${it.message}") }
     }
 
+    suspend fun diskCacheInfo(): String {
+        startup.await()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val used = TextureCache.usage(textureDir) shr 20
+                val budget = TextureCache.budget(textureDir) shr 20
+                "已用 $used MiB" + if (diskCacheMiB == -1) "，已暂停读写" else "，当前上限 $budget MiB"
+            }.getOrDefault("暂时无法读取用量")
+        }
+    }
+
+    fun changeDiskCacheMiB(mib: Int) {
+        if (busy != null || mib == diskCacheMiB) return
+        work("贴图磁盘缓存", "正在调整缓存…", { _ ->
+            startup.await()
+            TextureCache.configure(textureDir, mib)
+            cachePrefs.edit().putInt("mib", mib).apply()
+            mib
+        }) { diskCacheMiB = it }
+    }
+
     fun clearConversionCache() {
         if (busy != null) return
         prompt = Prompt("清理转换缓存", "只清理贴图缓存和智能编译记录，不删除 MOD、已转换模型或游戏设置。下次智能编译将重新生成结果。",
             confirm = "清理", dismiss = "取消", onConfirm = {
                 work("清理转换缓存", "正在清理…", { _ ->
-                    var bytes = 0L
                     val root = context.cacheDir.canonicalFile
-                    for (name in listOf("decoded-textures", "conversion-index")) {
-                        val dir = File(root, name)
-                        if (!dir.exists()) continue
+                    val textures = File(root, "decoded-textures")
+                    check(textures.canonicalFile == textures)
+                    var bytes = TextureCache.clear(textures)
+                    val dir = File(root, "conversion-index")
+                    if (dir.exists()) {
                         check(dir.canonicalFile == dir && dir.isDirectory)
                         for (entry in checkNotNull(dir.listFiles())) {
                             if (!entry.isFile || entry.canonicalFile != entry) continue
@@ -293,56 +329,99 @@ class AppState private constructor(private val context: Context) {
             })
     }
 
-    // APK installs may keep the same public version code. Never reuse an older converter's output.
+    // Bump the protocol for changes in Kotlin conversion policy or external tools.
+    private val converterRevision by lazy {
+        runCatching {
+            val digest = context.assets.open("converter-revision.txt").bufferedReader().use { it.readText().trim() }
+            require(digest.matches(Regex("[0-9a-f]{64}")))
+            "model-v1:$digest"
+        }.getOrElse { java.util.UUID.randomUUID().toString() }
+    }
     private fun conversionIndex(use3dm: Boolean, resolution: String, quality: Int): ConversionIndex {
-        val apk = File(context.applicationInfo.sourceDir)
-        val revision = "${apk.absolutePath}:${apk.lastModified()}:${apk.length()}"
-        return ConversionIndex(File(context.cacheDir, "conversion-index"), boneRoot, revision, use3dm, resolution, quality)
+        return ConversionIndex(File(context.cacheDir, "conversion-index"), boneRoot, converterRevision, use3dm, resolution, quality)
     }
 
-    private fun convertShared(index: ConversionIndex, log: StringBuilder, candidate: Importer.Mod?, force: Boolean,
-                              onMiss: (String) -> Unit = {},
-                              job: ((File, Int) -> Unit) -> Importer.Result): Pair<Importer.Result, List<String>>? {
+    private suspend fun convertShared(
+        job: (ModelConverter.BoneReview) -> Importer.Result,
+    ): Pair<Importer.Result, List<String>>? = convertShared(null, null, null, true) { review, _ -> job(review) }
+
+    private suspend fun convertShared(
+        index: ConversionIndex?,
+        log: StringBuilder?,
+        candidate: Importer.Mod?,
+        force: Boolean,
+        onMiss: (String) -> Unit = {},
+        onReuse: () -> Unit = {},
+        job: (ModelConverter.BoneReview, (File, Int) -> Unit) -> Importer.Result,
+    ): Pair<Importer.Result, List<String>>? {
         val pkg = game
         installDefaultLibraries(pkg)
         val shared = sharedModels ?: configureShared()
-        return shared.convert {
-            val timer = ConversionTimer(log)
-            var ticket: ConversionIndex.Ticket? = null
-            if (candidate != null) {
-                val src = candidate.source
-                val target = if (ModLibrary.overrides(src).containsKey("id")) candidate.id else 0
-                val inspected = index.inspect(src, target, log)
-                ticket = inspected
-                if (!force) {
-                    val reason = when {
-                        candidate.outdated -> "模型过期或目标不匹配"
-                        inspected == null -> "无法校验输入"
-                        else -> inspected.missReason(shared.outputs(candidate.name), log)
-                    }
-                    if (reason == null) {
-                        timer.mark("校验并复用")
-                        return@convert null
-                    }
-                    log.append("智能编译未复用，$reason\n")
-                    onMiss(reason)
-                }
-            }
-            val result = job { src, target -> ticket = index.inspect(src, target, log) }
-            timer.mark("输入检查与转换")
-            if (result.component != null) return@convert Pair(result, result.notes)
+        val timer = log?.let(::ConversionTimer)
+        var ticket: ConversionIndex.Ticket? = null
+        fun publish(result: Importer.Result): Pair<Importer.Result, List<String>> {
+            if (result.component != null) return result to result.notes
             val notes = shared.publish(result.model)
             runCatching { NativeBridge.missingLibraries(Control.shared(pkg), result.model) }
                 .onSuccess { missing ->
                     if (!missing.isNullOrBlank()) result.summary += "\n缺少公共库，请在「第三方公共库」中安装对应组件。\n$missing"
                 }
                 .onFailure { AppLog.warning(pkg, LOGGER, "library-dependency-check ${it.message}") }
-            timer.mark("分发与公共库检查")
-            if (notes.isEmpty()) ticket?.save(result.model, log)
-            timer.mark("记录校验值")
-            Pair(result, notes)
+            timer?.mark("分发与公共库检查")
+            if (notes.isEmpty() && log != null) ticket?.save(result.model, log)
+            timer?.mark("记录校验值")
+            return result to notes
+        }
+        return ModelConverter.BoneReview().use { review ->
+            var reused = false
+            // Normal conversions publish under the same lock. Only a staged repair needs a UI round trip.
+            val outcome = shared.convert {
+                if (candidate != null && index != null && log != null) {
+                    val src = candidate.source
+                    val target = if (ModLibrary.overrides(src).containsKey("id")) candidate.id else 0
+                    val inspected = index.inspect(src, target, log)
+                    ticket = inspected
+                    if (!force) {
+                        val reason = when {
+                            candidate.outdated -> "模型过期或目标不匹配"
+                            inspected == null -> "无法校验输入"
+                            else -> inspected.missReason(shared.outputs(candidate.name), log)
+                        }
+                        if (reason == null) {
+                            timer?.mark("校验并复用")
+                            reused = true
+                            return@convert null
+                        }
+                        log.append("智能编译未复用，$reason\n")
+                        onMiss(reason)
+                    }
+                }
+                val built = job(review) { src, target ->
+                    if (index != null && log != null) ticket = index.inspect(src, target, log)
+                }
+                timer?.mark("输入检查与转换")
+                built to if (review.needsConfirmation()) null else publish(built)
+            }
+            if (reused || outcome == null) {
+                if (reused) onReuse()
+                return@use null
+            }
+            val (result, published) = outcome
+            if (published != null) return@use published
+            val confirmed = withContext(Dispatchers.Main) {
+                val question = BonePrompt(label(result.model.name), review.ignoredLinks())
+                bonePrompt = question
+                try { question.answer.await() } finally { bonePrompt = null }
+            }
+            if (!confirmed) return@use null
+            shared.convert {
+                review.accept()
+                AppLog.info(pkg, "converter", "bone-fallback ${result.model.name} 忽略 ${review.ignoredLinks()} 条越界关联")
+                publish(result)
+            }
         }
     }
+
 
     // ---------------------------------------------------------------- navigation
     fun open(screen: Screen) { host.get()?.openPage(screen) }
@@ -433,11 +512,7 @@ class AppState private constructor(private val context: Context) {
 
     private fun gameRenderingRecently(): Boolean {
         val time = System.currentTimeMillis()
-        if (Control.GAMES.any { pkg ->
-                val modified = maxOf(File(Control.shared(pkg), "status.json").lastModified(),
-                    File(Control.shared(pkg), "vulkan-status.json").lastModified())
-                modified > 0L && time - modified < 15_000L
-            }) return true
+        if (Control.GAMES.any { Control.hasRecentHeartbeat(Control.shared(it), time) }) return true
         return runCatching {
             context.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty().any { process ->
                 Control.GAMES.any { pkg -> process.processName == pkg || process.processName.startsWith("$pkg:") }
@@ -657,6 +732,11 @@ class AppState private constructor(private val context: Context) {
     fun viewSource() {
         try { host.get()?.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Yuanqi314/GIBox"))) }
         catch (e: Throwable) { fail("打开源代码", e, null) }
+    }
+    fun joinTelegramChannel() {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=gibox_channel"))
+        try { host.get()?.startActivity(Intent.createChooser(intent, null)) }
+        catch (e: Exception) { fail("打开 Telegram 频道", e, null) }
     }
     fun chooseGame(pkg: String) {
         if (pkg !in games || pkg == game) return
@@ -891,6 +971,10 @@ class AppState private constructor(private val context: Context) {
         Control.setTextureResolution(pkg, value)
     }
     fun astcQuality(): Int = Control.astcQuality(currentControl)
+    fun gpuBudgetMiB(): Int = currentControl.optJSONObject("experiments")?.optInt("gpuBudgetMiB", 0) ?: 0
+    fun setGpuBudgetMiB(value: Int) = savePreference("保存 GPU 资源预算") { pkg ->
+        Control.setExperiment(pkg, "gpuBudgetMiB", value)
+    }
     fun setAstcQuality(quality: Int) = savePreference("保存 ASTC 贴图压缩设置") { pkg ->
         Control.setAstcQuality(pkg, quality)
     }
@@ -1007,7 +1091,7 @@ class AppState private constructor(private val context: Context) {
         if (busy != null) return
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
-        convertJob(activate = true) { log, use3dm, modelDecoder, inspect ->
+        convertJob(activate = true) { log, use3dm, modelDecoder, review, inspect ->
             val pending = Importer.prepare(source, modsRoot, log)
             try {
                 val name = Importer.freeName(modsRoot, modelsRoot, Importer.suggestName(source.name()))
@@ -1024,7 +1108,7 @@ class AppState private constructor(private val context: Context) {
                     ModLibrary.setOverride(pending, "id", null)
                     val installed = Importer.commit(pending, modsRoot, name)
                     inspect(installed, 0)
-                    Importer.convertAuto(installed, modelsRoot, boneRoot, modelDecoder, log, use3dm)
+                    Importer.convertAuto(installed, modelsRoot, boneRoot, modelDecoder, log, use3dm, review)
                 }
             } finally { Importer.discard(pending) }
         }
@@ -1034,13 +1118,6 @@ class AppState private constructor(private val context: Context) {
         val source = mod.source ?: return
         val tags = (mod.targets.display() + mod.targets.candidates).map { it.id }.distinct()
         open(Screen.Pick(mod.name, mod.sourceName, null, source, tags.firstOrNull() ?: mod.id, tags))
-    }
-
-    fun identifyAgain(mod: Importer.Mod) {
-        val source = mod.source ?: return
-        work("重新识别", "正在检查资源规则…", { _ ->
-            ModTargets.refresh(source, Control.shared(game))
-        }) { refresh() }
     }
 
     fun clearManualCategory(mod: Importer.Mod) {
@@ -1074,27 +1151,36 @@ class AppState private constructor(private val context: Context) {
 
     fun reconvert(mod: Importer.Mod) {
         if (mod.source == null) return
-        convertJob(mod = mod) { log, use3dm, modelDecoder, _ ->
-            Importer.reconvert(mod, modelsRoot, boneRoot, modelDecoder, log, use3dm)
+        convertJob(mod = mod) { log, use3dm, modelDecoder, review, _ ->
+            Importer.reconvert(mod, modelsRoot, boneRoot, modelDecoder, log, use3dm, review)
         }
     }
 
-    private fun convertJob(activate: Boolean = false, mod: Importer.Mod? = null,
-                           job: (StringBuilder, Boolean, ModelConverter.TextureDecoder, (File, Int) -> Unit) -> Importer.Result) {
+    private fun convertJob(
+        activate: Boolean = false,
+        mod: Importer.Mod? = null,
+        job: (StringBuilder, Boolean, ModelConverter.TextureDecoder, ModelConverter.BoneReview, (File, Int) -> Unit) -> Importer.Result,
+    ) {
         val use3dm = !experiment("skip3dmConversion")
         val resolution = textureResolution()
         val base = conversionDecoder(resolution)
         work("转换", "正在转换...", { log ->
             val textures = TextureCache(File(context.cacheDir, "decoded-textures"), base, false)
             try {
-                checkNotNull(convertShared(conversionIndex(use3dm, resolution, base.astcQuality()), log, mod, true) { inspect ->
-                    job(log, use3dm, textures, inspect)
-                })
+                convertShared(conversionIndex(use3dm, resolution, base.astcQuality()), log, mod, true) { review, inspect ->
+                    job(log, use3dm, textures, review, inspect)
+                }
             } finally {
                 log.append(textures.stats())
                 AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
             }
-        }) { (r, others) ->
+        }) { converted ->
+            if (converted == null) {
+                refresh()
+                notifyUser("已取消使用转换结果，原文件已保留")
+                return@work
+            }
+            val (r, others) = converted
             if (r.component != null) {
                 librariesChanged(others)
                 if (others.isEmpty()) notifyUser("已安装公共库 ${r.component}")
@@ -1150,19 +1236,22 @@ class AppState private constructor(private val context: Context) {
                 val distribution = ArrayList<String>()
                 val misses = linkedMapOf<String, Int>()
                 var reused = 0
+                var cancelled = 0
                 list.forEachIndexed { position, mod ->
                     val name = label(mod.name)
                     scope.launch { busy = "正在处理 ${position + 1}/${list.size}\n$name" }
                     val log = StringBuilder()
                     try {
                         val textures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
+                        var wasReused = false
                         val compiled = convertShared(index, log, mod, force, onMiss = { reason ->
                             misses[reason] = (misses[reason] ?: 0) + 1
-                        }) {
-                            Importer.reconvert(mod, modelsRoot, boneRoot, textures, log, use3dm)
+                        }, onReuse = { wasReused = true }) { review, _ ->
+                            Importer.reconvert(mod, modelsRoot, boneRoot, textures, log, use3dm, review)
                         }
                         log.append(textures.stats())
-                        if (compiled == null) reused++
+                        if (wasReused) reused++
+                        else if (compiled == null) cancelled++
                         else if (compiled.second.isNotEmpty()) distribution.add("$name：${compiled.second.joinToString("；")}")
                     } catch (e: Exception) {
                         AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e")
@@ -1172,7 +1261,7 @@ class AppState private constructor(private val context: Context) {
                     }
                 }
                 val elapsed = (System.nanoTime() - started) / 1_000_000
-                val summary = "编译成功 ${list.size - failed.size - reused} 个，复用 $reused 个，失败 ${failed.size} 个，跳过 $skipped 个。耗时 $elapsed 毫秒。"
+                val summary = "编译成功 ${list.size - failed.size - reused - cancelled} 个，复用 $reused 个，取消 $cancelled 个，失败 ${failed.size} 个，跳过 $skipped 个。耗时 $elapsed 毫秒。"
                 AppLog.info(game, LOGGER, "reconvert-done $summary 分发异常 ${distribution.size} 个")
                 buildString {
                     append(summary)
@@ -1193,6 +1282,46 @@ class AppState private constructor(private val context: Context) {
             text = "全部分类共 ${list.size} 个 MOD（含已停用），保留角色和启用状态。$skipHint\n\n智能编译会校验源文件、设置、骨骼库和转换产物，只重建有变化或无法验证的 MOD。\n强制全部会重新生成模型，不读取已有贴图缓存。\n\n请保持应用在前台。",
             confirm = "智能编译", onConfirm = { start(false) }, dismiss = "取消",
             neutral = "强制全部", onNeutral = { start(true) },
+        )
+    }
+    /** Rewrites the old character hashes in every imported MOD's INI files using the 7.2 Fix All mapping chain. */
+    fun hashUpdateAll() {
+        if (busy != null || !libraryReady) return
+        if (!storage) { needStorage(); return }
+        if (HashHistory.current() == null) {
+            prompt = Prompt("更新旧版 MOD 哈希", "内置哈希历史表尚未加载，无法更新。")
+            return
+        }
+        val count = mods.count { it.source != null }
+        if (count == 0) {
+            prompt = Prompt("更新旧版 MOD 哈希", "还没有已导入的 MOD。")
+            return
+        }
+        val client = game
+        fun start(recompile: Boolean) {
+            if (busy != null || !libraryReady || client != game) return
+            work("更新旧版 MOD 哈希", "正在检查 $count 个 MOD 的 INI hash…", { log ->
+                HashHistory.updateAll(modsRoot, log).also {
+                    if (it.errors > 0) AppLog.warning(client, LOGGER, "hash-update-error\n$log")
+                }
+            }) { stats ->
+                refresh()
+                AppLog.info(client, LOGGER, "hash-update-all " + stats.summary() + "，更新 ${stats.modsUpdated} 个 MOD，失败 ${stats.errors} 个")
+                if (stats.changedFiles == 0) {
+                    prompt = Prompt("更新旧版 MOD 哈希", stats.summary() + "。\n" +
+                        (if (stats.errors > 0) "有 ${stats.errors} 个文件无法读取，详见运行日志。\n" else "") + "没有找到需要更新的旧版 hash。")
+                    return@work
+                }
+                val report = stats.summary() + "，更新了 ${stats.modsUpdated} 个 MOD" +
+                    (if (stats.errors > 0) "；${stats.errors} 个文件失败" else "") + "。\n\n已改写的 MOD 需要重新编译后才会生效。"
+                if (recompile) reconvertAll() else prompt = Prompt("更新旧版 MOD 哈希", report)
+            }
+        }
+        prompt = Prompt(
+            title = "更新旧版 MOD 哈希",
+            text = "将检查 $count 个已导入 MOD 的 INI，按「7.2 Fix All Character Mods」映射链把旧版角色 hash 改写为 7.2 hash。原始压缩包不受影响。\n\n改写后需重新编译才会生效。",
+            confirm = "更新并重新编译", onConfirm = { start(true) }, dismiss = "取消",
+            neutral = "仅更新哈希", onNeutral = { start(false) },
         )
     }
     fun outfits(id: Int): List<Outfits.Outfit> = Outfits.current().of(id)
@@ -1230,14 +1359,21 @@ class AppState private constructor(private val context: Context) {
         if (dest.exists()) { prompt = Prompt("错误", "输出目录已经存在，请换一个模型名：$dest"); return }
         val modelDecoder = conversionDecoder()
         work("手动转换", "正在转换...", { log ->
-            val shared = sharedModels ?: configureShared()
-            shared.convert {
-                val options = ModelConverter.Options().mapping(mapping).variants(variants).replace(true)
+            convertShared { review ->
+                val options = ModelConverter.Options().mapping(mapping).variants(variants)
                 options.indexedVulkan = true
-                val out = ModelConverter.convert(File(src), File(bones), dest, id, options, TextureCache(File(context.cacheDir, "decoded-textures"), modelDecoder, false), log)
-                Pair(out, shared.publish(out))
+                options.review = review
+                Importer.Result().apply {
+                    model = ModelConverter.convert(
+                        File(src), File(bones), dest, id, options,
+                        TextureCache(File(context.cacheDir, "decoded-textures"), modelDecoder, false), log
+                    )
+                }
             }
-        }) { (out, failures) ->
+        }) { converted ->
+            if (converted == null) return@work
+            val (result, failures) = converted
+            val out = result.model
             AppLog.info(game, "converter", "manual-convert-done $out")
             refresh()
             prompt = Prompt("转换结束", (listOf(out.toString()) + failures).joinToString("\n"))
@@ -1373,7 +1509,7 @@ class AppState private constructor(private val context: Context) {
             return NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit, quality)
         }
     }
-    private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
+    private fun <T> work(title: String, text: String, job: suspend (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text
         scope.launch {
             val log = StringBuilder()

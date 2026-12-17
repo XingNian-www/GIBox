@@ -95,10 +95,8 @@ private fun keyFeedback(state: AppState, name: String): String? {
     val request = state.keyRequest?.takeIf { it.model == name && it.game == state.game } ?: return null
     val seq = request.sequence
     val result = if (seq > 0 && state.status.keySequences[name] == seq) state.status.keyResults[name] else null
-    LaunchedEffect(request, seq, result) {
-        val age = android.os.SystemClock.elapsedRealtime() - request.created
-        delay(if (result == null) (16000L - age).coerceAtLeast(0L) else 1800L)
-        if (result == null && state.keyRequest === request) state.notice = "未收到游戏回执，请确认游戏正在运行"
+    if (result != null) LaunchedEffect(request, seq, result) {
+        delay(1800L)
         state.clearRequest(request)
     }
     return when (result) {

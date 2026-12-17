@@ -3,6 +3,7 @@
 #include "migoto/engine.hpp"
 #include "vk_attachments.hpp"
 #include "vk_shader_regex.hpp"
+#include "vk_offset.hpp"
 #include <vulkan/vulkan_core.h>
 #include <spirv_reflect.h>
 #include <array>
@@ -221,6 +222,7 @@ struct Stage {
  std::vector<uint32_t> code;
  Interface bindings;
  bool positiveViewport=false;
+ std::optional<uint32_t> capturedHash{};
  std::shared_ptr<std::atomic<size_t>> capturedBytes;
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };
@@ -268,6 +270,7 @@ struct Shader {
  bool guardedCoverage=false;
  bool boundedTextLayout=false;
  bool cpuText=false;
+ std::shared_ptr<const offset::Spec> offsetPatch{};
 };
 using ShaderPtr=std::shared_ptr<const Shader>;
 inline bool boolValue(const std::string& value){
@@ -806,6 +809,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
+  const offset::Spec* move=nullptr;
   unsigned regexEffect=0;
   bool guardedCoverage=false;
   auto raster=game.raster;
@@ -869,6 +873,10 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
    mergeRegex(regexEffect,guardedCoverage,*shader);
+   if(shader->offsetPatch){
+    require(!move,"不可叠加重复的 Offset 顶点修改");
+    move=shader->offsetPatch.get();
+   }
    const auto& s=shader->state;
    if(s.topology){
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
@@ -1015,7 +1023,16 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   std::map<unsigned,ExtraBinding> extra;
   const unsigned appendSet=game.layout?unsigned(game.layout->sets.size()):UINT32_MAX;
   const bool customFragment=fragment!=nullptr;
-  Stage patched;
+  Stage patched,translated;
+  if(move){
+   require(!standalone&&!vertex&&game.stages[0].module&&appendSet<8,"Offset 缺少已验证的原生 VS 或附加资源槽");
+   const auto& vs=game.stages[0];
+   require(vs.module->capturedHash&&move->module.matches(vs.module->code,vs.entry,*vs.module->capturedHash)&&
+           vs.entries.empty()&&vs.specialization.empty(),"Offset 原始顶点管线或特化常量不一致");
+   translated.code=offset::Patch(vs.module->code,vs.entry).build(*move,appendSet);
+   translated.bindings=reflect(translated.code,vs.entry,VK_SHADER_STAGE_VERTEX_BIT);
+   vertex=&translated;
+  }
   unsigned regexChannels=0;
   if(regexEffect){
    const bool layer=regex::layerEffect(regexEffect);
@@ -1023,7 +1040,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(target){if(const auto* why=regexTargetError(game,target->layout,layer)){throw std::runtime_error(why);}}
    const auto& color=game.attachments.color;
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
-   for(auto* stage:{vertex,fragment})if(stage){
+   for(auto* stage:{vertex,fragment})if(stage&&stage!=&translated){
     for(const auto& resource:stage->bindings.resources)
      require(resource.first.first<appendSet,"自定义阶段的独立资源与 ShaderRegex 需要联合描述符布局");
    }
@@ -1121,7 +1138,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();
    require(api.createModule(device,&info,nullptr,&modules.handles[i])==VK_SUCCESS,"Vulkan 拒绝 ShaderModule");
-   const bool inherited=!replacement||(replacement==&patched&&!customFragment);
+   const bool inherited=!replacement||replacement==&translated||(replacement==&patched&&!customFragment);
    stages[i]=original.state;stages[i].module=modules.handles[i];stages[i].pName=inherited?original.entry.c_str():"main";
    if(inherited&&!original.entries.empty()){
     specialization[i]={uint32_t(original.entries.size()),original.entries.data(),original.specialization.size(),original.specialization.data()};

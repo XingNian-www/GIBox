@@ -12,6 +12,21 @@ public final class NativeBridge {
     private static synchronized void ensureLoaded() {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
     }
+    private static volatile boolean noVertexPacker;
+    static boolean hasVertexPacker() { return !noVertexPacker; }
+    static int tryPackIndexed(byte[] positions, byte[] blends, byte[] texcoords, int texStride,
+                              boolean flip, int limit, int[] order, int count, byte[] chunk, int offset) {
+        if (noVertexPacker) return 0;
+        try {
+            if (!loaded) ensureLoaded();
+            return packIndexedVertices(positions, blends, texcoords, texStride, flip, limit, order, count, chunk, offset);
+        } catch (UnsatisfiedLinkError unavailable) {
+            noVertexPacker = true;
+            return 0;
+        }
+    }
+    private static native int packIndexedVertices(byte[] positions, byte[] blends, byte[] texcoords, int texStride,
+                                                  boolean flip, int limit, int[] order, int count, byte[] chunk, int offset);
     public static byte[] decodeTexture(byte[] image) {
         if (image.length >= 8 && image[0] == (byte)137 && image[1] == 80 && image[2] == 78 && image[3] == 71
             && image[4] == 13 && image[5] == 10 && image[6] == 26 && image[7] == 10) return decodePng(image);

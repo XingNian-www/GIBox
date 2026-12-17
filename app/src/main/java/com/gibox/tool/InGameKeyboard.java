@@ -100,6 +100,7 @@ final class InGameKeyboard {
     private boolean resumed;
     private boolean enabledByControl;
     private boolean expanded;
+    private final KeyboardDiagnostics diagnostics = new KeyboardDiagnostics();
     private final KeyboardPanel.State panel = new KeyboardPanel.State();
     private final KeyboardSurface.Opacity opacity = new KeyboardSurface.Opacity();
     private String feedback = "点击按键切换款式 · 拖动左上角移动键盘";
@@ -202,16 +203,42 @@ final class InGameKeyboard {
         });
     }
 
+    // Worker-owned. Keep checking the active character even when the library hasn't changed.
+    private String scannedControl;
+    private long nextLibraryScan;
     private void syncControlAsync(final boolean reloadModels) {
         final String targetPkg = pkg;
         if (!resumed || targetPkg == null || targetPkg.isEmpty()) return;
         final int session = generation;
         final boolean scan = expanded;
+        final KeyboardModLabels previousLabels = modLabels;
+        final boolean reuseList = !reloadModels && !loadedMods.isEmpty();
         worker.execute(new Runnable() {
             @Override public void run() {
                 try {
                     File control = new File(Control.shared(targetPkg), "control.json");
-                    JSONObject ctl = new JSONObject(new String(java.nio.file.Files.readAllBytes(control.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                    String raw = new String(java.nio.file.Files.readAllBytes(control.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                    long now = System.nanoTime();
+                    if (scan && reuseList && raw.equals(scannedControl) && now < nextLibraryScan) {
+                        Control.Status status = Control.keyboardStatus(targetPkg);
+                        main.post(() -> {
+                            if (session != generation || !resumed || !expanded || !enabledByControl || previousLabels != modLabels) return;
+                            String hint = previousLabels.match(status);
+                            if (hint.equals(lastHint)) return;
+                            lastHint = hint;
+                            if (!hint.isEmpty()) {
+                                preferredMod = "";
+                                for (int i = 0; i < loadedMods.size(); i++) {
+                                    if (loadedMods.get(i).name.equals(hint)) { activeModIndex = i; break; }
+                                }
+                            }
+                            LoadedMod current = activeMod();
+                            if (current != null) feedback = current.name.equals(hint) ? modLabels.status(hint) : "手动 · " + modLabels.title(current.name);
+                            if (!panel.settings) rebuildView();
+                        });
+                        return;
+                    }
+                    JSONObject ctl = new JSONObject(raw);
                     final boolean wantOn = ctl.optBoolean("inGameKeyboard", false);
                     final Set<String> selected = Control.activeMods(ctl);
                     main.post(() -> {
@@ -222,7 +249,9 @@ final class InGameKeyboard {
                             expanded = false;
                             detachLocked(hostRef.get());
                             report("disabled: inGameKeyboard=false", null);
-                        } else ensureAttached();
+                        } else {
+                            ensureAttached();
+                        }
                     });
                     // A missing/broken MOD must never prevent the launcher from appearing.
                     if (!wantOn || !scan) return;
@@ -260,6 +289,8 @@ final class InGameKeyboard {
                         }
                     }
                     labels.finish();
+                    scannedControl = raw;
+                    nextLibraryScan = now + 6_000_000_000L;
                     String hintModel = "";
                     try {
                         hintModel = labels.match(Control.keyboardStatus(targetPkg));
@@ -573,6 +604,11 @@ final class InGameKeyboard {
             () -> { feedback = "刷新 MOD 列表"; syncControlAsync(true); },
             () -> { expanded = false; rebuildView(); });
         attachDrag(act, ui.header);
+        if (panel.settings) {
+            final int session = generation;
+            return ui.settings(diagnostics, pkg, worker, main,
+                () -> session == generation && resumed && enabledByControl && expanded && panel.settings);
+        }
         if (active != null && active.hasMenu) ui.action("2D 菜单", () -> toggleMenu(act, active));
         for (int i = 0; i < loadedMods.size(); i++) {
             final int index = i;
