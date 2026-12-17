@@ -1418,6 +1418,23 @@ static void keys(){
  // The App's direct choice (no upstream key does this): that preset activated as stepping to it would, then steps go on from it.
  auto state=[&](const char* name){for(auto& s:e.keyStates())if(lower(s.name)==lower(name))return s;return Engine::KeyState{};};
  CHECK_EQ(state("KeyCycle").current,1);
+ CHECK(state("KeyCycle").position==1&&state("KeyCycle").total==3);
+ CHECK(state("KeyHold1").total==0&&state("KeyCond").total==0);
+ {
+  Engine dots=loaded({{"","[Constants]\nglobal $a = 0\nglobal $b = 3\nglobal $t = 0\n"
+   "[KeyPair]\nkey=3\nback=2\ntype=cycle\n$a=0,0,8\n$b=3,9,6\n"
+   "[KeyAmbiguous]\nkey=4\ntype=cycle\n$a=0,0,8\n"
+   "[KeySwitch]\nkey=5\ntype=toggle\n$t=1\n"
+   "[KeyCommands]\nkey=6\ntype=cycle\nrun=CommandListA,CommandListB\n[CommandListA]\n$t=1\n[CommandListB]\n$t=0\n"}});
+  auto snapshot=[&]{std::map<std::string,Engine::KeyState> states;for(auto& key:dots.keyStates())states.emplace(lower(key.name),key);return states;};
+  auto d=snapshot();CHECK(d.at("keypair").position==0&&d.at("keypair").total==3&&d.at("keyambiguous").position==-1&&d.at("keyambiguous").total==0);
+  CHECK(d.at("keyswitch").position==0&&d.at("keyswitch").total==2&&d.at("keycommands").total==0);
+  dots.keyBack("KeyPair");dots.keyDown("KeySwitch");dots.frame(1);
+  d=snapshot();CHECK(d.at("keypair").position==2&&d.at("keyambiguous").position==2&&d.at("keyswitch").position==1);
+  dots.globals["$a"].value=0;dots.globals["$b"].value=9;dots.globals["$t"].value=0;
+  d=snapshot();CHECK(d.at("keypair").position==1&&d.at("keyambiguous").total==0&&d.at("keyswitch").total==0);
+  dots.globals["$b"].value=7;CHECK(snapshot().at("keypair").total==0);
+ }
  e.keySelect("KeyCycle",2);CHECK_EQ(var(e,"$c"),1.0f);e.frame(t+=0.01);CHECK_EQ(var(e,"$c"),2.0f);CHECK_EQ(state("KeyCycle").current,2);
  press("KeyCycle");CHECK_EQ(var(e,"$c"),0.0f);
  e.keySelect("KeyCycle",3);e.keySelect("KeyCycle",-1);e.frame(t+=0.01);CHECK_EQ(var(e,"$c"),0.0f);   // out of range: nothing
@@ -1473,8 +1490,10 @@ endif
  probe.sampleKeyGuards=true;
  CHECK(probe.appKey(probe.keys[1],Engine::KeyInput::Select,2,41));
  probe.frame(0.01);
- auto snapshot=probe.keyStates();
- CHECK(snapshot[0].available==1&&snapshot[1].available==0&&snapshot[1].choices==3);
+  auto snapshot=probe.keyStates();
+  CHECK(snapshot[0].available==1&&snapshot[1].available==0&&snapshot[1].choices==3);
+ CHECK(snapshot[1].position==0&&snapshot[1].total==3); // selection 2 was blocked
+ CHECK(snapshot[2].position==-1&&snapshot[2].total==0);
  CHECK(probe.appSeq==41&&probe.appResult==Outcome::Blocked);
  CHECK(probe.appKey(probe.keys.front(),Engine::KeyInput::Press,-1,42));
  probe.frame(0.02);
@@ -2234,6 +2253,24 @@ int main(){
  explicitPointerRegions();
  publicTextOwnership();
  expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();menu2dCapture();
+ {
+  Engine e;
+  e.load({{"",R"ini(
+[Constants]
+global $ok = 0
+[TextureOverrideP]
+hash = 11
+if ps == 781602 || vs == 1 || hs == 1 || ds == 1 || gs == 1 || cs == 1
+ $ok = 2
+else
+ $ok = 1
+endif
+)ini"}});
+  DrawInfo d;d.bindings["ib"]=Ref::game(0x11);d.checks.push_back("ib");
+  for(const char* stage:{"vs","hs","ds","gs","ps","cs"})d.call[stage]=0.f;
+  auto r=e.draw(d);
+  CHECK(!r.unsupported&&e.global("$ok","")->value==1.f);
+ }
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

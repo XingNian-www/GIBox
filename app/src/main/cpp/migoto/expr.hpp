@@ -39,7 +39,7 @@ inline const Keyword* keyword(const std::string& n){
  static const Keyword table[]={{"rt_width",Scope::Host,false},{"rt_height",Scope::Host,false},{"res_width",Scope::Host,true},{"res_height",Scope::Host,true},
   {"window_width",Scope::Host,false},{"window_height",Scope::Host,false},{"vertex_count",Scope::Draw,false},{"index_count",Scope::Draw,false},
   {"instance_count",Scope::Draw,false},{"first_vertex",Scope::Draw,false},{"first_index",Scope::Draw,false},{"first_instance",Scope::Draw,false},
-  {"vs",Scope::Draw,false},{"ps",Scope::Draw,false},
+  {"vs",Scope::Draw,false},{"hs",Scope::Draw,false},{"ds",Scope::Draw,false},{"gs",Scope::Draw,false},{"ps",Scope::Draw,false},{"cs",Scope::Draw,false},
   {"thread_group_count_x",Scope::Draw,false},{"thread_group_count_y",Scope::Draw,false},{"thread_group_count_z",Scope::Draw,false},
   {"indirect_offset",Scope::Draw,false},{"draw_type",Scope::Draw,false},{"cursor_showing",Scope::Host,false},{"cursor_screen_x",Scope::Host,false},
   {"cursor_screen_y",Scope::Host,false},{"cursor_window_x",Scope::Host,false},{"cursor_window_y",Scope::Host,false},{"cursor_x",Scope::Host,false},

@@ -187,7 +187,7 @@ public final class KeyboardWindowTest {
     }
     static void panelTrial(){
         characterTrial();
-        pagingTrial(392,15);
+        pagingTrial(392,12);
         pagingTrial(320,12);
         pagingTrial(301,9);
         selectionTrial();
@@ -198,7 +198,14 @@ public final class KeyboardWindowTest {
         check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("RIGHT",KeyBinds.MOD_SHIFT,0,false,"" )).equals("Shift + →"));
         check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("UP",KeyBinds.MOD_CTRL,0,false,"" )).equals("Ctrl + ↑"));
         check(KeyboardPanel.keyTitle(new KeyBinds.KeyChord("+",0,0,false,"" )).equals("+"));
-        check(KeyboardPanel.columns(10,392)==5 && KeyboardPanel.columns(10,301)==3);
+        check(KeyboardPanel.columns(10,392)==4 && KeyboardPanel.columns(10,301)==3);
+        check(KeyboardPanel.dotLimit(90)==7&&KeyboardPanel.dotLimit(40)==5&&KeyboardPanel.dotLimit(24)==3);
+        for(int total:new int[]{2,3,7,8,42,100,1000})for(int index=0;index<total;index++){
+            int visible=Math.min(total,7), first=KeyboardPanel.firstDot(index,total,visible);
+            check(first>=0&&first<=index&&first+visible>index&&first+visible<=total);
+        }
+        check(s.dock.width(2656)==850 && s.dock.x(2656,850,24)+850<=885);
+        s.dock.side(true);check(s.dock.x(2656,850,24)>=1771);
         check(KeyboardPanel.shortName("Nicole-Bunny-GIBox-fixed").equals("Nicole-Bunny"));
         check(KeyboardPanel.shortName("Nicole-Bunny").equals("Nicole-Bunny"));
         int[] callbacks = new int[3];
@@ -210,6 +217,12 @@ public final class KeyboardWindowTest {
         entry.binds.add(new KeyBinds.KeyChord("UP",KeyBinds.MOD_CTRL,0,false,""));
         entry.backBinds.add(new KeyBinds.KeyChord("RIGHT",KeyBinds.MOD_SHIFT,0,false,""));
         set.entries.add(entry);
+        entry.type="cycle";entry.file=1;
+        Control.KeyState live=new Control.KeyState();live.section="keyarbitrary";live.file=1;live.total=42;live.position=17;
+        check(s.syncKeys(java.util.Collections.singletonMap("example",java.util.Collections.singletonList(live))));
+        check(s.indicator(set,"UP",KeyBinds.MOD_CTRL)==live && s.indicator(set,"RIGHT",KeyBinds.MOD_SHIFT)==live);
+        check(s.indicator(set,"RIGHT",0)==null);
+        s.dock.dots=false;check(s.indicator(set,"UP",KeyBinds.MOD_CTRL)==null);s.dock.dots=true;
         java.util.List<String> sent = new java.util.ArrayList<>();
         ui.finish("",set,null,(code,mods) -> sent.add(code+mods));
         ViewGroup row = (ViewGroup) ui.keys.getChildAt(0);

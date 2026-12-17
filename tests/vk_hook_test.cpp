@@ -4992,7 +4992,7 @@ static void renderKeyTrial(){
  ModelLogicStatus status;
  deliverRenderKeys(engine,asset,"Geometry",{},&status);
  assert(status.keys.size()==2&&std::count_if(status.keys.begin(),status.keys.end(),[](const auto& key){
-  return key.name=="KeyLook"&&key.file==1&&key.current==1&&key.choices==2;
+  return key.name=="KeyLook"&&key.file==1&&key.current==1&&key.choices==2&&key.position==1&&key.total==2;
  })==1);
  assert(status.seq==5&&status.result=="applied");
  deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,0,0,false,6,1}},nullptr);

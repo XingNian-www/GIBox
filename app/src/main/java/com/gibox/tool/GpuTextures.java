@@ -93,7 +93,7 @@ final class GpuTextures {
         if(!variants.isEmpty())row.put("gpu",variants);
     }
 
-    private static void appendModel(File root,String key,Map<String,Object> row,List<Object> variants,
+    static void appendModel(File root,String key,Map<String,Object> row,List<Object> variants,
                                     byte[] result,int width,int height,int color) throws Exception {
         if(result==null||result.length<20)return;
         ByteBuffer header=ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN);

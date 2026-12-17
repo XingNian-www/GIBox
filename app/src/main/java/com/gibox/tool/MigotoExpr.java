@@ -8,7 +8,9 @@ import java.util.regex.Pattern;
 /** Deterministic scalar subset of XXMI CommandList.cpp. Never short-circuit parsing the RHS. */
 final class MigotoExpr {
     private static final Pattern NUMBER=Pattern.compile("0x[0-9a-f]+|0b[01]+|(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:e[+-]?[0-9]+)?");
-    private static final Pattern NAME=Pattern.compile("\\$(?:\\\\[^\\\\]+\\\\[a-z0-9_.\\\\]+|[a-z0-9_]+)|[pvchdg]s-t[0-9]+|[a-z_][a-z0-9_]*");
+    private static final Pattern NAME=Pattern.compile("\\$(?:\\\\[^\\\\]+\\\\[a-z0-9_.\\\\]+|[a-z0-9_.]+)|[pvchdg]s-(?:cb|[tus])[0-9]+|[a-z_][a-z0-9_]*");
+    private static final Pattern SLOT=Pattern.compile("vb[0-9]+|ib|[pvchdg]s-(?:cb|[tus])[0-9]+|o[0-9]+|od|bb|backbuffer|swapchain|realswapchain|fakeswapchain");
+    private static final Pattern INI_PARAM=Pattern.compile("[xyzw][0-9]*");
     private static final String[] OPS={"===","!==","<<",">>","==","!=","//","<=",">=","&&","||","**","&","|","^","*","/","%","+","-","<",">"};
     private final String text;
     private final Map<String,Integer> vars;
@@ -103,7 +105,9 @@ final class MigotoExpr {
             throw new IllegalArgumentException("未知变量："+id);
         }
         if(id.equals("draw_type")) return 1;
-        if(id.matches("vb[0-9]+|ib|[pvchdg]s-t[0-9]+")) return filter;
+        if(id.equals("null")) return -0.0f;
+        if(SLOT.matcher(id).matches()) return filter;
+        if(isZeroKeyword(id) || INI_PARAM.matcher(id).matches()) return 0;
         if(id.equals("inf")) return Float.POSITIVE_INFINITY;
         if(id.equals("nan")) return Float.NaN;
         float r=atom(depth+1);
@@ -120,7 +124,29 @@ final class MigotoExpr {
             case "asin":return (float)Math.asin(r); case "acos":return (float)Math.acos(r); case "atan":return (float)Math.atan(r);
             case "exp":return (float)Math.exp(r); case "exp2":return (float)Math.pow(2,r);
             case "log":return (float)Math.log(r); case "log2":return (float)(Math.log(r)/Math.log(2));
+            case "random":return 0;
             default:throw error();
+        }
+    }
+    private static boolean isZeroKeyword(String id) {
+        switch(id) {
+            case "vs":case "hs":case "ds":case "gs":case "ps":case "cs":
+            case "vertex_count":case "index_count":case "instance_count":
+            case "first_vertex":case "first_index":case "first_instance":
+            case "indirect_offset":
+            case "thread_group_count_x":case "thread_group_count_y":case "thread_group_count_z":
+            case "rt_width":case "rt_height":case "res_width":case "res_height":
+            case "window_width":case "window_height":
+            case "cursor_showing":case "cursor_screen_x":case "cursor_screen_y":
+            case "cursor_window_x":case "cursor_window_y":case "cursor_x":case "cursor_y":
+            case "cursor_hotspot_x":case "cursor_hotspot_y":
+            case "scissor_left":case "scissor_top":case "scissor_right":case "scissor_bottom":
+            case "time":case "frame_number":case "frame_time":case "fps":
+            case "hunting":case "frame_analysis":case "effective_dpi":case "sli":
+            case "stereo_active":case "stereo_available":
+            case "draw_number":case "dispatch_number":
+                return true;
+            default:return false;
         }
     }
 }

@@ -164,6 +164,13 @@ class AppState private constructor(private val context: Context) {
 
     private val textureDir = File(context.cacheDir, "decoded-textures")
     private val cachePrefs = context.getSharedPreferences("conversion-storage", Context.MODE_PRIVATE)
+    var nativeCompileMiB by mutableStateOf(cachePrefs.getInt("native-budget", 2048))
+        private set
+    fun changeNativeCompileMiB(mib: Int) {
+        if (busy != null || mib !in listOf(0, 512, 1024, 2048, 4096)) return
+        cachePrefs.edit().putInt("native-budget", mib).apply()
+        nativeCompileMiB = mib
+    }
     var diskCacheMiB by mutableStateOf(cachePrefs.getInt("mib", 0))
         private set
     private val initialGame = game
@@ -380,6 +387,7 @@ class AppState private constructor(private val context: Context) {
                     val src = candidate.source
                     val target = if (ModLibrary.overrides(src).containsKey("id")) candidate.id else 0
                     val inspected = index.inspect(src, target, log)
+                    timer?.mark("源文件与依赖校验")
                     ticket = inspected
                     if (!force) {
                         val reason = when {
@@ -1219,15 +1227,21 @@ class AppState private constructor(private val context: Context) {
             return
         }
         val client = game
-        fun start(force: Boolean) {
+        fun start(force: Boolean, rebuildTextures: Boolean = false) {
             if (busy != null || !libraryReady || client != game) return
+            val mode = when {
+                rebuildTextures -> "彻底重建"
+                force -> "重编全部"
+                else -> "智能编译"
+            }
             val use3dm = !experiment("skip3dmConversion")
             val texRes = textureResolution()
             val base = conversionDecoder(texRes)
-            AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，ASTC 档位 ${base.astcQuality()}，强制 $force")
+            val heap = Runtime.getRuntime().maxMemory() shr 20
+            AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD，分辨率 $texRes，ASTC 档位 ${base.astcQuality()}，模式 $mode，堆上限 $heap MiB，磁盘缓存 $diskCacheMiB")
             work("重新编译", "正在准备 ${list.size} 个 MOD…", { _ ->
                 val started = System.nanoTime()
-                val prepTextures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
+                val prepTextures = TextureCache(textureDir, base, rebuildTextures)
                 val prepLog = StringBuilder()
                 TextureMod.prepareComponents(boneRoot.absoluteFile.parentFile, prepTextures, prepLog)
                 if (prepLog.isNotEmpty()) AppLog.debug(game, "converter", "prepare-components\n" + prepLog.toString().trim())
@@ -1242,7 +1256,7 @@ class AppState private constructor(private val context: Context) {
                     scope.launch { busy = "正在处理 ${position + 1}/${list.size}\n$name" }
                     val log = StringBuilder()
                     try {
-                        val textures = TextureCache(File(context.cacheDir, "decoded-textures"), base, force)
+                        val textures = TextureCache(textureDir, base, rebuildTextures)
                         var wasReused = false
                         val compiled = convertShared(index, log, mod, force, onMiss = { reason ->
                             misses[reason] = (misses[reason] ?: 0) + 1
@@ -1264,7 +1278,8 @@ class AppState private constructor(private val context: Context) {
                 val summary = "编译成功 ${list.size - failed.size - reused - cancelled} 个，复用 $reused 个，取消 $cancelled 个，失败 ${failed.size} 个，跳过 $skipped 个。耗时 $elapsed 毫秒。"
                 AppLog.info(game, LOGGER, "reconvert-done $summary 分发异常 ${distribution.size} 个")
                 buildString {
-                    append(summary)
+                    append("$mode · $summary")
+                    append("\n校验实读 ${index.bytesRead shr 20} MiB，摘要复用 ${index.bytesReused shr 20} MiB")
                     if (misses.isNotEmpty()) {
                         append("\n\n未复用原因")
                         for ((reason, count) in misses) append("\n$reason $count 个")
@@ -1279,9 +1294,15 @@ class AppState private constructor(private val context: Context) {
         }
         prompt = Prompt(
             title = "一键重新编译",
-            text = "全部分类共 ${list.size} 个 MOD（含已停用），保留角色和启用状态。$skipHint\n\n智能编译会校验源文件、设置、骨骼库和转换产物，只重建有变化或无法验证的 MOD。\n强制全部会重新生成模型，不读取已有贴图缓存。\n\n请保持应用在前台。",
+            text = "共 ${list.size} 个 MOD（含已停用），保留角色和启用状态。$skipHint\n\n智能编译只重建有变化或无法验证的 MOD。需要重新生成所有模型时，点「全部重编」选择是否复用贴图。\n\n请保持应用在前台。",
             confirm = "智能编译", onConfirm = { start(false) }, dismiss = "取消",
-            neutral = "强制全部", onNeutral = { start(true) },
+            neutral = "全部重编", onNeutral = {
+                val hint = if (diskCacheMiB == -1) "已停用磁盘缓存，两种方式均会重新处理贴图。" else
+                    "推荐复用贴图。未变的贴图可以跳过解码和压缩。"
+                prompt = Prompt("全部重编", "将重新生成 ${list.size} 个 MOD 的模型。$hint\n\n彻底重建会忽略已有贴图缓存，适合排查转换异常，耗时更长。",
+                    confirm = "重编全部", onConfirm = { start(true) }, dismiss = "取消",
+                    neutral = "彻底重建", onNeutral = { start(true, true) })
+            },
         )
     }
     /** Rewrites the old character hashes in every imported MOD's INI files using the 7.2 Fix All mapping chain. */
@@ -1494,6 +1515,15 @@ class AppState private constructor(private val context: Context) {
     // ---------------------------------------------------------------- background work, errors
     private val decoder get() = createDecoder(1024, astcQuality())
     private fun createDecoder(limit: Int, quality: Int): ModelConverter.TextureDecoder = object : ModelConverter.TextureDecoder {
+        private val cap = nativeCompileMiB.toLong() shl 20
+        override fun nativeBudget() = cap
+        override fun nativeHeadroom(): Long {
+            val info = android.app.ActivityManager.MemoryInfo()
+            context.getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(info) ?: return 0L
+            if (info.lowMemory) return 0L
+            return ((info.availMem - maxOf(info.threshold, 512L shl 20)).coerceAtLeast(0L)) / 2
+        }
+        override fun allowNativeEncoding() = !gameRenderingRecently()
         override fun modelTextureLimit() = limit
         override fun astcQuality() = quality
         override fun decodeMaterial(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =

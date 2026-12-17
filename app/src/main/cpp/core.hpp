@@ -70,14 +70,15 @@ inline Texture shrinkTexture(Texture t,unsigned maxSide){
  return t;}
 // Rows in the other order. model.bin keeps textures with rows bottom to top, for the converter's meshes (whose UVs it
 // flips, 1 - v); a texture put on one of the game's own meshes (its UVs untouched) needs the PC rows back.
-inline void flipRows(Texture& t){if(!t.w||!t.h||t.pixels.size()!=textureBytes(t.w,t.h,t.mips))return;
- size_t offset=0;unsigned w=t.w,h=t.h;
+inline void flipPixelRows(Texture& t,size_t offset){if(!t.w||!t.h||offset>t.pixels.size()||t.pixels.size()-offset!=textureBytes(t.w,t.h,t.mips))return;
+ unsigned w=t.w,h=t.h;
  for(unsigned level=0;level<t.mips;level++){
   const size_t row=size_t(w)*4;
   for(unsigned i=0;i<h/2;i++)std::swap_ranges(t.pixels.data()+offset+i*row,t.pixels.data()+offset+(i+1)*row,t.pixels.data()+offset+(h-1-i)*row);
   offset+=row*h;w=std::max(w/2,1u);h=std::max(h/2,1u);
  }
 }
+inline void flipRows(Texture& t){flipPixelRows(t,0);}
 // ---------------------------------------------------------------- bones
 // Source bones (the model's skeleton) to the bones of the renderer it goes on. Each bone the weights use is matched by
 //  1. its exact name, when that name is on one target bone;
@@ -131,6 +132,8 @@ enum class AstcQuality : unsigned { High=0, Balanced=1, Fast=2, Off=3 };
 std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit,
                                   AstcQuality quality=AstcQuality::High,bool model=false);
 Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role,unsigned limit=1024);
+// Only for the direct JNI path. The first 16 bytes precede the RGBA mip chain.
+Texture decodeModelPayload(const Bytes& b,bool roleLinear,TextureColor overrideColor,unsigned limit);
 std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);
 

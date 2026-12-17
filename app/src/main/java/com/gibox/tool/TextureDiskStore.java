@@ -3,6 +3,8 @@ package com.gibox.tool;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
@@ -143,7 +145,10 @@ final class TextureDiskStore {
 
     // Reserve temporary space before writing. No checksum or payload I/O under the directory lock.
     void store(File entry, byte[] checksum, byte[] payload,long ticket) {
-        long incoming = (long)checksum.length + payload.length;
+        store(entry,checksum,ByteBuffer.wrap(payload),ticket);
+    }
+    void store(File entry, byte[] checksum, ByteBuffer payload,long ticket) {
+        long incoming = (long)checksum.length + payload.remaining();
         synchronized (this) {
             if (ticket != generation || !enabled() || !index() || (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory())) return;
             long free = dir.getUsableSpace();
@@ -155,7 +160,13 @@ final class TextureDiskStore {
             tmp = File.createTempFile("decode-", ".tmp", dir);
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(checksum);
-                out.write(payload);
+                if (payload.hasArray()) {
+                    out.write(payload.array(),payload.arrayOffset()+payload.position(),payload.remaining());
+                } else {
+                    FileChannel channel = out.getChannel();
+                    ByteBuffer src = payload.duplicate();
+                    while (src.hasRemaining()) if (channel.write(src)<=0) return;
+                }
             }
             synchronized (this) {
                 if (ticket != generation || !enabled() || !index()) return;

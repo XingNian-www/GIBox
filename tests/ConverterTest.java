@@ -293,6 +293,10 @@ public final class ConverterTest {
   File[] old=root.listFiles(f->f.getName().startsWith(".old-"));ok(old!=null&&old.length==0,"old folder removed");
   put(src,"mod.ini",ini);
   Map<String,Integer> v=new HashMap<>();v.put("$x",2);ok(new ModelConverter.Expr("($x + 1) * 2 == 6 && !0",v).eval()==1,"expression");bad=false;try{new ModelConverter.Expr("system(1)",v).eval();}catch(IllegalArgumentException e){bad=true;}ok(bad,"reject unknown expression");
+  ok(new ModelConverter.Expr("ps == 781602",v).eval()==0 && new ModelConverter.Expr("ps == 0 && vs == 0 && cs == 0 && draw_type == 1",v).eval()==1,"shader and draw keywords");
+  ok(new ModelConverter.Expr("ps-t69 !== null && vb0 == 0 && ib == 0 && x0 == 0 && res_width == 0 && time == 0",v).eval()==1,"slot, null, ini param and host keywords");
+  ok(new ModelConverter.Expr("0x10 + 0b101 == 21 && (5 & 3) == 1 && (1 << 3) == 8 && abs(-2.5) == 2.5 && floor(1.9) == 1",v).eval()==1,"float, hex, binary, bitwise and math functions");
+  ok(new ModelConverter.Expr("0.5",v).truth() && !new ModelConverter.Expr("0.0",v).truth(),"non-zero float truthiness");
   put(src,"Index.buf",b(4).putInt(999).array());File failed=new File(root,"failed");bad=false;try{ModelConverter.convert(src,bones,failed,10000107,"",false,dds->rgba,new StringBuilder());}catch(IllegalArgumentException e){bad=true;}ok(bad&&!failed.exists(),"rollback on invalid input");File[] temps=root.listFiles(f->f.getName().startsWith(".model-convert-"));ok(temps!=null&&temps.length==0,"temporary cleanup");
   for(File out:outputs){Process process=new ProcessBuilder(args[0],out.getAbsolutePath()).inheritIO().start();ok(process.waitFor()==0,"native parser validates converter output");}
   // No skeleton library: renderers by name, no bone names, bone count from the mod, character name in model.json.
@@ -441,6 +445,33 @@ public final class ConverterTest {
    ok(pdm.vars.size()==14,"PerDrawPlan preserved all 14 variant variables: "+pdm.vars.size());
    Map<String,Integer> pick=new HashMap<>();for(int i=0;i<14;i++)pick.put("$s"+i,i==0||i==13?1:0);
    ok(Fixtures.draws(pdOut,0,pick).size()==3,"PerDrawPlan when predicates activate base + $s0 + $s13 draws");
+  }
+  // Shader filter_index branches (`if ps == ...`) and initially hidden parts in runtimeGeometrySections.
+  {File psDir=new File(root,"ps_filter"),psOut=new File(root,"ps_out");psDir.mkdirs();
+   for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(psDir,f).toPath());
+   put(psDir,"Index.buf",b(12).putInt(0).putInt(1).putInt(2).array());
+   put(psDir,"mod.ini","[Constants]\nglobal persist $dress = 0\n"
+    +"[KeyDress]\nkey = k\ntype = cycle\n$dress = 0,1\n"
+    +"[ShaderOverridePS]\nhash = 3cac0bc04c8c4944\nfilter_index = 781602\n"
+    +"[TextureOverridePosition]\nhash = 11111111\nvb0 = ResourcePosition\n"
+    +"[TextureOverrideBlend]\nhash = 22222222\nvb1 = ResourceBlend\n"
+    +"[TextureOverrideTexcoord]\nhash = 33333333\nvb2 = ResourceTexcoord\n"
+    +"[TextureOverrideBodyIB]\nhash = 44444444\nhandling = skip\n"
+    +"[TextureOverrideBodyA]\nhash = 44444444\nmatch_first_index = 0\nib = ResourceIndex\n"
+    +"if ps == 781602\n  ps-t0 = ResourceDiffuse\nelse\n  ps-t0 = ResourceDiffuse\nendif\n"
+    +"drawindexed = 3, 0, 0\n"
+    +"[TextureOverrideDressIB]\nhash = 55555555\nhandling = skip\n"
+    +"[TextureOverrideDressA]\nhash = 55555555\nmatch_first_index = 0\nib = ResourceIndex\n"
+    +"if ps == 781602\n  ps-t0 = ResourceDiffuse\nelse\n  ps-t0 = ResourceDiffuse\nendif\n"
+    +"if $dress == 1\n  drawindexed = 3, 0, 0\nendif\n"
+    +ini.substring(ini.indexOf("[ResourcePosition]"))
+    +"\n[ResourceEmpty]\ntype = Buffer\n");
+   ModelConverter.Options psOpt=new ModelConverter.Options().variants(true).names(Collections.singletonList("anastasya"));
+   psOpt.indexedVulkan=true;psOpt.resourceOnly=true;
+   StringBuilder psLog=new StringBuilder();
+   ModelConverter.convert(psDir,null,psOut,0,psOpt,dds->rgba,psLog);
+   ok(psLog.toString().contains("运行时几何：按原始 INI 执行"),"ps filter_index + initially hidden part uses runtimeGeometrySections: "+psLog);
+   ok(Json.arr(Fixtures.part(psOut,1).get("runtimeDraws"),"hidden part runtimeDraws",1,16).size()>=1,"hidden part keeps runtimeDraws");
   }
   System.out.println("Java converter: PASS (Hood by IB hash on Hat_Off, GIMI namespace textures by role, Alyosha by hash and name, groups that affect each other merged after a check, drawindexed = 0 ignored, variables enumerated per independent group, 3DMigoto === / !== / // / **, weights merged and sorted, variants by condition beyond 32 assignments, unweighted vertices repaired, GIBox model.json + model.bin, shared vb1, nested commands, inherited auto draw, component scopes, explicit overrides, real ambiguity, merged variants, conditional streams, targets, atomic replace keeping runtime files per character, skeleton.json, no-library conversion, strict JSON, binary interoperability)");
  }

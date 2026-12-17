@@ -253,8 +253,11 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_menu2dU
  auto a=env->NewByteArray(jsize(out.size()));if(!a)return nullptr;env->SetByteArrayRegion(a,0,jsize(out.size()),reinterpret_cast<const jbyte*>(out.data()));return a;}catch(const std::exception& e){exception(env,e);return nullptr;}}
 static jbyteArray decodeDdsPayload(JNIEnv* env,jbyteArray input,bool model,bool linear,ms::TextureColor color,unsigned limit=1024){try{
  ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
- ms::Bytes bytes(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(bytes.data()));if(env->ExceptionCheck())return nullptr;
- auto t=model?ms::decodeModelDds(bytes,linear,color,limit):ms::shrinkTexture(ms::decodeDds(bytes),1024);
+ ms::Texture t{};
+ {
+  ms::Bytes bytes(n);env->GetByteArrayRegion(input,0,n,reinterpret_cast<jbyte*>(bytes.data()));if(env->ExceptionCheck())return nullptr;
+  t=model?ms::decodeModelDds(bytes,linear,color,limit):ms::shrinkTexture(ms::decodeDds(bytes),1024);
+ } // Release the compressed source before allocating the Java result.
  ms::Bytes header(model?16:8);ms::put32(header.data(),t.w);ms::put32(header.data()+4,t.h);
  if(model){ms::put32(header.data()+8,t.mips);ms::put32(header.data()+12,unsigned(t.color));}
  auto out=env->NewByteArray(jsize(header.size()+t.pixels.size()));if(!out)return nullptr;
@@ -279,6 +282,7 @@ static jbyteArray gpuTexturePayload(JNIEnv* env,const ms::Texture& packed,bool m
  if(!headerOnly&&!env->ExceptionCheck())env->SetByteArrayRegion(out,jsize(header.size()),jsize(packed.pixels.size()),reinterpret_cast<const jbyte*>(packed.pixels.data()));
  return out;
 }
+#include "native_pixels.hpp"
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDdsBlocks(JNIEnv* env,jclass,jbyteArray input){try{
  ms::require(input!=nullptr,"DDS 数据为空");const auto n=env->GetArrayLength(input);
  ms::require(n>=128&&n<=256*1024*1024,"DDS input size");
@@ -310,7 +314,9 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeG
   auto w=ms::u32(head),h=ms::u32(head+4);
   ms::require(w&&h&&w<=8192&&h<=8192,"GPU RGBA 尺寸无效");
   if(size_t(n)==8+4ull*w*h){
-   ms::Bytes raw(size_t(n)-8);
+   ms::Bytes raw;
+   if(use!=ms::TextureUse::Exact)raw.reserve(ms::textureBytes(w,h,ms::textureMipCount(w,h)));
+   raw.resize(size_t(n)-8);
    env->GetByteArrayRegion(input,8,n-8,reinterpret_cast<jbyte*>(raw.data()));
    if(env->ExceptionCheck())return nullptr;
    pixels=ms::Texture{w,h,std::move(raw),1,colorSpace};

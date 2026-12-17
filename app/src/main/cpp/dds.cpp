@@ -111,10 +111,14 @@ inline void box2(const uint8_t* a,const uint8_t* b,uint8_t* dst,const SrgbTables
   dst[3]=uint8_t((a[3]+a[7]+b[3]+b[7]+2)>>2);
  }else for(unsigned c=0;c<4;c++)dst[c]=uint8_t((a[c]+a[4+c]+b[c]+b[4+c]+2)>>2);
 }
-Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned level,size_t off,bool half=false,bool srgb=false){
+// Append directly to the reserved mip chain. Only an oversized level still
+// requiring another filter pass needs its own scratch buffer.
+void appendLevel(Bytes& dest,const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned level,size_t off,bool half=false,bool srgb=false){
  const auto len=ddsLevelSize(d,w,h,level);require(off<=b.size()&&len<=b.size()-off,"DDS mipmap 数据不完整");
  if(half)require(d.format!=DdsFormat::RGB&&w%4==0&&h%4==0,"DDS 缩图需要完整压缩块");
- Bytes pixels((half?1ull:4ull)*w*h);
+ const auto start=dest.size();
+ dest.resize(start+(half?1ull:4ull)*w*h);
+ auto* pixels=dest.data()+start;
  if(d.format==DdsFormat::RGB){
   const auto stride=len/h;
   std::array<PixelChannel,4> masks{};for(unsigned c=0;c<4;c++)masks[c]=pixelChannel(d.masks[c]);
@@ -123,7 +127,7 @@ Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned le
   rows(h,w*h,[&](unsigned first,unsigned end){
    for(unsigned y=first;y<end;y++){
     const auto* p=b.data()+off+stride*y;
-    auto* dst=pixels.data()+4ull*y*w;
+    auto* dst=pixels+4ull*y*w;
     if(rgba){std::memcpy(dst,p,4*w);continue;}
     if(bgra){
      for(unsigned x=0;x<w;x++,p+=4,dst+=4){dst[0]=p[2];dst[1]=p[1];dst[2]=p[0];dst[3]=p[3];}
@@ -135,7 +139,7 @@ Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned le
     }
    }
   });
-  return pixels;
+  return;
  }
  const auto block=ddsBlock(d.format),bx=(w+3)/4,by=(h+3)/4;
  const auto* t=half&&srgb?&tables():nullptr;
@@ -157,30 +161,28 @@ Bytes ddsLevel(const Bytes& b,const DdsInfo& d,unsigned w,unsigned h,unsigned le
    if(half){
     // Aligned BC blocks each contribute exactly four output texels. Avoid
     // materializing the oversized RGBA level (256 MiB at 8192 square).
-    auto* dst=pixels.data()+4ull*(y*w+x*2);
+    auto* dst=pixels+4ull*(y*w+x*2);
     box2(rgba,rgba+16,dst,t);box2(rgba+8,rgba+24,dst+4,t);
     box2(rgba+32,rgba+48,dst+2*w,t);box2(rgba+40,rgba+56,dst+2*w+4,t);
    }else{
     const unsigned width=std::min(4u,w-x*4);
-    for(unsigned j=0;j<4&&y*4+j<h;j++)std::memcpy(pixels.data()+4ull*((y*4+j)*w+x*4),rgba+16*j,4*width);
+    for(unsigned j=0;j<4&&y*4+j<h;j++)std::memcpy(pixels+4ull*((y*4+j)*w+x*4),rgba+16*j,4*width);
    }
   }
  });
- return pixels;
 }
-Bytes filterMip(const uint8_t* src,unsigned w,unsigned h,bool srgb){
+void filterMip(const uint8_t* src,uint8_t* next,unsigned w,unsigned h,bool srgb){
  const unsigned nw=std::max(1u,w/2),nh=std::max(1u,h/2);
  const auto* t=srgb?&tables():nullptr;
- Bytes next(4ull*nw*nh);
  if(!(w%2||h%2)){
   rows(nh,w*h,[&](unsigned first,unsigned end){
    for(unsigned y=first;y<end;y++){
     const auto* a=src+8ull*y*w;
-    auto* dst=next.data()+4ull*y*nw;
+    auto* dst=next+4ull*y*nw;
     for(unsigned x=0;x<nw;x++,a+=8,dst+=4)box2(a,a+4*w,dst,t);
    }
   });
-  return next;
+  return;
  }
  for(unsigned y=0;y<nh;y++)for(unsigned x=0;x<nw;x++){
   const unsigned x0=x*w/nw,x1=(x+1)*w/nw,y0=y*h/nh,y1=(y+1)*h/nh,count=(x1-x0)*(y1-y0);
@@ -191,10 +193,20 @@ Bytes filterMip(const uint8_t* src,unsigned w,unsigned h,bool srgb){
   for(unsigned c=0;c<4;c++)next[4ull*(y*nw+x)+c]=srgb&&c!=3?
    t->encoded[size_t(std::lround(samples[c]/count*65535.f))]:uint8_t(std::lround(samples[c]/count));
  }
- return next;
+}
+void appendMip(Bytes& chain,size_t& last,unsigned& w,unsigned& h,bool srgb){
+ const auto nw=std::max(1u,w/2),nh=std::max(1u,h/2);
+ const size_t dst=chain.size();
+ chain.resize(dst+4ull*nw*nh);
+ filterMip(chain.data()+last,chain.data()+dst,w,h,srgb);
+ last=dst;w=nw;h=nh;
 }
 }
-Texture decodeDds(const Bytes& b){const auto d=ddsInfo(b);return {d.w,d.h,ddsLevel(b,d,d.w,d.h,0,d.offset)};}
+Texture decodeDds(const Bytes& b){
+ const auto d=ddsInfo(b);Texture out{d.w,d.h,{}};
+ appendLevel(out.pixels,b,d,d.w,d.h,0,d.offset);
+ return out;
+}
 std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor){
  const auto d=ddsInfo(b);
  if(d.format==DdsFormat::BC6S||d.format==DdsFormat::BC6U)return {};
@@ -205,8 +217,7 @@ std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor){
  size_t offset=d.offset;
  unsigned w=d.w,h=d.h;
  for(unsigned level=0;level<d.levels;level++){
-  auto pixels=ddsLevel(b,d,w,h,level,offset);
-  out.pixels.insert(out.pixels.end(),pixels.begin(),pixels.end());
+  appendLevel(out.pixels,b,d,w,h,level,offset);
   offset+=ddsLevelSize(d,w,h,level);w=std::max(1u,w/2);h=std::max(1u,h/2);
  }
  return out;
@@ -228,14 +239,11 @@ void buildTextureMips(Texture& texture,bool roleLinear){
  unsigned w=texture.w,h=texture.h;size_t last=0;
  texture.pixels.reserve(textureBytes(w,h,textureMipCount(w,h)));
  while(w>1||h>1){
-  auto mip=filterMip(texture.pixels.data()+last,w,h,srgb);
-  last=texture.pixels.size();
-  texture.pixels.insert(texture.pixels.end(),mip.begin(),mip.end());
+  appendMip(texture.pixels,last,w,h,srgb);
   ++texture.mips;
-  w=std::max(1u,w/2);h=std::max(1u,h/2);
  }
 }
-Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor,unsigned limit){
+static Texture decodeModelChain(const Bytes& b,bool roleLinear,TextureColor overrideColor,unsigned limit,size_t prefix){
  require(limit==1024||limit==2048||limit==4096,"模型贴图分辨率上限无效");
  const auto d=ddsInfo(b);require(d.levels<=textureMipCount(d.w,d.h),"DDS mipmap 数超出尺寸允许的范围");
  const bool canOverride=d.format<=DdsFormat::BC3||d.format==DdsFormat::BC7;
@@ -245,21 +253,49 @@ Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor
  for(unsigned level=0;level<d.levels;level++){
   const auto size=ddsLevelSize(d,w,h,level);require(offset<=b.size()&&size<=b.size()-offset,"DDS mipmap 数据不完整");
   if((w<=limit&&h<=limit)||level+1==d.levels){
+   if(!out.mips)out.pixels.resize(prefix);
    const bool half=(w>limit||h>limit)&&!(w%4||h%4)&&d.format!=DdsFormat::RGB;
-   auto pixels=ddsLevel(b,d,w,h,level,offset,half,srgb);
-   if(half){w/=2;h/=2;}
-   while(w>limit||h>limit){pixels=filterMip(pixels.data(),w,h,srgb);w=std::max(1u,w/2);h=std::max(1u,h/2);}
-   if(!out.mips){out.w=w;out.h=h;out.pixels.reserve(textureBytes(w,h,textureMipCount(w,h)));}
-   last=out.pixels.size();out.pixels.insert(out.pixels.end(),pixels.begin(),pixels.end());out.mips++;
+   const auto decodedW=half?w/2:w,decodedH=half?h/2:h;
+   last=out.pixels.size();
+   if(decodedW<=limit&&decodedH<=limit){
+    if(!out.mips)out.pixels.reserve(prefix+textureBytes(decodedW,decodedH,textureMipCount(decodedW,decodedH)));
+    appendLevel(out.pixels,b,d,w,h,level,offset,half,srgb);
+    w=decodedW;h=decodedH;
+   }else{
+    Bytes scratch;
+    appendLevel(scratch,b,d,w,h,level,offset,half,srgb);
+    w=decodedW;h=decodedH;
+    while(w>limit||h>limit){
+     const auto nw=std::max(1u,w/2),nh=std::max(1u,h/2);
+     if(nw<=limit&&nh<=limit){
+      out.pixels.reserve(prefix+textureBytes(nw,nh,textureMipCount(nw,nh)));
+      out.pixels.resize(prefix+4ull*nw*nh);
+      filterMip(scratch.data(),out.pixels.data()+prefix,w,h,srgb);
+     }else{
+      Bytes next(4ull*nw*nh);
+      filterMip(scratch.data(),next.data(),w,h,srgb);
+      scratch.swap(next);
+     }
+     w=nw;h=nh;
+    }
+   }
+   if(!out.mips){out.w=w;out.h=h;}
+   ++out.mips;
   }
   offset+=size;
   if(level+1<d.levels){w=std::max(1u,w/2);h=std::max(1u,h/2);}
  }
  while(w>1||h>1){
-  auto pixels=filterMip(out.pixels.data()+last,w,h,srgb);
-  last=out.pixels.size();out.pixels.insert(out.pixels.end(),pixels.begin(),pixels.end());out.mips++;
-  w=std::max(1u,w/2);h=std::max(1u,h/2);
+  appendMip(out.pixels,last,w,h,srgb);++out.mips;
  }
  return out;
+}
+Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor,unsigned limit){
+ return decodeModelChain(b,roleLinear,overrideColor,limit,0);
+}
+Texture decodeModelPayload(const Bytes& b,bool roleLinear,TextureColor overrideColor,unsigned limit){
+ auto t=decodeModelChain(b,roleLinear,overrideColor,limit,16);
+ auto* p=t.pixels.data();put32(p,t.w);put32(p+4,t.h);put32(p+8,t.mips);put32(p+12,unsigned(t.color));
+ return t;
 }
 }

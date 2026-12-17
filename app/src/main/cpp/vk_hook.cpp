@@ -7947,7 +7947,7 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   const auto file=fileOf(key.path);
   if(file==original.appKeyFiles.end())continue;
   const auto& state=states[i];
-  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin()),state.available,state.choices});
+  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin()),state.available,state.choices,state.position,state.total});
  }
 }
 // Both the graphics planner and the CPU-only fallback run Present pre.
@@ -8124,7 +8124,7 @@ void auditPublicFrame(TintDevice& dev,migoto::Engine* shared){
     const auto states=advance?logic.driver.keyStates():std::vector<migoto::Engine::KeyState>{};
     for(size_t i=0;i<states.size();++i){
      const auto& key=states[i];
-     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file,key.available,key.choices});
+     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file,key.available,key.choices,key.position,key.total});
     }
     for(const auto& [var,allowed]:skin.variants.vars){
      const auto value=logic.driver.value(var);

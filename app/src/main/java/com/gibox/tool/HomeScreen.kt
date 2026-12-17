@@ -151,7 +151,7 @@ internal fun ModManagementScreen(
                         Divider()
                         ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
                         Divider()
-                        ActionRow("一键重新编译", "全部分类共 ${state.reconvertCount} 个可编译 MOD · 智能编译或强制全部",
+                        ActionRow("一键重新编译", "${state.reconvertCount} 个可编译 MOD · 智能编译或全部重编",
                             Glyph.Refresh, enabled = state.libraryReady && state.busy == null, click = state::reconvertAll)
                         Divider()
                         ActionRow("更新旧版 MOD 哈希", "按 7.2 Fix All 映射链改写已导入 MOD 的旧版 hash",

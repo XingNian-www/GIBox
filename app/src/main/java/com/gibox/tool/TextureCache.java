@@ -3,12 +3,18 @@ package com.gibox.tool;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntToLongFunction;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 
 /** Private, disposable cache of the decoder output, before normal-map processing or row flips.
  * The wrapped decoder must be deterministic and safe for concurrent calls. */
@@ -28,6 +34,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     private final AtomicLong decodeNs = new AtomicLong(), encodeNs = new AtomicLong(), packNs = new AtomicLong();
     private final AtomicLong readNs = new AtomicLong(), writeNs = new AtomicLong(), keyNs = new AtomicLong();
     private final AtomicLong ddsNs = new AtomicLong(), ddsCount = new AtomicLong();
+    private final AtomicLong directHits = new AtomicLong(), directDecoded = new AtomicLong(), directFallback = new AtomicLong();
 
     public TextureCache(File cacheDir, ModelConverter.TextureDecoder decoder, boolean force) {
         this.disk = TextureDiskStore.get(cacheDir);
@@ -39,6 +46,7 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     public static long usage(File dir) { return TextureDiskStore.get(dir).usage(); }
     public static long clear(File dir) { return TextureDiskStore.get(dir).clear(); }
     public static long budget(File dir) { return TextureDiskStore.get(dir).budget(); }
+    ModelConverter.TextureDecoder underlying(){return decoder;}
 
     public String stats() {
         return "贴图缓存命中 " + hits.get() + "，实际解码 " + misses.get()
@@ -50,7 +58,8 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             + "，BC 打包 " + packNs.get()/1000000 + "，缓存键 " + keyNs.get()/1000000
             + "，缓存读 " + readNs.get()/1000000 + "，缓存写 " + writeNs.get()/1000000
             + "\n解码明细：DDS " + ddsCount.get() + " 张 " + ddsNs.get()/1000000 + " ms，PNG 等 "
-            + (misses.get()-ddsCount.get()) + " 张 " + (decodeNs.get()-ddsNs.get())/1000000 + " ms";
+            + (misses.get()-ddsCount.get()) + " 张 " + (decodeNs.get()-ddsNs.get())/1000000 + " ms"
+            + "\n直接缓冲区：命中 " + directHits.get() + "，解码 " + directDecoded.get() + "，回退 " + directFallback.get();
     }
 
     private static MessageDigest sha() {
@@ -82,19 +91,31 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
     }
     @Override public byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) throws Exception {
         float normalizedAspect = aspect == 0.0f ? 0.0f : aspect;
-        byte[] key = key(ByteBuffer.allocate(48)
-            .putInt(VERSION).putInt(4).putInt(dds ? 1 : 0).putInt(linear ? 1 : 0)
-            .putInt(color).putInt(role).putInt(flip ? 1 : 0).putInt(circle ? 1 : 0)
-            .putInt(Float.floatToIntBits(normalizedAspect)).putInt(fit).putInt(ENCODER_VERSION).putInt(astcQuality()),image);
-        boolean model = !dds && !flip && !circle && normalizedAspect == 0.0f && fit == -1 && isModelChain(image);
+        byte[] key = key(gpuPrefix(dds,linear,color,role,flip,circle,normalizedAspect,fit),image);
+        boolean model = !dds && !flip && !circle && normalizedAspect == 0.0f && fit == -1 && isModelChain(ByteBuffer.wrap(image));
         return cachedGpu(key, false, model, () -> decoder.encodeGpu(image, dds, linear, color, role, flip, circle, aspect, fit));
     }
-    private static boolean isModelChain(byte[] image) {
-        if (image.length < 16) return false;
-        ByteBuffer head = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN);
+    private ByteBuffer gpuPrefix(boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) {
+        return ByteBuffer.allocate(48)
+            .putInt(VERSION).putInt(4).putInt(dds ? 1 : 0).putInt(linear ? 1 : 0)
+            .putInt(color).putInt(role).putInt(flip ? 1 : 0).putInt(circle ? 1 : 0)
+            .putInt(Float.floatToIntBits(aspect)).putInt(fit).putInt(ENCODER_VERSION).putInt(astcQuality());
+    }
+    byte[] directEncode(ByteBuffer pixels,boolean linear,int color,int role,Callable<byte[]> encode) throws Exception {
+        byte[] key=null;
+        if(disk.enabled()) {
+            long start=System.nanoTime();
+            key=checksum(gpuPrefix(false,linear,color,role,false,false,0f,-1).array(),pixels);
+            keyNs.addAndGet(System.nanoTime()-start);
+        }
+        return cachedGpu(key,false,isModelChain(pixels),encode::call);
+    }
+    private static boolean isModelChain(ByteBuffer image) {
+        if (image.remaining() < 16) return false;
+        ByteBuffer head = image.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         int w = head.getInt(), h = head.getInt(), levels = head.getInt();
         return w > 0 && w <= 4096 && h > 0 && h <= 4096 && levels > 0 &&
-            levels <= 32-Integer.numberOfLeadingZeros(Math.max(w,h)) && image.length == 16+GpuTextures.bytes(w,h,levels,0);
+            levels <= 32-Integer.numberOfLeadingZeros(Math.max(w,h)) && image.remaining() == 16+GpuTextures.bytes(w,h,levels,0);
     }
     private byte[] key(ByteBuffer prefix,byte[] image) {
         if (!disk.enabled()) return null;
@@ -150,8 +171,11 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             if (raw.length <= MAX_ENTRY) store(entry, key, raw,ticket);
             return raw;
     }
+    private byte[] pixelKey(byte[] image,int kind,int maxSide,boolean linear,int color) {
+        return key(ByteBuffer.allocate(20).putInt(VERSION).putInt(kind).putInt(maxSide).putInt(linear?1:0).putInt(color),image);
+    }
     private byte[] cached(byte[] image,int kind,int maxSide,boolean linear,int color) throws Exception {
-        byte[] key = key(ByteBuffer.allocate(20).putInt(VERSION).putInt(kind).putInt(maxSide).putInt(linear?1:0).putInt(color),image);
+        byte[] key = pixelKey(image,kind,maxSide,linear,color);
         if (key == null) return producePixels(null,null,image,kind,linear,color);
         File entry = new File(disk.dir, fileName(key, ".rgba"));
         // Coalesce duplicate inputs across filenames without serializing unrelated images.
@@ -181,6 +205,80 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             return raw;
     }
 
+    // A nonzero returned handle belongs to the caller. The cache only borrows its view
+    // until the synchronous read/write completes, before any in-place row flips.
+    long directDecode(byte[] dds,boolean linear,int color,int limit,IntToLongFunction allocate,
+                      LongFunction<ByteBuffer> buffer,LongConsumer release,LongSupplier decode) throws Exception {
+        byte[] key=pixelKey(dds,limit==1024?2:3,limit,linear,color);
+        long result;
+        if(key==null)result=produceDirect(null,null,limit,buffer,release,decode);
+        else {
+            File entry=new File(disk.dir,fileName(key,".rgba"));
+            synchronized(LOCKS[key[0] & (LOCKS.length-1)]) {
+                if(!force && disk.enabled()) {
+                    long handle=loadDirect(entry,key,limit,allocate,buffer,release);
+                    if(handle!=0){hits.incrementAndGet();directHits.incrementAndGet();return handle;}
+                }
+                result=produceDirect(entry,key,limit,buffer,release,decode);
+            }
+        }
+        if(result==0)directFallback.incrementAndGet();
+        return result;
+    }
+    private static boolean validDirect(ByteBuffer pixels,int limit) {
+        if(pixels==null||!pixels.isDirect()||pixels.remaining()<20||pixels.remaining()>MAX_ENTRY)return false;
+        ByteBuffer b=pixels.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+        int w=b.getInt(), h=b.getInt(), levels=b.getInt(), color=b.getInt();
+        return w>0&&h>0&&w<=limit&&h<=limit&&w<=4096&&h<=4096&&color>=0&&color<=2&&
+            levels==32-Integer.numberOfLeadingZeros(Math.max(w,h))&&pixels.remaining()==16+GpuTextures.bytes(w,h,levels,0);
+    }
+    private long loadDirect(File file,byte[] key,int limit,IntToLongFunction allocate,
+                            LongFunction<ByteBuffer> buffer,LongConsumer release) {
+        long start=System.nanoTime(),handle=0;
+        try {
+            if(Files.isSymbolicLink(disk.dir.toPath())||!Files.isRegularFile(file.toPath(),LinkOption.NOFOLLOW_LINKS))return 0;
+            long length=file.length()-32;
+            if(length<20||length>MAX_ENTRY||length>16+GpuTextures.bytes(limit,limit,32-Integer.numberOfLeadingZeros(limit),0))return 0;
+            try(FileInputStream input=new FileInputStream(file)) {
+                byte[] expected=new byte[32];
+                new DataInputStream(input).readFully(expected);
+                handle=allocate.applyAsLong((int)length);
+                if(handle==0)return 0;
+                ByteBuffer pixels=buffer.apply(handle);
+                if(pixels==null||!pixels.isDirect()||pixels.isReadOnly()||pixels.remaining()!=length)return 0;
+                FileChannel channel=input.getChannel();
+                ByteBuffer dst=pixels.duplicate();
+                while(dst.hasRemaining())if(channel.read(dst)<=0)return 0;
+                if(input.read()!=-1||!validDirect(pixels,limit)||!MessageDigest.isEqual(expected,checksum(key,pixels)))return 0;
+            }
+            disk.touched(file,length+32);
+            long result=handle;handle=0;return result;
+        }catch(IOException | SecurityException | UnsupportedOperationException ignored){return 0;}
+        finally {
+            readNs.addAndGet(System.nanoTime()-start);
+            if(handle!=0)release.accept(handle);
+        }
+    }
+    private long produceDirect(File entry,byte[] key,int limit,LongFunction<ByteBuffer> buffer,
+                               LongConsumer release,LongSupplier decode) {
+        long ticket=disk.ticket(),start=System.nanoTime();
+        long handle=decode.getAsLong();
+        if(handle==0)return 0;
+        try {
+            long elapsed=System.nanoTime()-start;
+            ByteBuffer pixels=buffer.apply(handle);
+            if(!validDirect(pixels,limit))return 0;
+            misses.incrementAndGet();directDecoded.incrementAndGet();ddsCount.incrementAndGet();
+            ddsNs.addAndGet(elapsed);decodeNs.addAndGet(elapsed);
+            if(key!=null&&disk.enabled()) {
+                start=System.nanoTime();
+                try {disk.store(entry,checksum(key,pixels),pixels,ticket);}
+                catch(SecurityException | UnsupportedOperationException ignored) { /* Optional cache. */ }
+                finally {writeNs.addAndGet(System.nanoTime()-start);}
+            }
+            long result=handle;handle=0;return result;
+        }finally {if(handle!=0)release.accept(handle);}
+    }
     private static boolean valid(byte[] raw) {
         if (raw == null || raw.length < 8 || raw.length > MAX_ENTRY) return false;
         ByteBuffer b = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
@@ -199,6 +297,13 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
         MessageDigest digest = sha();
         digest.update(key);
         return digest.digest(raw);
+    }
+
+    private static byte[] checksum(byte[] key,ByteBuffer pixels) {
+        MessageDigest digest=sha();
+        digest.update(key);
+        digest.update(pixels.duplicate());
+        return digest.digest();
     }
 
     private static boolean sentinel(byte[] raw) {

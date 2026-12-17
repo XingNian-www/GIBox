@@ -192,8 +192,13 @@ std::string logicStatusJson(std::string json,const ControlState& ctl){
   std::string ks,vars,results;
   auto keysOf=[&](const auto& name,const auto& keys){
    std::string one;
-   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+
-     ",\"available\":"+std::to_string(k.available)+",\"choices\":"+std::to_string(k.choices)+"}";
+   for(const auto& k:keys){
+    one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+
+      ",\"available\":"+std::to_string(k.available)+",\"choices\":"+std::to_string(k.choices);
+    if(k.total>=2&&k.position>=0&&k.position<k.total)
+     one+=",\"position\":"+std::to_string(k.position)+",\"total\":"+std::to_string(k.total);
+    one+='}';
+   }
    ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
   };
   for(const auto& [name,model]:logic){

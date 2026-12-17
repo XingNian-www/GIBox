@@ -997,7 +997,7 @@ public:
  }
  // What each key shows now: a cycle's preset matching the variables (smart's resync, without changing anything; -1 none),
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
- struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0;};
+ struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0,position=-1,total=0;};
  bool matchesCurrent(const Preset& p){if(p.vars.empty()&&p.params.empty())return false;for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;}
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
@@ -1005,8 +1005,22 @@ public:
    if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
     else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}}
-   else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
-   out.push_back(st);}
+    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
+    // Observation only: the cycle cursor can advance before a guard blocks the activation.
+    // Direct cycles have the same targets on every row, so identical tuples are ambiguous.
+    if(st.choices>=2&&st.current>=0){
+     const auto& chosen=k.presets[size_t(st.current)];
+     const bool duplicate=std::any_of(k.presets.begin(),k.presets.end(),[&](const Preset& p){
+      return &p!=&chosen&&p.vars==chosen.vars&&p.params==chosen.params;
+     });
+     if(!duplicate){st.position=st.current;st.total=st.choices;}
+    }else if(k.type=="toggle"&&k.presets.size()==1){
+     const auto& p=k.presets.front();
+     if(!p.run&&(!p.vars.empty()||!p.params.empty())&&st.active==st.matches){
+      st.position=st.active?1:0;st.total=2;
+     }
+    }
+    out.push_back(st);}
   return out;}
  std::map<std::string,float> persistent()const{std::map<std::string,float> m;for(auto& kv:globals)if(kv.second.flags&VarPersist)m[kv.first]=kv.second.value;
   for(const auto& [name,entry]:pools){auto& pool=*entry;if(!pool.persist)continue;

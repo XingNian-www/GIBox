@@ -15,6 +15,9 @@ import java.util.regex.*;
  */
 public final class ModelConverter {
     public interface TextureDecoder {
+        default long nativeBudget(){return 0;}
+        default long nativeHeadroom(){return 0;}
+        default boolean allowNativeEncoding(){return false;}
         byte[] decode(byte[] image) throws Exception;
         default byte[] decodeModel(byte[] image, boolean linear, int colorSpace) throws Exception { return decode(image); }
         default int modelTextureLimit() { return 1024; }
@@ -172,12 +175,12 @@ public final class ModelConverter {
             Deque<Branch> stack=new ArrayDeque<>();List<IndexedLine> out=new ArrayList<>();boolean on=true;Set<Integer> skip=unmatched(s);
             for(int i=0;i<s.lines.size();i++){String l=s.lines.get(i),a=lower(l);
                 if(skip.contains(i))continue;
-                if(a.startsWith("if ")){boolean yes;try{yes=new Expr(l.substring(3),v).eval()!=0;}
+                if(a.startsWith("if ")){boolean yes;try{yes=new Expr(l.substring(3),v).truth();}
                     // A condition on the clock or the game (time - $lastload < 1.5) cannot be evaluated here. When its
                     // whole block only sets variables, nothing the converter reads depends on it: the block is left out.
                     catch(IllegalArgumentException ex){int end=onlyAssigns(s.lines,i);if(end<0)throw ex;i=end;continue;}
                     Branch b=new Branch(on,yes);stack.push(b);on=b.enabled;}
-                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif ")){check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");int cut=a.startsWith("else if ")?8:a.startsWith("elseif ")?7:5;boolean yes=new Expr(l.substring(cut),v).eval()!=0;b.enabled=b.parent&&!b.taken&&yes;b.taken|=yes;on=b.enabled;}
+                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif ")){check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");int cut=a.startsWith("else if ")?8:a.startsWith("elseif ")?7:5;boolean yes=new Expr(l.substring(cut),v).truth();b.enabled=b.parent&&!b.taken&&yes;b.taken|=yes;on=b.enabled;}
                 else if(a.equals("else")){check(!stack.isEmpty(),"else 缺少 if");Branch b=stack.peek();check(!b.otherwise,"重复 else");b.otherwise=true;b.enabled=b.parent&&!b.taken;b.taken=true;on=b.enabled;}
                 else if(a.equals("endif")){check(!stack.isEmpty(),"endif 缺少 if");stack.pop();on=stack.isEmpty()||stack.peek().enabled;}
                 else if(on)out.add(new IndexedLine(i,l));
@@ -199,24 +202,13 @@ public final class ModelConverter {
             for(String k:vars.keySet()){List<Map<String,Integer>> next=new ArrayList<>();TreeSet<Integer> values=choices.get(k);if(values==null)continue;for(Map<String,Integer> a:o)for(int n:values){Map<String,Integer>b=new LinkedHashMap<>(a);b.put(k,n);next.add(b);check(next.size()<=32,"款式组合超过 32；请关闭枚举或简化变量");}o=next;}return o;
         }
     }
-    /** Integer arithmetic and conditions; unknown tokens fail instead of guessing. */
+    /** Deterministic 3DMigoto expression evaluator; unknown tokens still fail instead of guessing. */
     static final class Expr {
-        final String s;final Map<String,Integer> vars;int p;
-        Expr(String s,Map<String,Integer> v){this.s=lower(s);vars=v;}
-        void ws(){while(p<s.length()&&Character.isWhitespace(s.charAt(p)))p++;}
-        boolean take(String a){ws();if(s.startsWith(a,p)){p+=a.length();return true;}return false;}
-        long eval(){long v=or();ws();check(p==s.length(),"不支持的表达式："+s);return v;}
-        long or(){long a=and();while(take("||")){long b=and();a=(a!=0||b!=0)?1:0;}return a;}
-        long and(){long a=compare();while(take("&&")){long b=compare();a=(a!=0&&b!=0)?1:0;}return a;}
-        long compare(){long a=add();while(true){if(take("==="))a=a==add()?1:0;else if(take("!=="))a=a!=add()?1:0;else if(take("=="))a=a==add()?1:0;else if(take("!="))a=a!=add()?1:0;else if(take("<="))a=a<=add()?1:0;else if(take(">="))a=a>=add()?1:0;else if(take("<"))a=a<add()?1:0;else if(take(">"))a=a>add()?1:0;else return a;}}
-        long add(){long a=mul();while(true){if(take("+"))a+=mul();else if(take("-"))a-=mul();else return a;}}
-        long mul(){long a=atom();while(true){if(take("**")){long b=atom();check(b>=0&&b<63,"幂次越界");long r=1;for(long k=0;k<b;k++)r*=a;a=r;}else if(take("*"))a*=atom();else if(take("//")){long b=atom();check(b!=0,"除零");a=Math.floorDiv(a,b);}else if(take("/")){long b=atom();check(b!=0,"除零");a/=b;}else if(take("%")){long b=atom();check(b!=0,"除零");a%=b;}else return a;}}
-        long atom(){if(take("!"))return atom()==0?1:0;if(take("-"))return -atom();if(take("+"))return atom();if(take("(")){long v=or();check(take(")"),"缺少右括号");return v;}ws();int start=p;
-            if(p<s.length()&&s.charAt(p)=='$'){
-                p++;
-                while(p<s.length()&&(Character.isLetterOrDigit(s.charAt(p))||s.charAt(p)=='_'||s.charAt(p)=='\\'||s.charAt(p)=='.'))p++;
-                String k=s.substring(start,p);check(vars.containsKey(k),"未知变量："+k);return vars.get(k);}
-            while(p<s.length()&&Character.isDigit(s.charAt(p)))p++;check(p>start,"不支持的表达式："+s);return Long.parseLong(s.substring(start,p));}
+        final String s;final Map<String,Integer> vars;
+        Expr(String s,Map<String,Integer> v){this.s=s;vars=v;}
+        float evalFloat(){return new MigotoExpr(s,vars,0,false).eval();}
+        boolean truth(){return evalFloat()!=0f;}
+        long eval(){float v=evalFloat();check(Float.isFinite(v),"不支持的表达式："+s);return (long)v;}
     }
     static final class Resource {
         File file;int stride;String format;int colorSpace;String soBlend;
@@ -787,7 +779,7 @@ public final class ModelConverter {
                 for(int x:vals){
                     probe.put(v,x);StringBuilder sig=new StringBuilder(atoms.size());
                     for(String atom:atoms){
-                        try{sig.append(new Expr(atom,probe).eval()!=0?'1':'0');}catch(RuntimeException ex){ok=false;break;}
+                        try{sig.append(new Expr(atom,probe).truth()?'1':'0');}catch(RuntimeException ex){ok=false;break;}
                     }
                     if(!ok)break;
                     buckets.computeIfAbsent(sig.toString(),k->new ArrayList<>()).add(x);
@@ -857,7 +849,7 @@ public final class ModelConverter {
                 if(effSet.contains(raw))effDeps.add(raw);
                 else if(!ini.vars.containsKey(raw))return null;
             }
-            try{new Expr(expr,ini.vars).eval();}catch(RuntimeException ex){return null;}
+            try{new Expr(expr,ini.vars).evalFloat();}catch(RuntimeException ex){return null;}
             return new Guard(expr,expectTrue,effDeps);
         }
         private static List<Guard> activeGuards(Ini ini,Deque<BranchFrame> stack,Set<String> effSet,Set<String> renderWritten){
@@ -1045,7 +1037,7 @@ public final class ModelConverter {
             return plan;
         }
         private static boolean checkGuards(List<Guard> guards,Map<String,Integer> cur){
-            for(Guard g:guards){boolean res=new Expr(g.expr,cur).eval()!=0;if(res!=g.expectTrue)return false;}
+            for(Guard g:guards){boolean res=new Expr(g.expr,cur).truth();if(res!=g.expectTrue)return false;}
             return true;
         }
         private static void dfsGuard(Map<String,List<Integer>> repChoices,List<String> vars,List<List<Guard>> byDepth,
@@ -1347,6 +1339,7 @@ public final class ModelConverter {
     /** Packed records keep retained vertex data out of thousands of Java objects and tiny arrays. */
     static final class PackedVertices {
         static final int STRIDE=112,CHUNK=4096;final List<byte[]> chunks=new ArrayList<>();int count,trimmed,requiredBones=1,extras=3;
+        int nativeCount,nativeFallback;
         int size(){return count;}byte[] chunk(int i){return chunks.get(i/CHUNK);}int offset(int i){return i%CHUNK*STRIDE;}
         void add(Vertex v){check(count<500000,"顶点数超限");if(count%CHUNK==0)chunks.add(new byte[CHUNK*STRIDE]);byte[] out=chunk(count);int p=offset(count);
             System.arraycopy(v.pos,0,out,p,12);System.arraycopy(v.norm,0,out,p+12,12);System.arraycopy(v.uv,0,out,p+24,8);System.arraycopy(v.weights,0,out,p+32,32);System.arraycopy(v.color,0,out,p+64,4);System.arraycopy(v.tangent,0,out,p+68,16);
@@ -1367,10 +1360,12 @@ public final class ModelConverter {
                 if(required>0){
                     if(count%CHUNK==0)chunks.add(out);
                     count+=n;
+                    nativeCount+=n;
                     requiredBones=Math.max(requiredBones,required);
                     extras=Math.min(extras,tex.stride/8-1);
                     return true;
                 }
+                nativeFallback+=n;
             }
             for(int j=0;j<n;j++)add(vertex(pos,blend,tex,p,b,t,order[j],boneLimit,flipV,true,review,limit));
             return false;
@@ -1388,6 +1383,7 @@ public final class ModelConverter {
         boolean align(Group group){if(group.vertices.size()!=count)return false;for(Bucket b:buckets.values())b.cursor=0;
             byte[] weights=group.vertices.column(32,32);int[] order=new int[count];for(int i=0;i<count;i++){Bucket b=buckets.get(ByteBuffer.wrap(weights,32*i,32).slice());if(b==null||b.cursor>=b.slots.size())return false;order[i]=b.slots.data[b.cursor++];}
             PackedVertices old=group.vertices,sorted=new PackedVertices();sorted.count=count;sorted.trimmed=old.trimmed;sorted.requiredBones=old.requiredBones;sorted.extras=old.extras;
+            sorted.nativeCount=old.nativeCount;sorted.nativeFallback=old.nativeFallback;
             for(int i=0;i<count;i+=PackedVertices.CHUNK)sorted.chunks.add(new byte[PackedVertices.CHUNK*PackedVertices.STRIDE]);
             for(int i=0;i<count;i++)System.arraycopy(old.chunk(i),old.offset(i),sorted.chunk(order[i]),sorted.offset(order[i]),PackedVertices.STRIDE);
             // Compact indices are one-based, 0 marks unused source vertices.
@@ -1411,6 +1407,17 @@ public final class ModelConverter {
     static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
     static final class Build {CoreDraws replayCore;boolean indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();
         int[] vertexOrder;
+        long reusedRanges;
+        void logVertices(StringBuilder log){
+            if(log==null)return;
+            long total=0,packed=0,fallback=0;
+            for(Group g:groups.values())for(Group part=g;part!=null;part=part.transparency){
+                total+=part.vertices.count;packed+=part.vertices.nativeCount;fallback+=part.vertices.nativeFallback;
+            }
+            if(total>0)log.append("顶点打包：原生 ").append(packed).append('/').append(total)
+                .append("（").append(100*packed/total).append("%），JNI 回退 ").append(fallback)
+                .append("，直接 Java ").append(total-packed-fallback).append("，复用索引范围 ").append(reusedRanges).append(" 次\n");
+        }
     }
     /** Relative to this vertex's total: a little above one float32 ULP at 1. Unused exporter slots can contain a tiny
      * positive residue and a sentinel bone index. Remove that residue before checking indices; real weights still fail. */
@@ -1557,8 +1564,12 @@ public final class ModelConverter {
             final byte[] pixels=raw;
             final int width=w,height=y,mips=levels,space=color,pixelOffset=offset;
             final File dir=blob.dir;
+            final boolean dds=ext.endsWith(".dds");
+            // A transformed DDS cannot reuse BC blocks. Don't retain its compressed
+            // source during GPU encoding (PNG still requires color metadata).
+            final byte[] original=dds&&flipRows?new byte[0]:source;
             return ()->{
-                GpuTextures.writeModel(dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".dds"),
+                GpuTextures.writeModel(dir,"m-"+location.get(0),t,decoder,original,dds,
                                        pixels,pixelOffset,width,height,mips,space,linear,use,flipRows);
                 view.putAll(t);
                 return null;
@@ -1566,7 +1577,8 @@ public final class ModelConverter {
         }
         // Estimate live Java arrays separately from native DDS scratch. The decoder skips
         // oversized authored mips and only returns the bounded chain to the Java heap.
-        long cost(){
+        long cost(){return cost(false);}
+        long cost(boolean prefetch){
             try(DataInputStream in=new DataInputStream(new FileInputStream(file))){
                 byte[] header=new byte[24];in.readFully(header);
                 ByteBuffer b=buf(header);int w,h;
@@ -1579,8 +1591,12 @@ public final class ModelConverter {
                 if(dds){
                     int mw=w,mh=h;
                     while(mw>limit||mh>limit){mw=Math.max(1,mw/2);mh=Math.max(1,mh/2);}
-                    // Allow two complete chains (decode + transform) plus source/BC and scratch.
-                    return (4L<<20)+2*file.length()+12L*mw*mh;
+                    // A prefetch holds only the source and one bounded RGBA chain. Row
+                    // transforms/BC/ASTC start after the preceding variant has completed.
+                    if(prefetch)return (4L<<20)+file.length()+GpuTextures.bytes(mw,mh,
+                            32-Integer.numberOfLeadingZeros(Math.max(mw,mh)),0);
+                    return (4L<<20)+(flip?1:2)*file.length()+Math.max(12L*mw*mh,
+                            2*GpuTextures.bytes(mw,mh,32-Integer.numberOfLeadingZeros(Math.max(mw,mh)),0));
                 }
                 return (4L<<20)+2*file.length()+16L*w*h;
             }catch(IOException ex){return Long.MAX_VALUE;}
@@ -1607,44 +1623,69 @@ public final class ModelConverter {
             throw e;
         }
     }
+    static long textureBudget(long available){
+        return Math.max(0,available-Math.max(24L<<20,available/8));
+    }
+    static long geometryBudget(long max,long available){
+        // Keep the previously accepted sizes even if a finished job is awaiting GC.
+        long prior=Math.min(160L<<20,max/2);
+        return Math.max(prior,Math.min(max/8*5,available-Math.max(48L<<20,max/4)));
+    }
     static long writeTextures(List<TextureJob> jobs,TextureDecoder decoder,BlobWriter blob,StringBuilder log)throws Exception {
+        if(decoder instanceof TextureCache && !jobs.isEmpty()) {
+            TextureCache cache=(TextureCache)decoder;
+            if(cache.underlying().nativeBudget()>0 && NativeTextureBatch.supports(jobs))
+                return NativeTextureBatch.write(jobs,cache,blob,log);
+        }
+        return writeHeapTextures(jobs,decoder,blob,log);
+    }
+    static long writeHeapTextures(List<TextureJob> jobs,TextureDecoder decoder,BlobWriter blob,StringBuilder log)throws Exception {
         Runtime rt=Runtime.getRuntime();
         boolean parallel=decoder instanceof TextureCache&&rt.availableProcessors()>1;
         ExecutorService worker=null;
-        int pipelined=0,async=0;
+        int pipelined=0,async=0,oversize=0,pressure=0;
+        long low=Long.MAX_VALUE,high=0,maxPair=0;
         long total=0,start=System.nanoTime(),blobNs=0;
         Future<byte[][]> prefetched=null;
         Future<Void> previous=null;
         try {
             for(int i=0;i<jobs.size();i++){
                 TextureJob cur=jobs.get(i);
-                // Keep at most two live textures. While a previous variant is encoding,
-                // this slot can write the next blob and enter the serialized Vulkan queue.
-                if(previous!=null&&previous.isDone()){textureResult(previous);previous=null;}
+                // At most two live images. Only the next decode overlaps this transform
+                // and encode. Drain the older variant before touching the next one.
+                byte[][] decoded=prefetched==null?null:textureResult(prefetched);
+                prefetched=null;
+                if(previous!=null){textureResult(previous);previous=null;}
                 Future<byte[][]> nextFuture=null;
-                if(parallel&&previous==null&&i+1<jobs.size()){
+                if(parallel&&i+1<jobs.size()){
                     TextureJob next=jobs.get(i+1);
-                    long remaining=rt.maxMemory()-rt.totalMemory()+rt.freeMemory();
-                    long budget=Math.min(256L<<20,Math.min(remaining*2/3,remaining-(24L<<20)));
-                    if(budget<0)budget=0;
-                    if(cur.cost()<=budget-next.cost()){
-                        if(worker==null)worker=Executors.newFixedThreadPool(2);
-                        nextFuture=worker.submit(()->next.decode(decoder));
-                        pipelined++;
+                    long budget=textureBudget(rt.maxMemory()-rt.totalMemory()+rt.freeMemory());
+                    low=Math.min(low,budget);high=Math.max(high,budget);
+                    long current=cur.cost(),upcoming=next.cost(true);
+                    if(current==Long.MAX_VALUE||upcoming==Long.MAX_VALUE)oversize++;
+                    else{
+                        // A completed prefetch already counts against the sampled live heap.
+                        if(decoded!=null)current=Math.max(0,current-decoded[0].length-decoded[1].length);
+                        long pair=current+upcoming;maxPair=Math.max(pair,maxPair);
+                        if(pair<=budget){
+                            if(worker==null)worker=Executors.newFixedThreadPool(2);
+                            nextFuture=worker.submit(()->next.decode(decoder));
+                            pipelined++;
+                        }else pressure++;
                     }
                 }
-                byte[][] decoded=prefetched==null?cur.decode(decoder):textureResult(prefetched);
+                if(decoded==null)decoded=cur.decode(decoder);
                 prefetched=nextFuture;
                 long before=System.nanoTime();
                 Callable<Void> variant=cur.prepareWrite(decoded,blob,decoder);
+                decoded=null;
                 blobNs+=System.nanoTime()-before;
                 total+=cur.pixelBytes;
-                if(nextFuture!=null&&rt.availableProcessors()>=4&&cur.use!=GpuTextures.EXACT){
+                if(nextFuture!=null&&cur.use!=GpuTextures.EXACT&&decoder.astcQuality()!=GpuTextures.OFF){
                     previous=worker.submit(variant);
                     async++;
                 }else{
                     variant.call();
-                    if(previous!=null){textureResult(previous);previous=null;}
                 }
             }
         }finally{
@@ -1660,7 +1701,12 @@ public final class ModelConverter {
         }
         if(log!=null&&!jobs.isEmpty())log.append("贴图处理：").append((System.nanoTime()-start)/1000000)
             .append(" ms，并行 ").append(pipelined).append(" 对，异步变体 ").append(async)
-            .append(" 张，整理和写入 RGBA ").append(blobNs/1000000).append(" ms\n");
+            .append(" 张，整理和写入 RGBA ").append(blobNs/1000000).append(" ms\n")
+            .append("贴图调度：堆上限 ").append(rt.maxMemory()>>20).append(" MiB，可用预算 ")
+            .append(low==Long.MAX_VALUE?"未配对":(low>>20)+"–"+(high>>20)+" MiB")
+            .append("，最大新增估算 ").append((maxPair+1048575)>>20).append(" MiB，串行原因：预算不足 ")
+            .append(pressure).append("，超限或未知 ").append(oversize).append("，")
+            .append(parallel?"允许并行":decoder instanceof TextureCache?"单核":"非并行解码器").append('\n');
         return total;
     }
     /** Draws of one variable assignment, each resolved to its target renderer. */
@@ -1895,12 +1941,24 @@ public final class ModelConverter {
     private static int[] packRange(Group g,Build b,Draw d,Resource pos,Resource blend,Resource tex,
                                    Resource indices,int boneLimit,boolean flipV,BoneReview review,int limit)throws Exception {
         boolean rigid=rigid(g.bones);
-        byte[] p=b.cache.get(pos.file),bl=rigid?null:b.cache.get(blend.file),t=b.cache.get(tex.file),ix=b.cache.get(indices.file);if(p==null){p=read(pos.file);b.cache.put(pos.file,p);}if(rigid){check(pos.stride>=40||pos.stride==28,"静态武器 Position 顶点布局尚不支持：stride="+pos.stride);bl=new byte[p.length/pos.stride*32];ByteBuffer weights=buf(bl);for(int v=0;v<bl.length;v+=32)weights.putFloat(v,1f);}else if(bl==null){bl=read(blend.file);b.cache.put(blend.file,bl);}if(t==null){t=read(tex.file);b.cache.put(tex.file,t);}if(ix==null){ix=read(indices.file);b.cache.put(indices.file,ix);}
+        byte[] ix=b.cache.get(indices.file);
+        if(ix==null){ix=read(indices.file);b.cache.put(indices.file,ix);}
         int stride=indexStride(indices),count=indexCount(d,ix.length,stride);
         String streamId=vertexStreams(pos,blend,tex,rigid,flipV);
         String rangeKey=indexRange(d,streamId,indices,stride,count);
         int[] range=g.ranges.get(rangeKey);
-        if(range==null){
+        // The key includes every stream, stride, UV transform and validated range.
+        // Do not refill the vertex cache or synthesize rigid weights on a hit.
+        if(range!=null){b.reusedRanges++;return range;}
+        {
+            byte[] p=b.cache.get(pos.file),bl=rigid?null:b.cache.get(blend.file),t=b.cache.get(tex.file);
+            if(p==null){p=read(pos.file);b.cache.put(pos.file,p);}
+            if(rigid){
+                check(pos.stride>=40||pos.stride==28,"静态武器 Position 顶点布局尚不支持：stride="+pos.stride);
+                bl=new byte[p.length/pos.stride*32];ByteBuffer weights=buf(bl);
+                for(int v=0;v<bl.length;v+=32)weights.putFloat(v,1f);
+            }else if(bl==null){bl=read(blend.file);b.cache.put(blend.file,bl);}
+            if(t==null){t=read(tex.file);b.cache.put(tex.file,t);}
             int[] remap=g.compact.get(streamId);
             if(remap==null){remap=new int[Math.min(p.length/pos.stride,Math.min(bl.length/32,t.length/tex.stride))];g.compact.put(streamId,remap);g.positionStreams.put(remap,pos);}
             int start=g.indices.size();ByteBuffer ib=buf(ix);
@@ -1981,7 +2039,19 @@ public final class ModelConverter {
     static final class BlobWriter implements Closeable {
         static final long MAX=768L<<20;
         final File dir;final OutputStream out;final java.util.zip.CRC32 crc=new java.util.zip.CRC32();long size;
-        BlobWriter(File f)throws IOException{dir=f.getParentFile();out=new BufferedOutputStream(new FileOutputStream(f),1<<16);}
+        final java.nio.channels.FileChannel channel;
+        BlobWriter(File f)throws IOException{
+            dir=f.getParentFile();FileOutputStream stream=new FileOutputStream(f);
+            channel=stream.getChannel();out=new BufferedOutputStream(stream,1<<16);
+        }
+        List<Object> putDirect(ByteBuffer pixels)throws IOException{
+            int pad=(int)((16-size%16)%16);if(pad>0)raw(new byte[pad],0);
+            int length=pixels.remaining();check(size+length<=MAX,"模型数据超过 768 MB");
+            out.flush();ByteBuffer writer=pixels.duplicate();
+            while(writer.hasRemaining())if(channel.write(writer)<=0)throw new IOException("模型贴图写入失败");
+            crc.update(pixels.duplicate());long at=size;size+=length;
+            return Arrays.<Object>asList(at,size-at);
+        }
         private void raw(byte[] b,int offset)throws IOException{
             int length=b.length-offset;
             check(size+length<=MAX,"模型数据超过 768 MB");
@@ -2054,7 +2124,8 @@ public final class ModelConverter {
     }
     /** Parts and textures share one blob. Source buffers/remaps are not needed during texture decoding. */
     private static Map<String,Object> emit(File out,Build b,int combos,TextureDecoder decode,
-                                            Map<String,Resource> shaderAssets,Map<String,Resource> presentAssets,StringBuilder log)throws Exception {
+                                             Map<String,Resource> shaderAssets,Map<String,Resource> presentAssets,StringBuilder log)throws Exception {
+        b.logVertices(log);
         b.cache.clear();for(Group g:b.groups.values()){g.compact.clear();g.positionStreams.clear();g.ranges.clear();if(g.transparency!=null){g.transparency.compact.clear();g.transparency.positionStreams.clear();g.transparency.ranges.clear();}}
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
             List<Object> parts=emitParts(b,combos,blob);b.groups.clear();
@@ -2177,7 +2248,8 @@ public final class ModelConverter {
             if(ranges.add(id+"|"+identity(ix)+"|"+d.start+"|"+d.base+"|"+count))indices+=count;
             input=Math.max(input,p.file.length()+(rigid?0:b.file.length())+t.file.length()+ix.file.length());}}
         long vertices=0;for(long n:streams.values())vertices+=n;
-        long estimate=vertices*128+indices*6+input+16L*1024*1024,budget=Math.min(160L*1024*1024,Runtime.getRuntime().maxMemory()/2);
+        Runtime rt=Runtime.getRuntime();
+        long estimate=vertices*128+indices*6+input+16L*1024*1024,budget=geometryBudget(rt.maxMemory(),rt.maxMemory()-rt.totalMemory()+rt.freeMemory());
         log.append("转换内存预算：几何估算 ").append(estimate/1024/1024).append(" MiB，预算 ").append(budget/1024/1024).append(" MiB\n");
         check(estimate<=budget,"模型几何预计超出转换内存预算（"+estimate/1024/1024+" / "+budget/1024/1024+" MiB）；请减少同时转换的款式或拆分动画资源");
     }
@@ -3267,7 +3339,7 @@ public final class ModelConverter {
                         }
                         g.compact.clear();g.positionStreams.clear();g.ranges.clear();
                     }
-                    b.cache.clear();
+                    b.logVertices(log);b.cache.clear();
                     List<Object> parts=emitParts(b,blob);StringBuilder key=new StringBuilder();for(Object raw:parts){Map<String,Object> p=Json.obj(raw,"part");key.append(p.get("name")).append('|').append(p.get("renderer")).append('|').append(p.get("vertices")).append('|').append(p.get("bones")).append(Json.obj(p.get("data"),"data").keySet());
                         for(Object dr:Json.arr(p.get("draws"),"draws",1,64)){Map<String,Object> d=Json.obj(dr,"draw");key.append('|').append(d.get("material")).append('#').append(d.get("slot"));}}
                     if(layout==null){layout=key.toString();firstParts=parts;for(Group g:b.groups.values())log.append("动画骨骼要求：").append(g.name).append(" / ").append(g.bones.name).append(g.bones.synthetic?"，无骨骼名映射，按索引绑定至少 ":"，骨骼库 ").append(g.bones.synthetic?g.vertices.requiredBones:g.bones.count).append(" 根；转换成功不代表已通过游戏骨骼匹配\n");}
@@ -3628,7 +3700,7 @@ public final class ModelConverter {
         }finally{ini.sections.clear();ini.sections.putAll(original);}
         for(Group group:build.groups.values()){
             ComboRows rows=group.combos.get(combo);
-            check(rows!=null&&group.combos.containsKey(0),"运行时几何缺少可供 Unity 兼容使用的初始部件");
+            check(rows!=null,"运行时几何缺少投影绘制段");
             Map<String,Object> unique=new LinkedHashMap<>();
             for(int i=0;i<rows.subs.size();i++){
                 int[] range=rows.subs.get(i);String[] fields=rows.rows.get(i);
@@ -3845,7 +3917,7 @@ public final class ModelConverter {
                 if(perDrawPlan!=null){
                     for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=perDrawPlan.drawTable(g,sigOf,kept.size(),shown);
                 }else{
-                    for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=drawTable(g,var,sigOf,kept.size(),shown,quotient);
+                    for(Group g:b.groups.values())if(!g.vulkanOnly)g.draws=(projected!=null&&!g.combos.containsKey(0))?null:drawTable(g,var,sigOf,kept.size(),shown,quotient);
                     Group gate=new Group(null,"replacement");
                     for(int r=0;r<sig.length;r++)if(sig[r].startsWith("replace\n")&&!gate.combos.containsKey(sigOf[r])){ComboRows row=new ComboRows();row.subs.add(new int[]{0,0});row.rows.add(new String[]{"enabled","0"});gate.combos.put(sigOf[r],row);}
                     if(!gate.combos.isEmpty())replaceWhen=Json.obj(drawTable(gate,var,sigOf,kept.size(),shown,quotient).get(0),"replacement").get("when");

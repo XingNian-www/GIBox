@@ -112,6 +112,7 @@ class VirtualKeyboardOverlayService : Service() {
     private val activeHoldsByMod: MutableMap<String, MutableSet<String>> = HashMap()
 
     private var expanded = false
+    private var dragging = false
     private val diagnostics = KeyboardDiagnostics()
     private val panel = KeyboardPanel.State()
     private val opacity = KeyboardSurface.Opacity()
@@ -149,6 +150,9 @@ class VirtualKeyboardOverlayService : Service() {
             return START_NOT_STICKY
         }
         pkg = target
+        panel.dock.bind(target, worker, mainHandler) {
+            if (running && expanded && !dragging && pkg == target) rebuildView()
+        }
         intent?.getStringExtra(EXTRA_MOD)?.takeIf { it.isNotBlank() }?.let { preferredMod = it }
         if (rootView == null) {
             attachView()
@@ -159,14 +163,16 @@ class VirtualKeyboardOverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        dragging = false
         clampAndReattach()
     }
 
     override fun onDestroy() {
         running = false
+        mainHandler.removeCallbacks(refreshKeys)
         mainHandler.removeCallbacks(checkSelection)
         detachView()
-        worker.shutdownNow()
+        worker.shutdown()
         super.onDestroy()
     }
 
@@ -224,6 +230,17 @@ class VirtualKeyboardOverlayService : Service() {
     private var lastHint = ""
     private var lastSelection: Set<String>? = null
     private val checkSelection = Runnable { if (expanded) reloadModsAsync(true) }
+    private val refreshKeys = Runnable {
+        if (running && expanded) {
+            val client = pkg
+            worker.execute {
+                val status = Control.keyboardStatus(client)
+                mainHandler.post {
+                    if (running && expanded && pkg == client && panel.syncKeys(status.keys) && !panel.settings && !dragging) rebuildView()
+                }
+            }
+        }
+    }
 
     private fun reloadModsAsync(onlyIfChanged: Boolean = false) {
         mainHandler.removeCallbacks(checkSelection)
@@ -237,10 +254,9 @@ class VirtualKeyboardOverlayService : Service() {
                 mainHandler.post {
                     if (running && expanded && pkg == targetPkg) {
                         val hint = modLabels.match(status)
-                        if (hint != lastHint) {
-                            selectKeyboard(hint)
-                            rebuildView()
-                        }
+                        val changed = hint != lastHint
+                        if (changed) selectKeyboard(hint)
+                        if ((panel.syncKeys(status.keys) || changed) && !dragging && !panel.settings) rebuildView()
                         scheduleSelectionCheck()
                     }
                 }
@@ -286,9 +302,10 @@ class VirtualKeyboardOverlayService : Service() {
                 cycleIndicesByMod.keys.retainAll(currentVarsByMod.keys)
                 activeHoldsByMod.keys.retainAll(currentVarsByMod.keys)
                 modLabels = titles
+                panel.syncKeys(status.keys)
                 selectKeyboard(titles.match(status))
                 if (expanded) {
-                    rebuildView()
+                    if (!dragging && !panel.settings) rebuildView()
                     scheduleSelectionCheck()
                 }
             }
@@ -333,6 +350,8 @@ class VirtualKeyboardOverlayService : Service() {
                 }
             }
         }
+        mainHandler.removeCallbacks(refreshKeys)
+        mainHandler.postDelayed(refreshKeys, 180L)
         rebuildView()
     }
 
@@ -342,8 +361,6 @@ class VirtualKeyboardOverlayService : Service() {
         val (sw, sh) = screenSize()
         bubbleX = sw - dp(56f)
         bubbleY = (sh * 0.28f).roundToInt()
-        panelX = dp(12f)
-        panelY = dp(48f)
         rebuildView()
     }
 
@@ -357,8 +374,6 @@ class VirtualKeyboardOverlayService : Service() {
         val (sw, sh) = screenSize()
         bubbleX = bubbleX.coerceIn(0, (sw - dp(48f)).coerceAtLeast(0))
         bubbleY = bubbleY.coerceIn(dp(24f), (sh - dp(64f)).coerceAtLeast(dp(24f)))
-        panelX = panelX.coerceIn(0, (sw - dp(120f)).coerceAtLeast(0))
-        panelY = panelY.coerceIn(dp(12f), (sh - dp(160f)).coerceAtLeast(dp(12f)))
         if (rootView != null) rebuildView()
     }
 
@@ -370,7 +385,7 @@ class VirtualKeyboardOverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             this.x = x
             this.y = y
         }
@@ -380,8 +395,8 @@ class VirtualKeyboardOverlayService : Service() {
         val width = if (expanded) panel.width(this, sw) else dp(46f)
         val newView = if (expanded) buildPanelView(width) else buildBubbleView()
         if (expanded) {
-            panelX = panelX.coerceIn(0, (sw - width).coerceAtLeast(0))
-            panelY = KeyboardPanel.fit(newView, width, sh, panelY, dp(8f))
+            panelX = panel.dock.x(sw, width, dp(8f))
+            panelY = KeyboardPanel.fit(newView, width, sh, panel.dock.y(sh, dp(36f)), dp(8f))
         }
         val lp = makeLayoutParams(if (expanded) panelX else bubbleX, if (expanded) panelY else bubbleY, width)
         if (!expanded) lp.height = width
@@ -485,6 +500,7 @@ class VirtualKeyboardOverlayService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX; downRawY = ev.rawY
                     startX = lp.x; startY = lp.y
+                    dragging = true
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -493,8 +509,16 @@ class VirtualKeyboardOverlayService : Service() {
                     val dy = (ev.rawY - downRawY).roundToInt()
                     lp.x = (startX + dx).coerceIn(0, (sw - lp.width).coerceAtLeast(0))
                     lp.y = (startY + dy).coerceIn(dp(8f), (sh - (rootView?.height ?: 0) - dp(8f)).coerceAtLeast(dp(8f)))
-                    panelX = lp.x; panelY = lp.y
                     runCatching { wm.updateViewLayout(rootView, lp) }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    if (ev.action == MotionEvent.ACTION_UP && (startX != lp.x || startY != lp.y)) {
+                        val (sw, sh) = screenSize()
+                        panel.dock.moved(lp.x, lp.y, lp.width, sw, sh)
+                    }
+                    rebuildView()
                     true
                 }
                 else -> false

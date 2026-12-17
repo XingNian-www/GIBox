@@ -206,6 +206,11 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             val disk = state.diskCacheMiB
             val idle = state.busy == null
+            ChoiceRow("原生编译内存", state.nativeCompileMiB,
+                listOf(512 to "512 MiB", 1024 to "1 GiB", 2048 to "2 GiB（默认）", 4096 to "4 GiB", 0 to "兼容模式"),
+                "模型 DDS 贴图任务共用的预算，按需分配，内存紧张时减少并行。兼容模式使用旧路径。",
+                enabled = idle, modifier = focusRow("原生编译内存", target), change = state::changeNativeCompileMiB)
+            Divider()
             var usage by remember { mutableStateOf("正在读取用量…") }
             LaunchedEffect(disk, idle) { if (idle) usage = state.diskCacheInfo() }
             ChoiceRow("贴图磁盘缓存", disk,

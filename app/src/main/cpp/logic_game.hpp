@@ -188,7 +188,11 @@ public:
   current[name].bindings=related.selected;}
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
   migoto::DrawUndo local;
-  auto result=engine.draw(d,undo?undo:&local);
+  migoto::DrawInfo info=d;
+  // Character model draws are matched by Vulkan mesh rather than PC DX11 shader hashes, so
+  // shader filter_index checks (e.g. `if ps == 781602`) default to 0 (main pass) unless supplied.
+  for(const char* stage:{"vs","hs","ds","gs","ps","cs"})info.call.try_emplace(stage,0.f);
+  auto result=engine.draw(info,undo?undo:&local);
   if(result.unsupported){
    LiveDraw fallback;
    fallback.unsupported=std::move(result.unsupportedCommands);

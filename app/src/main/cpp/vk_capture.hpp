@@ -407,7 +407,7 @@ SkinChoiceEdits skinChoiceEditsOf(const Json& doc){
 }
 struct LogicPersist {std::string main;std::map<std::string,float> values;std::map<std::string,uint64_t> appEdits{};std::string trace{};};
 struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;uint64_t seq=0,expires=0;};
-struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;int available=-1,choices=-1;};
+struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;int available=-1,choices=-1,position=-1,total=0;};
 struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;uint64_t seq=0;std::string result{};};
 inline constexpr uint32_t paimonBodyHash=0x5b4cdc9cu;
 // A narrow test route. Do not allow a partial match (instances, index format, range or base vertex).

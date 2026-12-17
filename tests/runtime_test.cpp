@@ -201,7 +201,7 @@ int main(){
   const auto routed=capture.takeSkinKeys();
   assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
   assert(routed.front().seq==2&&routed.front().expires==1900000000000ULL);
-  capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3}},{},2,"applied"}}});
+  capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3,1,3},{"KeyUnknown"}},{},2,"applied"}}});
   const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count();};
   const auto before=wall();
@@ -214,6 +214,9 @@ int main(){
   assert(feedback.at("keyResults").at("gpu").at("seq").number==2);
   assert(feedback.at("keyResults").at("gpu").at("result").string=="applied");
   assert(feedback.at("keys").at("gpu").array.front().at("choices").number==3);
+  const auto& keyRows=feedback.at("keys").at("gpu").array;
+  assert(keyRows.front().at("position").number==1&&keyRows.front().at("total").number==3);
+  assert(keyRows.back().at("position").type==Json::Null&&keyRows.back().at("total").type==Json::Null);
   std::this_thread::sleep_for(std::chrono::milliseconds(2));
   control.poll(1170);
   assert(text(path)==original); // A clock change alone must not publish every poll.

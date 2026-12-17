@@ -41,14 +41,49 @@ final class KeyboardPanel {
     private final Palette colors;
     interface Fire { void send(String key, int mods); }
     static final class State {
+        final KeyboardDock dock = new KeyboardDock();
+        private java.util.Map<String,List<Control.KeyState>> snapshots = java.util.Collections.emptyMap();
+        private final java.util.Map<String,Long> changed = new java.util.HashMap<>();
+        boolean syncKeys(java.util.Map<String,List<Control.KeyState>> keys) {
+            List<Control.KeyState> old=snapshots.get(target), next=keys.get(target);
+            snapshots=keys;
+            if(java.util.Objects.equals(old,next))return false;
+            changed.clear();
+            if(old!=null && next!=null)for(int i=0;i<Math.min(old.size(),next.size());i++){
+                Control.KeyState a=old.get(i), b=next.get(i);
+                if(a.file==b.file && a.section.equalsIgnoreCase(b.section) && a.position!=b.position)
+                    changed.put(b.file+":"+b.section.toLowerCase(java.util.Locale.ROOT),System.nanoTime());
+            }
+            return dock.dots;
+        }
+        Control.KeyState indicator(KeyBinds.KeySet set,String code,int mods){
+            List<Control.KeyState> live=snapshots.get(target);
+            if(!dock.dots||live==null)return null;
+            Control.KeyState result=null;
+            for(KeyBinds.Match match:set.match(code,mods)){
+                KeyBinds.Entry e=match.entry;
+                if(!"cycle".equals(e.type)&&!"toggle".equals(e.type))continue;
+                Control.KeyState found=null;
+                for(Control.KeyState k:live)if(k.file==e.file&&k.section.equalsIgnoreCase(e.section)){
+                    if(found!=null)return null;
+                    found=k;
+                }
+                if(found==null||found.total<2||found.position<0||found.position>=found.total)return null;
+                if(result!=null&&(result.total!=found.total||result.position!=found.position))return null;
+                result=found;
+            }
+            return result;
+        }
         int mode, held, y, page;
         boolean fn, settings;
         String target = "";
         int width(Context context, int screen) {
+            int height=context.getResources().getDisplayMetrics().heightPixels;
+            if(height>0 && screen>height)return dock.width(screen);
             return Math.min(dp(context, mode == 2 ? 316 : mode == 1 ? 504 : 392), Math.round(screen * .94f));
         }
         void select(String name) {
-            if (!name.equals(target)) { target = name; held = 0; y = 0; page = 0; }
+            if (!name.equals(target)) { target = name; held = 0; y = 0; page = 0; changed.clear(); }
         }
     }
     private final Context context;
@@ -142,14 +177,14 @@ final class KeyboardPanel {
             settingsTitle = label("设置与诊断", colors.text, 13, true);
             add(header, settingsTitle, 2, 5);
         } else {
-            String[] tabs = width >= dp(360) ? new String[]{"智能键位", "PC 键盘", "小键盘"} : new String[]{"智能", "全键", "数字"};
+            String[] tabs = width >= dp(360) ? new String[]{"智能键位", "PC 键盘", "小键盘"} : width<dp(215)?new String[]{"键","PC","数"}:new String[]{"智能", "全键", "数字"};
             for (int i = 0; i < tabs.length; i++) {
                 final int mode = i;
                 add(header, button(tabs[i], s.mode == i, false, () -> {
                     if (s.mode != mode) { s.mode = mode; s.y = 0; refresh.run(); }
                 }), 1, 5);
             }
-            add(header, button("设置", false, false, () -> { s.settings = true; refresh.run(); }), .72f, 5);
+            add(header, button(width<dp(250)?"⚙":"设置", false, false, () -> { s.settings = true; refresh.run(); }), .9f, 5);
         }
         TextView minimize = button("—", false, false, () -> {
             if (diagnostics != null) diagnostics.cancel();
@@ -161,7 +196,7 @@ final class KeyboardPanel {
         mods = new HorizontalScrollView(c); mods.setHorizontalScrollBarEnabled(false); mods.addView(strip);
         tools = group(false); pages = group(false);
         final boolean settingsPage = s.settings;
-        final int maxKeysHeight = dp(settingsPage ? 310 : s.mode == 0 ? 3 * 47 : 270);
+        final int maxKeysHeight = dp(settingsPage ? 310 : s.mode == 0 ? 3 * 55 : 270);
         scroll = new ScrollView(c) {
             @Override protected void onMeasure(int w, int h) {
                 int limit = MeasureSpec.getMode(h) == MeasureSpec.UNSPECIFIED ? maxKeysHeight
@@ -213,11 +248,25 @@ final class KeyboardPanel {
             () -> page.report("键盘菜单日志", () -> PerformanceReport.logs(pkg, "input")),
             () -> page.report("异常日志", () -> PerformanceReport.logs(pkg, "error"))});
         settingRow(new String[]{"材质诊断  ›"}, null, new Runnable[]{page::openMaterial});
+        KeyboardDock d=state.dock;
+        line(settingsBox,label("面板宽度 · 横屏",colors.secondary,11,true),4);
+        settingRow(new String[]{"25%","28%","32%","33%"},new boolean[]{d.percent==25,d.percent==28,d.percent==32,d.percent==33},
+            new Runnable[]{()->widthChoice(25),()->widthChoice(28),()->widthChoice(32),()->widthChoice(33)});
+        settingRow(new String[]{"靠左","靠右",d.snap?"吸附开":"吸附关"}, new boolean[]{!d.right,d.right,d.snap},
+            new Runnable[]{()->{d.side(false);saveDock();},()->{d.side(true);saveDock();},()->{d.snap=!d.snap;saveDock();}});
+        line(settingsBox,label("智能键位列数",colors.secondary,11,true),4);
+        settingRow(new String[]{"自动","2","3","4"},new boolean[]{d.columns==0,d.columns==2,d.columns==3,d.columns==4},
+            new Runnable[]{()->columnChoice(0),()->columnChoice(2),()->columnChoice(3),()->columnChoice(4)});
+        settingRow(new String[]{d.dots?"圆点开":"圆点关",d.numbers?"序号开":"序号关"},new boolean[]{d.dots,d.numbers},
+            new Runnable[]{()->{d.dots=!d.dots;saveDock();},()->{d.numbers=!d.numbers;saveDock();}});
         settingPreview(diagnostics.message, null);
         if (!diagnostics.snapshot.isEmpty()) settingPreview(diagnostics.snapshot.substring(0,
             Math.min(320, diagnostics.snapshot.length())), page::copyLast);
         return root;
     }
+    private void saveDock(){state.dock.save();refresh.run();}
+    private void widthChoice(int percent){state.dock.percent=percent;saveDock();}
+    private void columnChoice(int n){state.dock.columns=n;state.page=0;state.y=0;saveDock();}
     void action(String name, Runnable click) {
         TextView v = button(name, false, false, click);
         v.setPadding(dp(10), 0, dp(10), 0);
@@ -253,7 +302,7 @@ final class KeyboardPanel {
     }
     void chip(String name, boolean active, Runnable click) {
         TextView v = button(shortName(name), active, false, click);
-        v.setContentDescription(name); v.setMaxWidth(width - dp(28)); v.setPadding(dp(10), 0, dp(10), 0);
+        v.setContentDescription(name); v.setMaxLines(2);v.setMaxWidth(width - dp(28)); v.setPadding(dp(10), 0, dp(10), 0);
         if (active) {
             v.setSelected(true); v.setTypeface(null, Typeface.BOLD);
             mods.post(() -> mods.scrollTo(Math.max(0, v.getLeft() - (mods.getWidth() - v.getWidth()) / 2), 0));
@@ -270,15 +319,17 @@ final class KeyboardPanel {
         if (set == null) return root;
         if (state.mode == 0) smart(set, holds, fire);
         else keyboard(set, fire);
+        scroll.addView(keys);
         if (pages.getChildCount() > 0) {
+            // Reserve space for the pager when the screen height limits the scroll area.
+            root.addView(scroll,new LinearLayout.LayoutParams(MATCH_PARENT,WRAP_CONTENT,1f));
             HorizontalScrollView bar = new HorizontalScrollView(context);
             bar.setHorizontalScrollBarEnabled(false);
             bar.addView(pages);
             line(root, bar, 5);
             View current = pages.getChildAt(state.page);
             bar.post(() -> bar.scrollTo(Math.max(0, current.getLeft() - (bar.getWidth() - current.getWidth()) / 2), 0));
-        }
-        scroll.addView(keys); line(root, scroll, 0);
+        } else line(root, scroll, 0);
         final int offset = state.y;
         if (offset > 0) scroll.post(() -> scroll.scrollTo(0, offset));
         return root;
@@ -288,7 +339,7 @@ final class KeyboardPanel {
         return shortName.isEmpty() ? name : shortName;
     }
     static int columns(int count, int widthDp) {
-        return Math.min(count, widthDp >= 380 ? 5 : widthDp >= 316 ? 4 : widthDp >= 250 ? 3 : 2);
+        return Math.min(count, widthDp >= 316 ? 4 : widthDp >= 225 ? 3 : 2);
     }
     static String keyTitle(KeyBinds.KeyChord chord) {
         StringBuilder title = new StringBuilder();
@@ -296,6 +347,48 @@ final class KeyboardPanel {
         if ((chord.reqMods & KeyBinds.MOD_ALT) != 0) title.append("Alt + ");
         if ((chord.reqMods & KeyBinds.MOD_SHIFT) != 0) title.append("Shift + ");
         return title.append(KeyBinds.KeyChord.prettyKey(chord.key)).toString();
+    }
+    static int dotLimit(int dp){return dp>=60?7:dp>=38?5:3;}
+    static int firstDot(int position,int total,int visible){return Math.max(0,Math.min(total-visible,position-visible/2));}
+    private TextView cycleButton(KeyBinds.KeySet set,String text,String code,int modifiers,boolean active,boolean bound,Runnable click){
+        Control.KeyState value=state.indicator(set,code,modifiers);
+        if(value==null)return button(text,active,bound,click);
+        final String fraction=(value.position+1)+"/"+value.total;
+        final long since=state.changed.getOrDefault(value.file+":"+value.section.toLowerCase(java.util.Locale.ROOT),0L);
+        final float unit=dp(100)/100f;
+        final boolean numbers=state.dock.numbers;
+        TextView key=new TextView(context){
+            final android.graphics.Paint pen=new android.graphics.Paint(1);
+            @Override protected void onDraw(android.graphics.Canvas canvas){
+                super.onDraw(canvas);
+                float w=getWidth(),h=getHeight();
+                int dots=Math.min(value.total,dotLimit(Math.round(w/unit)));
+                int first=firstDot(value.position,value.total,dots);
+                float step=Math.min(7*unit,w/(dots+1));
+                boolean show=numbers&&value.total>dots;
+                float y=h-unit*(show?14:7);
+                float t=since==0?1:Math.min(1f,(System.nanoTime()-since)/120000000f);
+                for(int i=0;i<dots;i++){
+                    boolean current=first+i==value.position;
+                    boolean clipped=i==0&&first>0||i==dots-1&&first+dots<value.total;
+                    pen.setColor(current?colors.accent:(colors.secondary&0xffffff)|0x72000000);
+                    canvas.drawCircle(w/2+(i-(dots-1)*.5f)*step,y,Math.min(step*.42f,unit*(current?1.75f+.75f*t:clipped?1f:1.65f)),pen);
+                }
+                if(show){
+                    pen.setColor(colors.accent);pen.setTextSize(9*unit);
+                    float length=pen.measureText(fraction);
+                    if(length>w*.9f)pen.setTextSize(9*unit*w*.9f/length);
+                    canvas.drawText(fraction,(w-pen.measureText(fraction))*.5f,h-2*unit,pen);
+                }
+                if(t<1)invalidate();
+            }
+        };
+        key.setText(text);key.setGravity(Gravity.CENTER);key.setTextSize(TypedValue.COMPLEX_UNIT_SP,12);
+        key.setMaxLines(1);key.setIncludeFontPadding(false);key.setEllipsize(TextUtils.TruncateAt.END);
+        key.setSelected(active);key.setTextColor(active||bound?colors.accent:colors.text);
+        key.setContentDescription(text+"，当前 "+fraction);press(key,active,bound,10,click);
+        key.setPadding(0,0,0,dp(numbers&&value.total>3?16:10));
+        return key;
     }
     private void smart(KeyBinds.KeySet set, Set<String> holds, Fire fire) {
         // Keep alternative and reverse bindings, with one button per physical chord.
@@ -316,7 +409,7 @@ final class KeyboardPanel {
             line(keys, button("暂无智能按键，打开全键盘", false, true, () -> { state.mode = 1; refresh.run(); }), 4);
             return;
         }
-        int cols = columns(buttons.size(), Math.round(width * 100f / dp(100)));
+        int cols = state.dock.columns==0?columns(buttons.size(), Math.round(width * 100f / dp(100))):Math.min(buttons.size(),state.dock.columns);
         int capacity = cols * 3;
         int count = (buttons.size() + capacity - 1) / capacity;
         state.page = Math.min(state.page, count - 1);
@@ -343,16 +436,15 @@ final class KeyboardPanel {
                 int gap = j == cols-1 ? 0 : 5;
                 if (start+j >= buttons.size()) {
                     View spacer = new View(context);
-                    spacer.setMinimumHeight(dp(42));
+                    spacer.setMinimumHeight(dp(50));
                     add(row, spacer, 1, gap);
                     continue;
                 }
                 KeyBinds.KeyChord chord = buttons.get(start+j);
                 String title = keyTitle(chord);
                 boolean held = pressed.contains(chord.signature());
-                TextView key = button(title, held, false, () -> fire.send(chord.key, chord.reqMods));
-                key.setContentDescription(title);
-                key.setMinimumHeight(dp(42));
+                TextView key = cycleButton(set,title,chord.key,chord.reqMods,held,false,() -> fire.send(chord.key, chord.reqMods));
+                key.setMinimumHeight(dp(50));
                 key.setTextSize(TypedValue.COMPLEX_UNIT_SP, title.length() <= 2 ? 17 : title.length() <= 9 ? 12 : 10);
                 key.setTypeface(null, Typeface.BOLD);
                 if (title.length() > 9) key.setMaxLines(2);
@@ -380,8 +472,8 @@ final class KeyboardPanel {
             for (int i=0; i<codes.length; i++) {
                 String code = codes[i];
                 String text = pad && code.startsWith("NUM") ? code.substring(3) : KeyBinds.KeyChord.prettyKey(code);
-                TextView v = button(text, false, bound.contains(code), () -> fire.send(code, state.held));
-                v.setMinimumHeight(dp(pad ? 39 : 33));
+                TextView v = cycleButton(set,text,code,state.held,false,bound.contains(code),() -> fire.send(code, state.held));
+                v.setMinimumHeight(dp(pad ? 46 : 41));
                 if (text.length() > 2 && !pad) v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
                 add(row, v, "SPACE".equals(code) ? 1.7f : 1, i == codes.length-1 ? 0 : 3);
             }

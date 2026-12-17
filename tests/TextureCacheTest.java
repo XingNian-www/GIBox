@@ -71,9 +71,164 @@ public final class TextureCacheTest {
         check(Arrays.equals(clearing.decode(dds(9,2)),pixels(dds(9,2)))&&TextureCache.usage(dir)==0,"clear during decode");
         System.out.println("Texture disk store: PASS (auto/manual, pressure, legacy, hot/cold, GPU, concurrent, disabled, clear)");
     }
+    private static void directTrial(File root)throws Exception {
+        File dir=new File(root,"direct");
+        byte[] mip=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(2).putInt(2).putInt(2).putInt(1).putInt(0x12345678).array();
+        byte[] compact=ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(2).putInt(2).putInt(2).putInt(1).putInt(0).array();
+        byte[] gpu=ByteBuffer.allocate(36).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(4).putInt(4).putInt(1).putInt(1).putInt(9).array();
+        class Memory {
+            final Map<Long,ByteBuffer> active=new ConcurrentHashMap<>();
+            final AtomicInteger ids=new AtomicInteger(),calls=new AtomicInteger();
+            long allocate(int length){
+                long id=ids.incrementAndGet();
+                ByteBuffer pixels=ByteBuffer.allocateDirect(length+8);
+                pixels.position(4);pixels.limit(4+length);
+                active.put(id,pixels);return id;
+            }
+            long decode(){
+                calls.incrementAndGet();long id=allocate(mip.length);
+                active.get(id).duplicate().put(mip);return id;
+            }
+            void release(long id){check(active.remove(id)!=null,"unexpected double release");}
+            void verify(TextureCache cache,int limit,byte[] image)throws Exception {
+                long id=cache.directDecode(image,true,1,limit,this::allocate,active::get,this::release,this::decode);
+                ByteBuffer pixels=active.get(id);
+                check(pixels.position()==4&&pixels.remaining()==mip.length&&pixels.equals(ByteBuffer.wrap(mip)),"handle unchanged");
+                release(id);
+            }
+        }
+        Memory memory=new Memory();
+        AtomicInteger legacy=new AtomicInteger();
+        ModelConverter.TextureDecoder decoder=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] source){legacy.incrementAndGet();return mip;}
+            @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                                              boolean flip,boolean circle,float aspect,int fit){
+                legacy.incrementAndGet();return role==GpuTextures.NORMAL?compact:gpu;
+            }
+        };
+        TextureCache cache=new TextureCache(dir,decoder,false),force=new TextureCache(dir,decoder,true);
+        check(cache.underlying()==decoder,"decoder access");
+        byte[] input=dds(64,2);
+        cache.decodeModel(input,true,1);memory.verify(cache,1024,input);
+        check(legacy.get()==1&&memory.calls.get()==0,"array to direct hit");
+        File entry=dir.listFiles()[0];
+        byte[] bad=Files.readAllBytes(entry.toPath());bad[bad.length-1]^=1;Files.write(entry.toPath(),bad);
+        memory.verify(cache,1024,input);
+        check(memory.calls.get()==1&&memory.active.isEmpty(),"direct checksum rejection releases handle");
+        check(Arrays.equals(mip,cache.decodeModel(input,true,1))&&legacy.get()==1,"direct to array hit");
+        memory.verify(force,1024,input);check(memory.calls.get()==2,"direct forced");
+        memory.verify(cache,2048,input);memory.verify(cache,2048,input);
+        check(memory.calls.get()==3,"limit and kind isolation");
+        ModelConverter.TextureDecoder high=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] source){throw new AssertionError("expected material hit");}
+            @Override public int modelTextureLimit(){return 2048;}
+        };
+        check(Arrays.equals(new TextureCache(dir,high,false).decodeMaterial(input,true,1),mip),"direct to 2K material hit");
+        check(cache.directDecode(input,true,1,1024,n->0,memory.active::get,memory::release,()->0)==0,"native allocation failure");
+        check(cache.directDecode(input,false,1,1024,memory::allocate,memory.active::get,memory::release,()->memory.allocate(36))==0&&memory.active.isEmpty(),"bad direct chain");
+        ExecutorService pool=Executors.newFixedThreadPool(4);
+        try {
+            List<Future<Void>> tasks=new ArrayList<>();
+            for(int i=0;i<24;i++)tasks.add(pool.submit(()->{memory.verify(cache,4096,input);return null;}));
+            for(Future<Void> task:tasks)task.get();
+        }finally{pool.shutdownNow();}
+        check(memory.calls.get()==4&&memory.active.isEmpty(),"parallel direct coalescing");
+        long id=memory.decode();ByteBuffer pixels=memory.active.get(id);
+        check(Arrays.equals(gpu,cache.directEncode(pixels,false,1,GpuTextures.COLOR,()->gpu)),"direct GPU result");
+        check(Arrays.equals(gpu,cache.encodeGpu(mip,false,false,1,GpuTextures.COLOR,false,false,0,-1))&&legacy.get()==1,"direct to legacy GPU hit");
+        check(cache.encodeGpu(mip,true,false,1,GpuTextures.NORMAL,false,false,0,-1)==compact,"DDS key isolation");
+        check(cache.encodeGpu(mip,false,true,1,GpuTextures.NORMAL,false,false,0,-1)==null,"compact fallback");
+        check(cache.directEncode(pixels,true,1,GpuTextures.NORMAL,()->{throw new AssertionError("expected sentinel");})==null,"direct fallback hit");
+        check(cache.directEncode(pixels,false,1,GpuTextures.NORMAL,()->compact)==null,"direct compact");
+        check(cache.encodeGpu(mip,false,false,1,GpuTextures.NORMAL,false,false,0,-1)==null&&legacy.get()==3,"legacy fallback hit");
+        check(force.directEncode(pixels,true,1,GpuTextures.NORMAL,()->gpu)==gpu,"force bypass GPU");
+        check(cache.directEncode(pixels,true,1,GpuTextures.NORMAL,()->null)!=null,"force refresh GPU");
+        check(pixels.position()==4&&pixels.remaining()==mip.length,"GPU position unchanged");
+        long used=TextureCache.usage(dir);TextureCache.configure(dir,-1);
+        memory.verify(cache,1024,input);memory.verify(cache,1024,dds(75,2));
+        check(memory.calls.get()==7&&cache.directEncode(pixels,false,1,GpuTextures.COLOR,()->null)==null&&TextureCache.usage(dir)==used,"direct disabled");
+        memory.release(id);
+        check(cache.stats().contains("直接缓冲区：命中 25，解码 5，回退 2"),cache.stats());
+        TextureCache.configure(dir,0);
+        long fresh=cache.directDecode(dds(90,2),true,1,1024,memory::allocate,memory.active::get,memory::release,()->{TextureCache.clear(dir);return memory.decode();});
+        memory.release(fresh);
+        check(memory.active.isEmpty()&&TextureCache.usage(dir)==0,"direct clear fence");
+        System.out.println("Direct DDS cache: PASS (interop, checksum, fallback, concurrent, GPU sentinel, force, disabled, clear)");
+    }
+    // Optional smoke test with -Xmx32m -XX:MaxDirectMemorySize=96m. A complete
+    // 4096-square RGBA mip chain cannot fit in this Java heap, even once.
+    private static void largeDirect(File root)throws Exception {
+        File dir=new File(root,"large-direct");
+        int bytes=(int)GpuTextures.bytes(4096,4096,13,0)+16;
+        ByteBuffer nativePixels=ByteBuffer.allocateDirect(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        byte[] input=dds(99,4096);
+        TextureCache cache=new TextureCache(dir,source->{throw new AssertionError("heap decode");},false);
+        long a=cache.directDecode(input,false,2,4096,n->0,h->nativePixels,h->{throw new AssertionError();},()->{
+            nativePixels.putInt(0,4096).putInt(4,4096).putInt(8,13).putInt(12,2).putInt(bytes-4,761);
+            return 1;
+        });
+        check(a==1&&TextureCache.usage(dir)==bytes+32L,"4K direct chain stored");
+        nativePixels.putInt(bytes-4,0);
+        long b=cache.directDecode(input,false,2,4096,n->n==bytes?2:0,h->nativePixels,h->{throw new AssertionError();},()->0);
+        check(b==2&&nativePixels.getInt(bytes-4)==761&&nativePixels.position()==0,"4K direct hit");
+        check(cache.directEncode(nativePixels,false,2,GpuTextures.COLOR,()->null)==null,"4K direct GPU hash");
+        check(TextureCache.clear(dir)==bytes+32L,"4K cleanup");
+        System.out.println("Direct DDS low heap: PASS ("+bytes+"-byte chain, heap="+Runtime.getRuntime().maxMemory()+")");
+    }
+    private static void pipelineTrial(File root)throws Exception {
+        long mib=1L<<20;
+        check(ModelConverter.textureBudget(15*mib)==0,"reserve under pressure");
+        check(ModelConverter.textureBudget(160*mib)==136*mib,"available heap less reserve");
+        check(ModelConverter.textureBudget(512*mib)==448*mib,"large heap scaling");
+        check(ModelConverter.geometryBudget(256*mib,256*mib)==160*mib,"geometry raised");
+        check(ModelConverter.geometryBudget(512*mib,512*mib)==320*mib,"geometry not capped at 160");
+        check(ModelConverter.geometryBudget(256*mib,64*mib)==128*mib,"old geometry compatibility floor");
+        List<Integer> encoded=Collections.synchronizedList(new ArrayList<>());
+        List<ModelConverter.TextureJob> batch=new ArrayList<>();
+        ByteArrayOutputStream expected=new ByteArrayOutputStream();
+        for(int i=1;i<=7;i++){
+            File file=new File(root,"pipe"+i+".dds");
+            byte[] d=dds(i,i==4?8192:2);Files.write(file.toPath(),d);
+            batch.add(new ModelConverter.TextureJob(file,false,2048,false));
+            expected.write(pixels(d),8,16);
+        }
+        ModelConverter.TextureDecoder raw=new ModelConverter.TextureDecoder(){
+            @Override public byte[] decode(byte[] data){return pixels(data);}
+            @Override public byte[] encodeGpu(byte[] data,boolean dds,boolean linear,int color,int role,
+                    boolean flip,boolean circle,float aspect,int fit){
+                int id=ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getInt(16)/100;
+                encoded.add(id);
+                return null;
+            }
+        };
+        File blob=new File(root,"pipeline");StringBuilder log=new StringBuilder();
+        TextureCache decoder=new TextureCache(new File(root,"pipeline-cache"),raw,true);
+        try(ModelConverter.BlobWriter out=new ModelConverter.BlobWriter(blob)){
+            ModelConverter.writeTextures(batch,decoder,out,log);
+        }
+        check(Arrays.equals(Files.readAllBytes(blob.toPath()),expected.toByteArray()),"stable pipeline bytes");
+        check(encoded.equals(Arrays.asList(1,2,3,4,5,6,7)),"material order for all encodes");
+        check(log.toString().contains("贴图调度")&&log.toString().contains("串行原因"),"scheduling telemetry");
+        if(Runtime.getRuntime().availableProcessors()>1)
+            check(log.toString().contains("超限或未知 2"),"oversize blocks adjacent pairs");
+        TextureCache broken=new TextureCache(new File(root,"broken"),data->{
+            if(data[127]==2)throw new IOException("decode failed");
+            return pixels(data);
+        },true);
+        try(ModelConverter.BlobWriter out=new ModelConverter.BlobWriter(new File(root,"failed"))){
+            ModelConverter.writeTextures(batch,broken,out,log);
+            throw new AssertionError("decode exception lost");
+        }catch(IOException e){check(e.getMessage().equals("decode failed"),"original decode failure");}
+        System.out.println("Texture scheduling and ordered encoding: PASS "+log.toString().trim());
+    }
     public static void main(String[] args)throws Exception {
         File root=Files.createTempDirectory("texture-cache-test").toFile();
+        if(args.length>0&&args[0].equals("direct4k")){largeDirect(root);return;}
         diskTrial(root);
+        directTrial(root);
         File dir=new File(root,"cache");
         byte[] a=dds(1,2),b=dds(2,2);
         AtomicInteger calls=new AtomicInteger();
@@ -267,7 +422,11 @@ public final class TextureCacheTest {
         try(RandomAccessFile data=new RandomAccessFile(fourK,"rw")){data.setLength((16L<<20)+128);}
         long reduced=new ModelConverter.TextureJob(fourK,true,2048,false).cost();
         check(reduced*2<(192L<<20)&&reduced>(64L<<20),"bounded 4K to 2K pair");
-        check(new ModelConverter.TextureJob(fourK,true,4096,false).cost()*2>(256L<<20),"two full 4K chains must serialize");
+        long pair=reduced+new ModelConverter.TextureJob(fourK,true,2048,false).cost(true);
+        check(pair<ModelConverter.textureBudget(144L<<20)&&pair>ModelConverter.textureBudget(128L<<20),"2K pair budget crossover");
+        ModelConverter.TextureJob fullSize=new ModelConverter.TextureJob(fourK,true,4096,false);
+        check(fullSize.cost()+fullSize.cost(true)>ModelConverter.textureBudget(256L<<20),"two full 4K chains serialize on a 256 MiB heap");
+        pipelineTrial(root);
         Runtime rt=Runtime.getRuntime();
         boolean parallel=rt.availableProcessors()>1&&rt.maxMemory()-rt.totalMemory()+rt.freeMemory()>(32L<<20);
         CyclicBarrier barrier=new CyclicBarrier(2);

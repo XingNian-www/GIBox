@@ -47,6 +47,19 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return packDdsBlocks(image);
     }
+    // Single-owner model payload. Views (including slices) expire at encode or release.
+    static long nativePixels(byte[] dds,boolean linear,int color,int limit,int capacity) {
+        ensureLoaded();
+        return createPixels(dds,linear,color,limit,capacity);
+    }
+    private static native long createPixels(byte[] dds,boolean linear,int color,int limit,int capacity);
+    private static native java.nio.ByteBuffer viewPixels(long id);
+    static java.nio.ByteBuffer pixelBuffer(long id) {
+        return viewPixels(id).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    }
+    static native void flipPixels(long id);
+    static native byte[] encodePixels(long id,boolean linear,int role,int quality);
+    static native void freePixels(long id);
     static byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int quality) {
         // The native encoder serializes Vulkan access. Keep CPU preparation and repair independent.
         ensureLoaded();

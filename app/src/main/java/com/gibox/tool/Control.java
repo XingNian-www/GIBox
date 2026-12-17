@@ -265,15 +265,16 @@ public final class Control {
         public String section = "";
         public int file = -1;
         public int current = -1, available = -1, choices = -1;
+        public int position = -1, total;
         public boolean active, matches;
 
         @Override public boolean equals(Object other) {
             if (!(other instanceof KeyState)) return false;
             KeyState key = (KeyState) other;
-            return file == key.file && available == key.available && choices == key.choices && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
+            return position == key.position && total == key.total && file == key.file && available == key.available && choices == key.choices && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
         }
 
-        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices); }
+        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices, position, total); }
     }
     static Status keyboardStatus(String pkg) {
         File dir = shared(pkg);
@@ -341,6 +342,7 @@ public final class Control {
             if (keys != null) for (java.util.Iterator<String> it = keys.keys(); it.hasNext(); ) {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();
                 for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.file = x.optInt("file", -1); k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false);
+                    k.position = x.optInt("position", -1); k.total = x.optInt("total", 0);
                     k.available = x.optInt("available", -1); k.choices = x.optInt("choices", -1); } out.add(k); }
                 st.keys.put(model, out);
             }

@@ -100,6 +100,7 @@ final class InGameKeyboard {
     private boolean resumed;
     private boolean enabledByControl;
     private boolean expanded;
+    private boolean dragging;
     private final KeyboardDiagnostics diagnostics = new KeyboardDiagnostics();
     private final KeyboardPanel.State panel = new KeyboardPanel.State();
     private final KeyboardSurface.Opacity opacity = new KeyboardSurface.Opacity();
@@ -167,6 +168,9 @@ final class InGameKeyboard {
                 if (prev != null && prev != activity) detachLocked(prev);
                 hostRef = new WeakReference<>(activity);
                 pkg = activity.getPackageName();
+                panel.dock.bind(pkg, worker, main, () -> {
+                    if (resumed && expanded && !dragging) rebuildView();
+                });
                 resumed = true;
                 report("resumed " + activity.getClass().getName(), null);
                 attachRetries = 0;
@@ -224,7 +228,11 @@ final class InGameKeyboard {
                         main.post(() -> {
                             if (session != generation || !resumed || !expanded || !enabledByControl || previousLabels != modLabels) return;
                             String hint = previousLabels.match(status);
-                            if (hint.equals(lastHint)) return;
+                            boolean changedKeys = panel.syncKeys(status.keys);
+                            if (hint.equals(lastHint)) {
+                                if (changedKeys && !panel.settings && !dragging) rebuildView();
+                                return;
+                            }
                             lastHint = hint;
                             if (!hint.isEmpty()) {
                                 preferredMod = "";
@@ -234,7 +242,7 @@ final class InGameKeyboard {
                             }
                             LoadedMod current = activeMod();
                             if (current != null) feedback = current.name.equals(hint) ? modLabels.status(hint) : "手动 · " + modLabels.title(current.name);
-                            if (!panel.settings) rebuildView();
+                            if (!panel.settings && !dragging) rebuildView();
                         });
                         return;
                     }
@@ -291,11 +299,8 @@ final class InGameKeyboard {
                     labels.finish();
                     scannedControl = raw;
                     nextLibraryScan = now + 6_000_000_000L;
-                    String hintModel = "";
-                    try {
-                        hintModel = labels.match(Control.keyboardStatus(targetPkg));
-                    } catch (Throwable ignored) {}
-                    final String activeHint = hintModel;
+                    final Control.Status status = Control.keyboardStatus(targetPkg);
+                    final String activeHint = labels.match(status);
                     main.post(new Runnable() {
                         @Override public void run() {
                             if (session != generation || !resumed || !enabledByControl || !expanded) return;
@@ -319,7 +324,8 @@ final class InGameKeyboard {
                             }
                             String next = activeMod() == null ? "" : activeMod().name;
                             if (changed || !previous.equals(next)) feedback = next.isEmpty() ? "" : next.equals(activeHint) ? modLabels.status(next) : "手动 · " + modLabels.title(next);
-                            if (reloadModels || changed || !previous.equals(next)) rebuildView();
+                            changed |= panel.syncKeys(status.keys);
+                            if (!dragging && !panel.settings && (reloadModels || changed || !previous.equals(next))) rebuildView();
                         }
                     });
                 } catch (Throwable e) {
@@ -331,6 +337,23 @@ final class InGameKeyboard {
 
     private LoadedMod activeMod() {
         return activeModIndex >= 0 && activeModIndex < loadedMods.size() ? loadedMods.get(activeModIndex) : null;
+    }
+
+    private final Runnable refreshKeys = () -> {
+        if (!expanded || !resumed || !enabledByControl) return;
+        final int session = generation;
+        final String client = pkg;
+        worker.execute(() -> {
+            Control.Status status = Control.keyboardStatus(client);
+            main.post(() -> {
+                if (session == generation && resumed && expanded && enabledByControl
+                    && panel.syncKeys(status.keys) && !panel.settings && !dragging) rebuildView();
+            });
+        });
+    };
+    private void requestKeys() {
+        main.removeCallbacks(refreshKeys);
+        main.postDelayed(refreshKeys, 180L);
     }
 
     private void fireKey(String code, int mods) {
@@ -381,6 +404,7 @@ final class InGameKeyboard {
                 }
             });
         }
+        requestKeys();
         rebuildView();
     }
 
@@ -404,7 +428,8 @@ final class InGameKeyboard {
                     Map<String,Integer> values = currentVarsByMod.get(mod.name);
                     if (values != null) values.putAll(updates);
                     feedback = "2D 菜单：" + updates;
-                    if (expanded) rebuildView();
+                    if (expanded) requestKeys();
+                    if (expanded && !dragging && !panel.settings) rebuildView();
                 }
                 @Override public void dismissed() { menu = null; }
             });
@@ -442,14 +467,14 @@ final class InGameKeyboard {
             DisplayMetrics dm = act.getResources().getDisplayMetrics();
             bubbleX = Math.max(0, dm.widthPixels - dp(act, 56f));
             bubbleY = Math.round(dm.heightPixels * 0.28f);
-            panelX = dp(act, 12f);
-            panelY = dp(act, 36f);
             posInitialized = true;
         }
         rebuildView();
     }
 
     private void detachLocked(Activity act) {
+        dragging = false;
+        main.removeCallbacks(refreshKeys);
         main.removeCallbacks(retryAttach);
         if (menu != null) menu.close();
         if (rootView != null && act != null) {
@@ -494,13 +519,12 @@ final class InGameKeyboard {
         windowHeight = sh;
         bubbleX = clamp(bubbleX, 0, Math.max(0, sw - dp(act, 48f)));
         bubbleY = clamp(bubbleY, dp(act, 16f), Math.max(dp(act, 16f), sh - dp(act, 60f)));
-        panelX = clamp(panelX, 0, Math.max(0, sw - dp(act, 120f)));
-        panelY = clamp(panelY, dp(act, 8f), Math.max(dp(act, 8f), sh - dp(act, 120f)));
-
         int width = expanded ? panel.width(act, sw) : dp(act, 46f);
         View content = expanded ? buildPanelView(act, width) : buildBubbleView(act);
-        if (expanded) panelY = KeyboardPanel.fit(content, width, sh, panelY, dp(act, 8));
-        panelX = clamp(panelX, 0, Math.max(0, sw - width));
+        if (expanded) {
+            panelX = panel.dock.x(sw, width, dp(act, 8));
+            panelY = KeyboardPanel.fit(content, width, sh, panel.dock.y(sh, dp(act, 36)), dp(act, 8));
+        }
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
             width,
             expanded ? WindowManager.LayoutParams.WRAP_CONTENT : width,
@@ -638,6 +662,7 @@ final class InGameKeyboard {
                 if (action == MotionEvent.ACTION_DOWN) {
                     down[0] = ev.getRawX(); down[1] = ev.getRawY();
                     start[0] = lp.x; start[1] = lp.y;
+                    dragging = true;
                     return true;
                 } else if (action == MotionEvent.ACTION_MOVE && wm != null && rootView != null) {
                     DisplayMetrics dm = act.getResources().getDisplayMetrics();
@@ -645,8 +670,15 @@ final class InGameKeyboard {
                     int dy = Math.round(ev.getRawY() - down[1]);
                     lp.x = clamp(start[0] + dx, 0, Math.max(0, dm.widthPixels - lp.width));
                     lp.y = clamp(start[1] + dy, dp(act, 8f), Math.max(dp(act, 8f), dm.heightPixels - rootView.getHeight() - dp(act, 8f)));
-                    panelX = lp.x; panelY = lp.y;
                     try { wm.updateViewLayout(rootView, lp); } catch (Throwable ignored) {}
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    dragging = false;
+                    if (action == MotionEvent.ACTION_UP && (start[0]!=lp.x || start[1]!=lp.y)) {
+                        DisplayMetrics dm = act.getResources().getDisplayMetrics();
+                        panel.dock.moved(lp.x, lp.y, lp.width, dm.widthPixels, dm.heightPixels);
+                    }
+                    rebuildView();
                     return true;
                 }
                 return false;
