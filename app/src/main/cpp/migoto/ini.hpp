@@ -16,14 +16,28 @@ namespace migoto {
 inline std::string lower(std::string s){for(auto& c:s)if(c>='A'&&c<='Z')c=char(c-'A'+'a');return s;}
 inline std::string trim(const std::string& s,const char* ws=" \t"){auto a=s.find_first_not_of(ws);if(a==std::string::npos)return "";return s.substr(a,s.find_last_not_of(ws)-a+1);}
 inline bool startsWith(const std::string& s,const std::string& p){return s.compare(0,p.size(),p)==0;}
-inline bool istarts(const std::string& s,const std::string& p){return s.size()>=p.size()&&lower(s.substr(0,p.size()))==lower(p);}
+// Zero-allocation ASCII case-insensitive prefix match, equivalent to lower(s.substr(0,p.size()))==lower(p).
+inline bool istarts(const std::string& s,const std::string& p){
+ if(s.size()<p.size())return false;
+ for(size_t i=0;i<p.size();++i){
+  char a=s[i],b=p[i];
+  if(a>='A'&&a<='Z')a=char(a-'A'+'a');
+  if(b>='A'&&b<='Z')b=char(b-'A'+'a');
+  if(a!=b)return false;
+ }
+ return true;
+}
 
 // What the core could not do, or did differently from 3DMigoto on PC. Limitation marks a context Android does not
 // have (a D3D draw value, a shader, a cursor): those are reported, never stood in for silently.
 struct Diagnostic {enum Level {Notice,Warning,Error,Limitation} level;std::string where,message;};
 struct Diagnostics {
  std::vector<Diagnostic> list;
- void add(Diagnostic::Level l,const std::string& where,const std::string& m){for(auto& d:list)if(d.level==l&&d.where==where&&d.message==m)return;list.push_back({l,where,m});}
+ void add(Diagnostic::Level l,const std::string& where,const std::string& m){
+  // Same dedupe semantics; length checks reject most non-matches before string comparisons in this hot path.
+  for(auto& d:list)if(d.level==l&&d.where.size()==where.size()&&d.message.size()==m.size()&&d.where==where&&d.message==m)return;
+  list.push_back({l,where,m});
+ }
  size_t count(Diagnostic::Level l)const{size_t n=0;for(auto& d:list)n+=d.level==l;return n;}
 };
 

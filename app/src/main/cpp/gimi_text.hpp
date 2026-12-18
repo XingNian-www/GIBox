@@ -89,7 +89,47 @@ inline bool layout(const std::vector<uint8_t>& source,const std::vector<uint8_t>
    text.push_back('\n');
   }else if(c=='\n'||(c>=32&&c<127)){text.push_back(c);}
   else if(c=='\t'){text.insert(text.end(),4,uint8_t(' '));}
-  else if((c&0xc0)!=0x80){text.push_back('?');}
+  else{
+   // Map common full-width/Chinese punctuation to readable ASCII instead of '?'.
+   if(c>=0x80&&i+2<source.size()&&source[i+1]>=0x80){
+    const auto b1=source[i+1],b2=source[i+2];
+    const char* mapped=nullptr;
+    if(c==0xEF&&b1==0xBC){
+     switch(b2){
+      case 0x8C:mapped=",";break;   // ，
+      case 0x81:mapped="!";break;   // ！
+      case 0x9F:mapped="?";break;   // ？
+      case 0x9A:mapped=":";break;   // ：
+      case 0x9B:mapped=";";break;   // ；
+      case 0x88:mapped="(";break;   // （
+      case 0x89:mapped=")";break;   // ）
+      default:break;
+     }
+    }else if(c==0xE3&&b1==0x80){
+     switch(b2){
+      case 0x82:mapped=".";break;   // 。
+      case 0x81:mapped=",";break;   // 、
+      case 0x90:mapped="[";break;   // 【
+      case 0x91:mapped="]";break;   // 】
+      default:break;
+     }
+    }else if(c==0xE2&&b1==0x80){
+     switch(b2){
+      case 0x9C:case 0x9D:mapped="\"";break;   // “ ”
+      case 0x98:case 0x99:mapped="'";break;    // ‘ ’
+      case 0x94:mapped="-";break;              // —
+      case 0xA6:mapped="..";break;             // …
+      default:break;
+     }
+    }
+    if(mapped){
+     for(;*mapped;++mapped)text.push_back(uint8_t(*mapped));
+     i+=2;
+     continue;
+    }
+   }
+   if((c&0xc0)!=0x80){text.push_back('?');}
+  }
  }
  if(text.size()>maximumTextBytes)return false;
  if(text.empty())return true;

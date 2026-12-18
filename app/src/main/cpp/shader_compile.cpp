@@ -12,8 +12,8 @@
 #include <memory>
 #include <map>
 #include <set>
-#include <regex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -31,10 +31,50 @@ bool inside(const fs::path& root,const fs::path& file){
  const auto path=file.lexically_relative(root);
  return !path.empty()&&*path.begin()!=".."&&!path.is_absolute();
 }
-std::string normalizeHlslSystemValues(const std::string& contents){
- // D3D accepts the explicit zero index for SV_Position. glslang otherwise maps it to a user location.
- static const std::regex position("(:[ \\t\\r\\n]*)sv_position0\\b",std::regex::icase);
- return std::regex_replace(contents,position,"$1SV_Position");
+std::string normalizeHlslSystemValues(std::string contents){
+ // D3D accepts the explicit zero index for SV_Position / SV_VertexID / SV_InstanceID.
+ // glslang otherwise maps those spellings to user locations.
+ const auto whitespace=[](unsigned char c){return c==' '||c=='\t'||c=='\r'||c=='\n';};
+ const auto identifier=[](unsigned char c){
+  return (c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_';
+ };
+ const auto match=[&](size_t at,const char* token,size_t length){
+  if(at+length>contents.size())return false;
+  for(size_t i=0;i<length;i++){
+   unsigned char c=static_cast<unsigned char>(contents[at+i]);
+   if(c>='A'&&c<='Z')c=static_cast<unsigned char>(c+('a'-'A'));
+   if(c!=static_cast<unsigned char>(token[i]))return false;
+  }
+  return at+length==contents.size()||!identifier(static_cast<unsigned char>(contents[at+length]));
+ };
+ size_t write=0,read=0;
+ bool changed=false;
+ while(read<contents.size()){
+  if(contents[read]==':'){
+   size_t tokenStart=read+1;
+   while(tokenStart<contents.size()&&whitespace(static_cast<unsigned char>(contents[tokenStart])))++tokenStart;
+   const char* replacement=nullptr;
+   size_t tokenLength=0,replacementLength=0;
+   if(match(tokenStart,"sv_position0",12)){replacement="SV_Position";tokenLength=12;replacementLength=11;}
+   else if(match(tokenStart,"sv_vertexid0",12)){replacement="SV_VertexID";tokenLength=12;replacementLength=11;}
+   else if(match(tokenStart,"sv_instanceid0",14)){replacement="SV_InstanceID";tokenLength=14;replacementLength=13;}
+   if(replacement){
+    if(write!=read)std::memmove(contents.data()+write,contents.data()+read,tokenStart-read);
+    write+=tokenStart-read;
+    std::memcpy(contents.data()+write,replacement,replacementLength);
+    write+=replacementLength;
+    read=tokenStart+tokenLength;
+    changed=true;
+    continue;
+   }
+  }
+  if(write!=read)contents[write]=contents[read];
+  ++write;
+  ++read;
+ }
+ if(!changed)return contents;
+ contents.resize(write);
+ return contents;
 }
 class ModIncludes final : public glslang::TShader::Includer {
  const fs::path root;
@@ -90,7 +130,7 @@ class ModIncludes final : public glslang::TShader::Includer {
    if(asset.empty()||!fs::is_regular_file(asset))return nullptr;
    auto contents=readShader(asset,maxSource-total);
    total+=contents.size();
-   return &(new Include(asset,normalizeHlslSystemValues(contents)))->result;
+   return &(new Include(asset,normalizeHlslSystemValues(std::move(contents))))->result;
   }catch(const std::exception&){return nullptr;}
  }
 public:
@@ -148,6 +188,7 @@ void packStructuredRecords(std::vector<uint32_t>& code){
  }
  if(targets.empty())return;
  Words out(code.begin(),code.begin()+5),annotations;
+ out.reserve(code.size()+64);
  auto emit=[](Words& v,Op op,std::initializer_list<uint32_t> args){
   v.push_back(uint32_t((args.size()+1)<<16)|op);v.insert(v.end(),args);
  };
@@ -238,7 +279,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
    throw std::runtime_error("无效的 HLSL 或 SPIR-V 文件");
   static const bool initialized=glslang::InitializeProcess();
   if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
-  contents=normalizeHlslSystemValues(contents);
+  contents=normalizeHlslSystemValues(std::move(contents));
   constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute};
   const auto language=languages[stage];
   glslang::TShader shader(language);

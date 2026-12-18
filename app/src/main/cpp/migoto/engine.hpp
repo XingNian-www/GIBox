@@ -360,7 +360,12 @@ struct AttachmentBinding {
  size_t beforeDraw=0,order=0;
  std::string where;
 };
-struct Quad2D {float x=0,y=0,w=0,h=0;std::string texture,shader,slot;};
+struct Quad2D {
+ float x=0,y=0,w=0,h=0;
+ std::string texture,shader,slot;
+ bool hasState=false;
+ float sx=0,sy=0,sz=0,sw=0;
+};
 struct DrawResult {
  struct TransparencyRequest {
   IssuedDraw draw;
@@ -559,7 +564,7 @@ struct KeySection {
 struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
- bool observing=false,afterCaller=false;
+ bool observing=false,afterCaller=false,packedSkinInputs=false;
  bool captureTexFxDraw=false;
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
@@ -595,6 +600,8 @@ public:
  // Menu capture only: a previous layer may leave both banks and multiple textures bound.
  std::string menuTextureSlot;
  int menuParamBank=87;
+ uint64_t menuParamSeq=0;
+ uint64_t menuBankX[2]{0,0},menuBankY[2]{0,0};
  std::vector<Quad2D> quads;
  std::vector<std::unique_ptr<ListSection>> publicCpuPresent;
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
@@ -932,7 +939,7 @@ public:
  DrawResult planPublicCpuPresent(const DrawInfo& context,DrawUndo& undo);
  void advanceFrame();
  void finishFrame();
- DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
+ DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr,bool packedSkinInputs=false);
  struct CallerReplay {size_t count=0;bool skip=false;};
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
@@ -1078,7 +1085,10 @@ public:
   if(publicScope){publicScope->stepVariables(std::max(nowSeconds,publicScope->nowSeconds));}
   auto pending=pendingPost;pendingPost.clear();for(auto* l:pending){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(*l,s);}}
  float currentOrTarget(Var* v){auto& changes=variableScope(v).varTransitions;auto it=changes.find(v);return it!=changes.end()&&it->second.time!=-1?it->second.target:v->value;}
- float currentOrTarget(const std::pair<int,char>& p){auto it=paramTransitions.find(p);return it!=paramTransitions.end()&&it->second.time!=-1?it->second.target:params[p];}
+ float currentOrTarget(const std::pair<int,char>& p){
+  auto it=paramTransitions.find(p);if(it!=paramTransitions.end()&&it->second.time!=-1)return it->second.target;
+  // Read-only query: an unassigned INI parameter is 0 (3DMigoto semantics); never insert it into params.
+  const auto at=params.find(p);return at==params.end()?0.f:at->second;}
 
 private:
  Engine& variableScope(Var* var){return publicScope&&publicScope->privateGlobal(var->name,"")==var?*publicScope:*this;}
@@ -1136,7 +1146,7 @@ private:
     const auto* found=pool(name,ns);
     return found?found->definition.name:std::string{};
    }
-   return slotName(name)?name:resourceKey(name,ns);
+   return (slotName(name)||name=="this")?name:resourceKey(name,ns);
   });
  }
  void parseConstantsGlobals(std::vector<Line>& rest);
@@ -1183,10 +1193,16 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}bool literalZero=false;Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
  void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
-   if(s.e.captureQuads && (index==87||index==88) && (comp=='x'||comp=='y'))s.e.menuParamBank=index;
-  const auto old=s.e.params.find(k);
-  if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
-  float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
+   if(s.e.captureQuads && (index==87||index==88)){
+    if(comp=='x'){s.e.menuBankX[index-87]=++s.e.menuParamSeq;s.e.menuParamBank=index;}
+    else if(comp=='y'){s.e.menuBankY[index-87]=++s.e.menuParamSeq;s.e.menuParamBank=index;}
+   }
+  const auto it=s.e.params.find(k);
+  const bool missing=it==s.e.params.end();
+  if(s.undo){s.undo->params.try_emplace(k,missing?std::nullopt:std::optional<float>(it->second));}
+  const float b=missing?0.f:it->second;
+  if(missing)s.e.params.emplace_hint(it,k,v);else it->second=v;
+  if(s.e.trace){s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);}return;}
   if(s.undo){s.undo->vars.try_emplace(var,var->value);}
   float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if(v!=b){s.e.dirty(var);}}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
@@ -1289,7 +1305,7 @@ struct Unported:Command {
   s.e.note(Event::Unported,where,what);
   // XXMI rejects an undeclared resource at parse time. In a related skin pass
   // the final VB identities must still match the packed draw before any replay.
-  if(missingLocalVertexRef&&s.draw&&s.draw->packedSkinInputs)return;
+  if(missingLocalVertexRef&&s.draw&&(s.draw->packedSkinInputs||s.packedSkinInputs))return;
   if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}
  }
 };
@@ -1346,6 +1362,12 @@ inline void CustomShaderRun::run(RunState& s){
   s.shaderStack.pop_back();return;
  }
  if(!s.result||!target){
+  // Legacy 3DMigoto credit/help notifications (ShaderFixes\help.ini) are optional;
+  // skip them harmlessly when help.ini is not loaded so [Present] does not roll back.
+  if(!target&&startsWith(lower(name),"customshader\\shaderfixes\\help.ini\\")){
+   s.e.note(Event::Unported,where,"run = "+name);
+   return;
+  }
   s.e.note(Event::Unported,where,"run = "+name);
   if(s.result){s.result->customShaders.push_back(name);}
   return;
@@ -1749,6 +1771,10 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   }
   const auto& from=source?dynamicSource:(sourceSlot=="this"?s.thisSlot:sourceSlot);
   const auto& to=destination?dynamicDestination:(targetSlot=="this"?s.thisSlot:targetSlot);
+  // Optional legacy ShaderFixes\help.ini notification slots are harmless no-ops when help.ini is absent.
+  if(dstResource&&!destination&&startsWith(to,"resource\\shaderfixes\\help.ini\\")&&!s.e.resourceDefinition(to)){
+   return;
+  }
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=has(CopyDescription);
   Ref r=resolveResource(s,sourceSlot=="this"?sourceSlot:from);
@@ -1932,13 +1958,36 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
  std::string argumentBuffer;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;d.args.reserve(args.size());for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
   if(s.e.captureQuads&&!s.shaderStack.empty()&&type=="draw"&&s.e.quads.size()<1024){
+   auto validRect=[&](int b,float& rx,float& ry,float& rw,float& rh)->bool{
+    rw=s.param(b,'x');rh=s.param(b,'y');rx=s.param(b,'z');ry=s.param(b,'w');
+    return rw>0&&rh>0&&rw<=2.0f&&rh<=2.0f&&std::isfinite(rx)&&std::isfinite(ry)&&std::isfinite(rw)&&std::isfinite(rh);
+   };
+   float x7=0,y7=0,w7=0,h7=0,x8=0,y8=0,w8=0,h8=0;
+   const bool ok7=validRect(87,x7,y7,w7,h7);
+   const bool ok8=validRect(88,x8,y8,w8,h8);
    int bank=s.e.menuParamBank;
-   float w=s.param(bank,'x'),h=s.param(bank,'y'),x=s.param(bank,'z'),y=s.param(bank,'w');
-   std::string tex,slot;
-   const char* preferred[]={s.e.menuTextureSlot.c_str(),"ps-t100","ps-t127","ps-t101","ps-t126","ps-t0"};
-   for(const char* p:preferred){auto it=d.bindings.find(p);if(it!=d.bindings.end()&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=p;break;}}
-   if(tex.empty())for(auto it=d.bindings.rbegin();it!=d.bindings.rend();++it)if(startsWith(it->first,"ps-t")&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=it->first;break;}
-   if(w>0&&h>0&&std::isfinite(x)&&std::isfinite(y)&&std::isfinite(w)&&std::isfinite(h)&&!tex.empty())s.e.quads.push_back({x,y,w,h,tex,s.shaderStack.back(),slot});
+   if(ok7&&ok8){
+    const uint64_t pair7=std::min(s.e.menuBankX[0],s.e.menuBankY[0]);
+    const uint64_t pair8=std::min(s.e.menuBankX[1],s.e.menuBankY[1]);
+    if(pair7!=pair8)bank=pair8>pair7?88:87;
+   }else if(ok7){bank=87;}
+   else if(ok8){bank=88;}
+   const bool ok=bank==87?ok7:ok8;
+   if(ok){
+    float x=bank==87?x7:x8,y=bank==87?y7:y8,w=bank==87?w7:w8,h=bank==87?h7:h8;
+    std::string tex,slot;
+    const char* preferred[]={s.e.menuTextureSlot.c_str(),"ps-t100","ps-t127","ps-t101","ps-t126","ps-t0"};
+    for(const char* p:preferred){auto it=d.bindings.find(p);if(it!=d.bindings.end()&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=p;break;}}
+    if(tex.empty())for(auto it=d.bindings.rbegin();it!=d.bindings.rend();++it)if(startsWith(it->first,"ps-t")&&it->second.kind==Ref::Mod&&!it->second.resource.empty()){tex=it->second.resource;slot=it->first;break;}
+    if(!tex.empty()){
+     Quad2D q{x,y,w,h,tex,s.shaderStack.back(),slot};
+     if(bank==87&&(s.e.menuBankX[1]>0||s.e.menuBankY[1]>0)){
+      q.hasState=true;
+      q.sx=s.param(88,'x');q.sy=s.param(88,'y');q.sz=s.param(88,'z');q.sw=s.param(88,'w');
+     }
+     s.e.quads.push_back(std::move(q));
+    }
+   }
    return;}
   if(!argumentBuffer.empty()){
    const double offset=d.args.front();
@@ -2087,24 +2136,25 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
  }
  e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
 inline float RunState::slotFilter(const std::string& slot){
- const bool named=istarts(slot,"resource")||startsWith(slot,"pool");
+ const std::string& resolvedSlot=slot=="this"?thisSlot:slot;
+ const bool named=istarts(resolvedSlot,"resource")||startsWith(resolvedSlot,"pool");
  Ref resolved;
- const auto bound=bindings->find(slot);
- const bool output=outputSlot(slot)||backBufferSlot(slot);
- if(output||(bound==bindings->end()&&(named||(draw&&(draw->bufferAt||draw->sampledAt))))){resolved=resolveResource(*this,slot);}
+ const auto bound=bindings->find(resolvedSlot);
+ const bool output=outputSlot(resolvedSlot)||backBufferSlot(resolvedSlot);
+ if(output||(bound==bindings->end()&&(named||(draw&&(draw->bufferAt||draw->sampledAt))))){resolved=resolveResource(*this,resolvedSlot);}
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
-  if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
+  if(draw&&draw->live&&result){resourceUnsupported(*this,resolvedSlot,"当前 Vulkan 资源绑定未知");}
   return -0.0f;
  }
- if((ref.kind==Ref::Attachment||ref.buffer||(named&&ref.kind!=Ref::Mod))&&!resourceVisible(*this,ref,slot))return -0.0f;
+ if((ref.kind==Ref::Attachment||ref.buffer||(named&&ref.kind!=Ref::Mod))&&!resourceVisible(*this,ref,resolvedSlot))return -0.0f;
  if(ref.kind==Ref::Attachment&&!ref.attachmentLease)return 0;
  if(ref.kind==Ref::Mod){
-  if(!named){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}
+  if(!named){e.limitation(resolvedSlot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}
   return 0;
  }
- auto m=e.boundMatches(ref,draw,slot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;
+ auto m=e.boundMatches(ref,draw,resolvedSlot);if(m.empty())return 0;for(auto r=m.rbegin();r!=m.rend();++r)if((*r)->filterIndex!=FLT_MAX)return (*r)->filterIndex;return 1;
 }
 inline float RunState::resourceProperty(const std::string& slot,ResourceProperty member){
  auto ref=resolveResource(*this,slot);
@@ -2291,18 +2341,24 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     assignment->expression=expression(val,ns,&scope,true);assignment->line=line.raw;
     target.commands.push_back(assignment);return true;
    }
-   Var* v=resolver(ns,&scope)(name);if(!v)return false;
+   Var* v=resolver(ns,&scope)(name);if(!v){if(startsWith(name,"$\\shaderfixes\\help.ini\\"))return true;return false;}
    if(v->flags&VarLocked){warning(where,"对锁定变量赋值："+name);return true;}
    auto a=std::make_shared<Assign>();a->var=v;a->literalZero=val=="0"||val=="0.0";a->where=where;a->line=line.raw;a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
- // Flow control: if / elif / else if / else / endif (never with an explicit pre/post).
- if(!explicitList){
+ // Flow control: if / elif / else if / else / endif (optionally prefixed with pre/post).
+ {CommandList* flowList=explicitList;std::string flowRaw=raw;
+  if(startsWith(flowRaw,"post ")){flowRaw=trim(flowRaw.substr(5));flowList=&ls.post;}
+  else if(startsWith(flowRaw,"pre ")){flowRaw=trim(flowRaw.substr(4));flowList=&ls.pre;}
   auto openIf=[&](size_t prefix,bool elseIf){auto c=std::make_shared<If>();c->elseIf=elseIf;c->where="["+ls.name+"]";c->line=trim(raw);
-   size_t p=raw.find_first_not_of(" \t",prefix);c->cond=expression(p==std::string::npos?"":raw.substr(p),ns,&scope,true);return c;};
-  if(startsWith(raw,"if ")){auto c=openIf(3,false);scope.levels.emplace_front();add(c,nullptr,nullptr,ls.pre,ls.post);return true;}
-  if(startsWith(raw,"elif ")||startsWith(raw,"else if ")){auto c=openIf(startsWith(raw,"elif ")?5:8,true);if(scope.levels.size()>1)scope.levels.front().clear();
-   add(std::make_shared<ElsePlaceholder>(),nullptr,nullptr,ls.pre,ls.post);add(c,nullptr,nullptr,ls.pre,ls.post);return true;}
-  if(raw=="else"){if(scope.levels.size()>1)scope.levels.front().clear();add(std::make_shared<ElsePlaceholder>(),nullptr,nullptr,ls.pre,ls.post);return true;}
-  if(raw=="endif"){
+   size_t p=flowRaw.find_first_not_of(" \t",prefix);c->cond=expression(p==std::string::npos?"":flowRaw.substr(p),ns,&scope,true);return c;};
+  if(startsWith(flowRaw,"if ")){auto c=openIf(3,false);scope.levels.emplace_front();add(c,flowList,nullptr,ls.pre,ls.post);return true;}
+  if(startsWith(flowRaw,"elif ")||startsWith(flowRaw,"else if ")){auto c=openIf(startsWith(flowRaw,"elif ")?5:8,true);if(scope.levels.size()>1)scope.levels.front().clear();
+   add(std::make_shared<ElsePlaceholder>(),flowList,nullptr,ls.pre,ls.post);add(c,flowList,nullptr,ls.pre,ls.post);return true;}
+  if(flowRaw=="else"){if(scope.levels.size()>1)scope.levels.front().clear();add(std::make_shared<ElsePlaceholder>(),flowList,nullptr,ls.pre,ls.post);return true;}
+  if(flowRaw=="endif"){
+   auto hasOpen=[](const CommandList& list,bool post)->bool{
+    for(size_t k=list.commands.size();k-->0;){
+     if(list.commands[k]->kind()==Kind::If){auto* c=static_cast<const If*>(list.commands[k].get());if(!(post?c->postDone:c->preDone))return true;}}
+    return false;};
    std::function<bool(CommandList&,bool,bool)> close=[&](CommandList& list,bool post,bool nested)->bool{size_t elsePos=list.commands.size();
     for(size_t k=list.commands.size();k-->0;){if(list.commands[k]->kind()==Kind::Else)elsePos=k;
      auto* c=list.commands[k]->kind()==Kind::If?static_cast<If*>(list.commands[k].get()):nullptr;if(!c||(post?c->postDone:c->preDone))continue;
@@ -2312,7 +2368,14 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
      list.commands.erase(list.commands.begin()+long(k)+1,list.commands.end());(post?c->postDone:c->preDone)=true;c->nested=nested;
      return c->elseIf?close(list,post,true):true;}
     warning(where,"语句 \"endif\" 缺少对应的 \"if\"");return false;};
-   if(close(ls.pre,false,false)&&close(ls.post,true,false)&&scope.levels.size()>1)scope.levels.pop_front();
+   bool ok=false;
+   if(flowList)ok=close(*flowList,flowList==&ls.post,false);
+   else{bool preOpen=hasOpen(ls.pre,false),postOpen=hasOpen(ls.post,true);
+    if(preOpen&&postOpen)ok=close(ls.pre,false,false)&&close(ls.post,true,false);
+    else if(preOpen)ok=close(ls.pre,false,false);
+    else if(postOpen)ok=close(ls.post,true,false);
+    else warning(where,"语句 \"endif\" 缺少对应的 \"if\"");}
+   if(ok&&scope.levels.size()>1)scope.levels.pop_front();
    return true;}}
  // General commands.
  if(key=="ui_input_rect"){
@@ -2447,7 +2510,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
  auto dk=drawKinds.find(key);
  if(dk!=drawKinds.end()){auto c=std::make_shared<DrawCmd>();c->type=key;c->where=where;c->line=line.raw;
-  if(key=="draw"&&val=="from_caller")c->fromCaller=true;else if((key=="draw"||key=="drawindexed"||key=="drawindexedinstanced")&&val=="auto")c->automatic=true;
+  if(key=="draw"&&val=="from_caller")c->fromCaller=true;else if((key=="draw"||key=="drawindexed"||key=="drawindexedinstanced"||key=="drawinstanced")&&val=="auto")c->automatic=true;
   else if(dk->second){size_t start=0;for(;;){size_t comma=val.find(',',start);c->args.push_back(expression(val.substr(start,comma==std::string::npos?std::string::npos:comma-start),ns,&scope,true));
     if(comma==std::string::npos)break;
     start=comma+1;}
@@ -2503,6 +2566,10 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     rest=trim(rest.substr(0,suffix));
    }
    auto missingResource=[&](const std::string& resource){
+    if(startsWith(resource,"resource\\shaderfixes\\help.ini\\")){
+     diag.add(Diagnostic::Notice,where,"省略未加载的旧版帮助通知资源："+resource);
+     return true;
+    }
     if(!referenceOnly)return false;
     auto unsupported=std::make_shared<Unported>();unsupported->where=where;unsupported->what=line.raw;unsupported->line=line.raw;
     unsupported->missingLocalVertexRef=startsWith(key,"vb")&&slotName(key)&&resource.find('\\')==resource.npos&&
@@ -2657,7 +2724,7 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
   if(!masked&&!misc&&maskBits){maskBits=known;return true;}
   return masked&&maskBits;
  };
- const std::map<std::string_view,DescriptionField> fields={{"match_width",DescWidth},{"match_height",DescHeight},
+ static const std::map<std::string_view,DescriptionField> fields={{"match_width",DescWidth},{"match_height",DescHeight},
   {"match_depth",DescDepth},{"match_array",DescLayers},{"match_mips",DescMips},{"match_msaa",DescSamples},
   {"match_byte_width",DescBytes},{"match_stride",DescStride}};
  for(const auto& [key,value]:kv){
@@ -2822,7 +2889,9 @@ inline void Engine::parseKey(const Section& s){
  k.type=first.count("type")?lower(first["type"]):"activate";
  if(k.type!="activate"&&k.type!="hold"&&k.type!="toggle"&&k.type!="cycle"){warning("["+s.name+"]","未知的按键类型 "+k.type);k.type="activate";}
  k.delay=first.count("delay")?std::atoi(first["delay"].c_str()):0;k.releaseDelay=first.count("release_delay")?std::atoi(first["release_delay"].c_str()):0;
- k.forward.chords=keyChords(k.keys);k.back.chords=keyChords(k.backs);
+ std::vector<std::string> unknownTokens;
+ k.forward.chords=keyChords(k.keys,&unknownTokens);k.back.chords=keyChords(k.backs,&unknownTokens);
+ for(const auto& token:unknownTokens)warning("["+s.name+"]","未知按键名："+token);
  auto lookupVar=[&](const std::string& name,const std::string& ns)->Var*{Var* v=global(lower(name),ns);if(!v||(v->flags&VarLocked)){warning("["+s.name+"]","未知或已锁定的变量 "+name);return nullptr;}return v;};
  auto get=[&](const char* key){auto it=first.find(key);return it==first.end()?std::string():it->second;};
  if(k.type!="cycle"){Preset p;
@@ -3050,9 +3119,14 @@ inline void Engine::releasePublicOverrides(){
 }
 
 inline void Engine::frame(double seconds,bool preHandled){
- if(!preHandled){beginFrame(seconds);}
+ auto present=lists.find("present");
+ ListSection* presentList=present==lists.end()?nullptr:present->second.get();
+ if(!preHandled){
+  setFrameTime(seconds);
+  RunState s(*this);s.bindings=&contextBindings;if(presentList)runList(presentList->pre,s);
+ }
  advanceFrame();
- finishFrame();
+ RunState s(*this);s.post=true;s.bindings=&contextBindings;if(presentList)runList(presentList->post,s);
 }
 inline void Engine::setFrameTime(double seconds){
  frameTime=float(seconds-nowSeconds);nowSeconds=seconds;if(frameTime>0)fps=1.0f/frameTime;
@@ -3099,7 +3173,7 @@ inline void Engine::advanceFrame(){
    if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
   }
  }
- auto events=queued;queued.clear();
+ std::vector<Input> events;events.swap(queued);
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
   const auto result=[&](bool applied){
    if(in.seq&&in.seq==appSeq&&appResult!=KeyResult::Applied)appResult=applied?KeyResult::Applied:KeyResult::Blocked;
@@ -3254,15 +3328,19 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
  }
 }
 
-inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
+inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,bool packedSkinInputs){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
  if(!undo&&d.live&&(hasFrameLimits||hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
  if(undo){undo->begin(*this);}
+ ResourceBindings after;
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
    if(!istarts(name,"ShaderOverride"))continue;
-   if(auto* list=listSection(name,"")){runList(s.post?list->post:list->pre,s);}
+   if(auto* list=listSection(name,"")){
+    if(s.post&&!list->post.commands.empty()&&s.bindings!=&after){after=*s.bindings;s.bindings=&after;}
+    runList(s.post?list->post:list->pre,s);
+   }
   }
  };
  const auto& effects=publicScope&&publicScope->texFxDrawLists[d.shaderRegexOutline]?*publicScope:*this;
@@ -3270,7 +3348,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  const float outlineOverride=regex&&effects.texFxOutlineOverride?effects.texFxOutlineOverride->value:0;
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
- RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
+ RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;pre.packedSkinInputs=packedSkinInputs;
  if(regex){
   // These virtual TexFx slots start empty unless a public command or the MOD fills them.
   for(const auto* slot:{"ps-t69","ps-t70"}){r.bindings.try_emplace(slot,Ref{Ref::Null,0,{}});}
@@ -3284,21 +3362,25 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  {
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
   s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
-  ResourceBindings after;
-  if(regex||d.offsetRegex||!d.shaderLists.empty()){after=r.bindings;s.bindings=&after;}
-  else s.bindings=&r.bindings;
+  s.packedSkinInputs=packedSkinInputs;
+  // Pre/post isolation: bindings stay in the snapshot (r.bindings) until a post list actually runs,
+  // even when a host list exists; checkSlot, shader post lists and TexFx/Offset lists copy on demand.
+  s.bindings=&r.bindings;
+  const auto isolate=[&](){if(s.bindings!=&after){after=*s.bindings;s.bindings=&after;}};
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)",&after);
   shaders(s);
   if(regex){
    s.aborted=false;
+   if(!regex->post.commands.empty())isolate();
    runList(regex->post,s);
    if(effects.texFxOutlineOverride){effects.texFxOutlineOverride->value=outlineOverride;}
-   if(effects.texFxDrawCleanup){runList(effects.texFxDrawCleanup->post,s);}
+   if(effects.texFxDrawCleanup){if(!effects.texFxDrawCleanup->post.commands.empty())isolate();runList(effects.texFxDrawCleanup->post,s);}
   }
   if(d.offsetRegex){
    // Offset 4.0.5: all 14 vertex groups post-run the same command list.
    // The list intentionally leaves faceOffset alone. Execute its real pre list.
    if(auto* clean=listSection("CommandList\\global\\offset\\Clean","")){
+    if(!clean->pre.commands.empty())isolate();
     s.post=false;s.aborted=false;runList(clean->pre,s);
    }
   }

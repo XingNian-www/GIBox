@@ -29,6 +29,10 @@ final class GameMenuSession {
     private long crc;
     private final Set<String> controls=new LinkedHashSet<>();
     private final Map<String,Object> snapshot=new LinkedHashMap<>();
+    // After one successful request with the INI files, the native worker keeps the engine under
+    // keyboardSession; later preview calls can omit the multi-megabyte files field.
+    private boolean sessionLoaded, omitFiles=true;
+    private List<Object> filesField=Collections.emptyList();
 
     GameMenuSession(File model,KeyBinds.KeySet keys,Variants variants,Map<String,Integer> values) throws Exception {
         this.keys=keys; this.variants=variants; choices.putAll(values);
@@ -48,6 +52,7 @@ final class GameMenuSession {
             files.add(Json.of("namespace",f.get("namespace"),"text",body));
         }
         menuKeys=KeyBinds.extractFromTexts(texts,null,null);
+        filesField=files;
         request.put("files",files);request.put("main",doc.get("main"));
         File spec=new File(model,"morph.json");
         if(spec.isFile())try{
@@ -136,8 +141,31 @@ final class GameMenuSession {
             Map<String,Object> action=Json.obj(actions.get(0),"action");
             if(action.containsKey("x"))request.put("cursor",Json.of("x",action.get("x"),"y",action.get("y")));
         }
-        Map<String,Object> result=Json.obj(Json.parse(engine.run(Json.write(request))),"menu");
-        Json.check(Boolean.TRUE.equals(result.get("ok")),String.valueOf(result.get("reason")));
+        boolean includeFiles=!sessionLoaded||!omitFiles;
+        if(includeFiles)request.put("files",filesField);
+        else request.remove("files");
+        String input=Json.write(request);
+        Map<String,Object> result=Json.obj(Json.parse(engine.run(input)),"menu");
+        boolean sentFiles=includeFiles;
+        if(!includeFiles){
+            boolean sessionMissing=Boolean.TRUE.equals(result.get("sessionMissing"));
+            String reason=String.valueOf(result.get("reason"));
+            boolean retry=sessionMissing||(!Boolean.TRUE.equals(result.get("ok"))&&reason.toLowerCase(Locale.ROOT).contains("files"));
+            if(retry){
+                // A stateless/old native worker rejected the omission: send files again once.
+                if(!sessionMissing)omitFiles=false;
+                request.put("files",filesField);
+                sentFiles=true;
+                result=Json.obj(Json.parse(engine.run(Json.write(request))),"menu");
+            }
+        }
+        boolean ok=Boolean.TRUE.equals(result.get("ok"));
+        if(ok){
+            sessionLoaded=true;
+            if(omitFiles)request.remove("files");
+        }
+        else if(sentFiles)sessionLoaded=false;
+        Json.check(ok,String.valueOf(result.get("reason")));
         return result;
     }
     boolean openFromPanel;
@@ -160,6 +188,21 @@ final class GameMenuSession {
                 }
             }
             if(value!=null && entry.getValue().contains(value) && !value.equals(choices.get(name)))changes.put(name,value);
+        }
+        if(click && previous!=null && (variants==null || variants.values.isEmpty())){
+            Collection<String> candidates=raw.keySet();
+            if(result.get("persistVars") instanceof List){
+                List<String> persist=new ArrayList<>();
+                for(Object item:(List<?>)result.get("persistVars"))if(item instanceof String)persist.add((String)item);
+                if(!persist.isEmpty())candidates=persist;
+            }
+            for(String name:candidates){
+                if(!name.startsWith("$") || name.length()<=1)continue;
+                Integer next=integer(raw.get(name));
+                if(next==null || Math.abs(next)>1000000)continue;
+                Integer prev=integer(previous.get(name));
+                if(!next.equals(prev))changes.put(name,next);
+            }
         }
         previous=raw;request.put("allVars",result.get("allVars"));choices.putAll(changes);return changes;
     }

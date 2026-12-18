@@ -32,18 +32,23 @@ inline unsigned virtualKey(std::string name){
  if(name.size()>1&&name[0]=='f'){const auto n=number(1,10);if(n>=1&&n<=24)return n+111;}
  if(name.size()==7&&startsWith(name,"numpad")&&name.back()>='0'&&name.back()<='9')return unsigned(name.back()-'0'+96);
  static const std::map<std::string,unsigned> names={
-  {"lbutton",1},{"rbutton",2},{"mbutton",4},{"xbutton1",5},{"xbutton2",6},
-  {"back",8},{"backspace",8},{"tab",9},{"return",13},{"enter",13},
+  {"lbutton",1},{"rbutton",2},{"cancel",3},{"mbutton",4},{"xbutton1",5},{"xbutton2",6},
+  {"back",8},{"backspace",8},{"tab",9},{"clear",12},{"return",13},{"enter",13},
   {"shift",16},{"control",17},{"ctrl",17},{"menu",18},{"alt",18},{"pause",19},{"capital",20},{"capslock",20},
   {"escape",27},{"esc",27},{"space",32},{"prior",33},{"pageup",33},{"next",34},{"pagedown",34},
   {"end",35},{"home",36},{"left",37},{"up",38},{"right",39},{"down",40},
-  {"snapshot",44},{"insert",45},{"delete",46},{"lwin",91},{"rwin",92},{"apps",93},
+  {"select",41},{"print",42},{"execute",43},{"snapshot",44},{"printscreen",44},{"prtsc",44},
+  {"insert",45},{"delete",46},{"help",47},{"win",91},{"lwin",91},{"rwin",92},{"apps",93},{"sleep",95},
   {"multiply",106},{"add",107},{"separator",108},{"subtract",109},{"decimal",110},{"divide",111},
-  {"numlock",144},{"scroll",145},{"lshift",160},{"rshift",161},{"lcontrol",162},{"rcontrol",163},
+  {"numlock",144},{"scroll",145},{"scrolllock",145},{"lshift",160},{"rshift",161},{"lcontrol",162},{"rcontrol",163},
   {"lctrl",162},{"rctrl",163},{"lmenu",164},{"rmenu",165},{"lalt",164},{"ralt",165},
+  {"browser_back",166},{"browser_forward",167},{"browser_refresh",168},{"browser_stop",169},
+  {"browser_search",170},{"browser_favorites",171},{"browser_home",172},
+  {"volume_mute",173},{"volume_down",174},{"volume_up",175},
+  {"media_next_track",176},{"media_prev_track",177},{"media_stop",178},{"media_play_pause",179},
   {"oem_1",186},{"oem_plus",187},{"oem_comma",188},{"oem_minus",189},{"minus",189},
   {"oem_period",190},{"oem_2",191},{"oem_3",192},{"oem_4",219},{"oem_5",220},{"oem_6",221},{"oem_7",222},
-  {"oem_102",226}
+  {"oem_8",223},{"oem_102",226}
  };
  const auto at=names.find(name);
  return at==names.end()?0:at->second;
@@ -61,7 +66,7 @@ struct KeyChord {
   return std::any_of(down.begin(),down.end(),[](unsigned button){return button==1||button==2||(button>=4&&button<=6);});
  }
 };
-inline std::vector<KeyChord> keyChords(const std::vector<std::string>& bindings){
+inline std::vector<KeyChord> keyChords(const std::vector<std::string>& bindings,std::vector<std::string>* unknownTokens=nullptr){
  std::vector<KeyChord> result;
  for(const auto& bind:bindings){
   std::istringstream words(lower(bind));
@@ -74,7 +79,7 @@ inline std::vector<KeyChord> keyChords(const std::vector<std::string>& bindings)
    }
    const bool excluded=startsWith(part,"no_");
    const auto key=virtualKey(excluded?part.substr(3):part);
-   if(!key){valid=false;break;}
+   if(!key){if(unknownTokens)unknownTokens->push_back(part);valid=false;break;}
    (excluded?chord.up:chord.down).push_back(key);
   }
   if(valid&&!chord.down.empty()){

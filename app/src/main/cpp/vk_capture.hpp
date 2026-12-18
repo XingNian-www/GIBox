@@ -154,7 +154,11 @@ struct Draw {
  int32_t baseVertex=0;uint32_t indexBits=0,hash=0;
 };
 struct DrawStats {uint32_t hash=0;uint64_t uploads=0;size_t draws=0;};
-struct LodEvidence {unsigned vertices=0,bones=0,fullVertices=0,fullBones=0;uint64_t epoch=0;};
+struct LodEvidence {
+ unsigned vertices=0,bones=0,fullVertices=0,fullBones=0;
+ uint64_t epoch=0;
+ std::shared_ptr<const std::vector<uint16_t>> boneMap={};
+};
 struct LodRoute {
  LodEvidence evidence;
  std::vector<std::pair<uint32_t,uint32_t>> live,full;

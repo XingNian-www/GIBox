@@ -347,6 +347,17 @@ public final class CompatibilityTest {
         try{ModelConverter.convert(src,null,new File(base,"different-source"),10000107,options,DECODE,log);}
         catch(IllegalArgumentException ex){refused=log.toString().contains("hash / match_first_index");}
         ok(refused,"distinct source predicates must not be collapsed: "+log);
+        // A part whose draws are all hidden in the default state (group.draws == null) must still emit
+        // non-empty resourceKeys on every runtimeDraw so native loadModelFile accepts the model.
+        String hiddenText=GimiPatternsTest.ini("global $show = 0\n","","if $show == 1\ndrawindexed = 3,0,0\nendif\n","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip");
+        File hiddenSrc=GimiPatternsTest.mod(base,"default-hidden-runtime",hiddenText),hiddenOut=new File(base,"default-hidden-runtime-out");
+        GimiPatternsTest.put(hiddenSrc,"CitlaliBody.ib",ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(3).putInt(4).putInt(5).putInt(5).putInt(4).putInt(3).array());
+        ModelConverter.convert(hiddenSrc,null,hiddenOut,10000107,options,DECODE,new StringBuilder());
+        for(Object item:Json.arr(Fixtures.part(hiddenOut,0).get("runtimeDraws"),"default-hidden runtimeDraws",1,4)){
+            Json.arr(Json.obj(item,"runtimeDraw").get("resourceKeys"),"resourceKeys",1,32);
+        }
     }
     private static void staticBackend(File base)throws Exception{
         if(nativeChecker==null)return;ModelConverter.CoreDraws core=r->runNative("--draws",r,base);

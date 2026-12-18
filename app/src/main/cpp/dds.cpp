@@ -1,6 +1,10 @@
 #include "core.hpp"
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
 #include <thread>
 #define BCDEC_IMPLEMENTATION
 #include "bcdec.h"
@@ -67,33 +71,121 @@ uint64_t ddsLevelSize(const DdsInfo& d,unsigned w,unsigned h,unsigned level){
  const unsigned stride=level==0?d.pitch:(d.pitch>original&&d.pitch==(original+3u)/4*4?(row+3u)/4*4:row);
  return uint64_t(stride)*h;
 }
-// The app can already decode two textures concurrently. Share at most two more
-// helpers across all images. Small mips and thread creation failures stay local.
-std::atomic<unsigned> available{2};
-template<class F> void rows(unsigned count,unsigned pixels,F fn){
- if(pixels<(1u<<20)||count<32||!available.load()){fn(0,count);return;}
+// The app can already decode two textures concurrently. Share a persistent pool of
+// at most two background helpers across all images; small mips and pool creation
+// failures stay local. Workers are created once and joined at process exit.
+struct RowJob {
+ unsigned count=0,chunk=0;
+ void (*run)(void*,unsigned,unsigned)=nullptr;
+ void* context=nullptr;
  std::atomic<unsigned> next{0};
- const unsigned chunk=(count+31)/32;
- auto work=[&](){for(;;){
-  unsigned first=next.fetch_add(chunk,std::memory_order_relaxed);
-  if(first>=count)return;
-  fn(first,std::min(count,first+chunk));
- }};
- std::thread helpers[2];
- for(auto& t:helpers){
-  unsigned n=available.load();
-  if(!n||!available.compare_exchange_strong(n,n-1))break;
-  try{t=std::thread(work);}catch(const std::exception&){++available;break;}
+ unsigned remaining=0,users=0;
+ std::exception_ptr error;
+};
+class RowPool {
+ std::mutex mutex;
+ std::condition_variable ready;
+ std::deque<RowJob*> queue;
+ std::vector<std::thread> workers;
+ bool stopping=false;
+ void eraseLocked(RowJob* job){
+  const auto at=std::find(queue.begin(),queue.end(),job);
+  if(at!=queue.end())queue.erase(at);
  }
- work();
- for(auto& t:helpers)if(t.joinable()){t.join();++available;}
+ void finishLocked(RowJob* job){
+  if(--job->remaining==0){
+   eraseLocked(job);
+   ready.notify_all();
+  }
+ }
+ void runChunk(RowJob* job,unsigned first){
+  try{job->run(job->context,first,std::min(job->count,first+job->chunk));}
+  catch(...){
+   std::lock_guard<std::mutex> lock(mutex);
+   if(!job->error)job->error=std::current_exception();
+  }
+  std::lock_guard<std::mutex> lock(mutex);
+  finishLocked(job);
+ }
+ void worker(){
+  for(;;){
+   RowJob* job=nullptr;
+   {
+    std::unique_lock<std::mutex> lock(mutex);
+    ready.wait(lock,[&]{return stopping||!queue.empty();});
+    if(queue.empty())return;
+    job=queue.front();
+    ++job->users;
+   }
+   for(;;){
+    const unsigned first=job->next.fetch_add(job->chunk,std::memory_order_relaxed);
+    if(first>=job->count)break;
+    runChunk(job,first);
+   }
+   {
+    std::lock_guard<std::mutex> lock(mutex);
+    --job->users;
+    ready.notify_all();
+   }
+  }
+ }
+public:
+ RowPool(){
+  try{workers.reserve(2);}catch(const std::exception&){return;}
+  for(unsigned i=0;i<2;i++){
+   try{workers.emplace_back([this]{worker();});}catch(const std::exception&){break;}
+  }
+ }
+ RowPool(const RowPool&)=delete;RowPool& operator=(const RowPool&)=delete;
+ ~RowPool(){
+  {
+   std::lock_guard<std::mutex> lock(mutex);
+   stopping=true;
+  }
+  ready.notify_all();
+  for(auto& thread:workers)if(thread.joinable())thread.join();
+ }
+ bool usable()const{return !workers.empty();}
+ template<class F> void run(RowJob& job,F& fn){
+  job.run=[](void* context,unsigned first,unsigned end){(*static_cast<F*>(context))(first,end);};
+  job.context=&fn;
+  job.remaining=(job.count+job.chunk-1)/job.chunk;
+  {
+   std::lock_guard<std::mutex> lock(mutex);
+   if(!stopping&&!workers.empty())queue.push_back(&job);
+   ready.notify_all();
+  }
+  for(;;){
+   const unsigned first=job.next.fetch_add(job.chunk,std::memory_order_relaxed);
+   if(first>=job.count)break;
+   runChunk(&job,first);
+  }
+  std::unique_lock<std::mutex> lock(mutex);
+  // All chunks have been claimed, so no worker needs to find this stack job again.
+  eraseLocked(&job);
+  ready.wait(lock,[&]{return job.remaining==0&&job.users==0;});
+  lock.unlock();
+  if(job.error)std::rethrow_exception(job.error);
+ }
+};
+RowPool& rowPool(){static RowPool pool;return pool;}
+template<class F> void rows(unsigned count,unsigned pixels,F fn){
+ if(pixels<(1u<<20)||count<32){fn(0,count);return;}
+ auto& pool=rowPool();
+ if(!pool.usable()){fn(0,count);return;}
+ RowJob job;
+ job.count=count;
+ job.chunk=(count+31)/32;
+ pool.run(job,fn);
 }
 struct SrgbTables {
- std::array<float,256> linear{};
+ std::array<uint16_t,256> linear{};
  std::array<uint8_t,65536> encoded{};
  SrgbTables(){
   for(unsigned i=0;i<linear.size();i++){
-   const float v=i/255.f;linear[i]=v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055f,2.4f);
+   const float v=i/255.f;
+   const float linearValue=v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055f,2.4f);
+   linear[i]=uint16_t(std::lround(double(linearValue)*65535.0));
   }
   for(unsigned i=0;i<encoded.size();i++){
    const float v=i/65535.f;encoded[i]=uint8_t(std::lround(255*(v<=.0031308f?12.92f*v:1.055f*std::pow(v,1/2.4f)-.055f)));
@@ -105,8 +197,8 @@ const SrgbTables& tables(){static const SrgbTables t;return t;}
 inline void box2(const uint8_t* a,const uint8_t* b,uint8_t* dst,const SrgbTables* t){
  if(t){
   for(unsigned c=0;c<3;c++){
-   const float sum=t->linear[a[c]]+t->linear[a[4+c]]+t->linear[b[c]]+t->linear[b[4+c]];
-   dst[c]=t->encoded[size_t(std::lround(sum*(65535.f/4)))];
+   const unsigned sum=unsigned(t->linear[a[c]])+t->linear[a[4+c]]+t->linear[b[c]]+t->linear[b[4+c]];
+   dst[c]=t->encoded[(sum+2)>>2];
   }
   dst[3]=uint8_t((a[3]+a[7]+b[3]+b[7]+2)>>2);
  }else for(unsigned c=0;c<4;c++)dst[c]=uint8_t((a[c]+a[4+c]+b[c]+b[4+c]+2)>>2);
@@ -186,12 +278,12 @@ void filterMip(const uint8_t* src,uint8_t* next,unsigned w,unsigned h,bool srgb)
  }
  for(unsigned y=0;y<nh;y++)for(unsigned x=0;x<nw;x++){
   const unsigned x0=x*w/nw,x1=(x+1)*w/nw,y0=y*h/nh,y1=(y+1)*h/nh,count=(x1-x0)*(y1-y0);
-  float samples[4]{};
+  uint64_t samples[4]{};
   for(unsigned j=y0;j<y1;j++)for(unsigned i=x0;i<x1;i++)for(unsigned c=0;c<4;c++){
    const auto v=src[4ull*(j*w+i)+c];samples[c]+=t&&c!=3?t->linear[v]:v;
   }
   for(unsigned c=0;c<4;c++)next[4ull*(y*nw+x)+c]=srgb&&c!=3?
-   t->encoded[size_t(std::lround(samples[c]/count*65535.f))]:uint8_t(std::lround(samples[c]/count));
+   t->encoded[size_t((samples[c]+count/2)/count)]:uint8_t((samples[c]+count/2)/count);
  }
 }
 void appendMip(Bytes& chain,size_t& last,unsigned& w,unsigned& h,bool srgb){

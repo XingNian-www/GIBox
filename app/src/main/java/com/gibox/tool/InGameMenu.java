@@ -32,7 +32,8 @@ final class InGameMenu {
     private final int sw,sh,bar;
     private final String pkg;
     private volatile boolean closed;
-    private boolean busy,leftBound,rightBound,mounted;
+    private volatile boolean busy;
+    private boolean leftBound,rightBound,mounted;
     private float downX,downY;
     private float pressX,pressY;
     private boolean dragging;
@@ -44,6 +45,23 @@ final class InGameMenu {
     private GameMenuSession session;
     private final Map<File,Bitmap> cache=new LinkedHashMap<>();
     private long cacheBytes;
+    private volatile long modsCheckedAt;
+    // Worker-owned reusable frame bitmap and main-thread-safe retirement list.
+    private Bitmap frameBitmap;
+    private int frameWidth,frameHeight;
+    private final List<Bitmap> staleFrames=new ArrayList<>();
+    private int viewW=-1,viewH=-1;
+    private int appliedX=Integer.MIN_VALUE,appliedY=Integer.MIN_VALUE,appliedW=Integer.MIN_VALUE,appliedH=Integer.MIN_VALUE;
+    private static final java.lang.reflect.Method BITMAP_ERASE;
+    static {
+        java.lang.reflect.Method erase=null;
+        try{erase=Bitmap.class.getMethod("eraseColor",int.class);}catch(Throwable ignored){}
+        BITMAP_ERASE=erase;
+    }
+    private static void clearBitmap(Bitmap bitmap){
+        if(bitmap==null||BITMAP_ERASE==null)return;
+        try{BITMAP_ERASE.invoke(bitmap,0);}catch(Throwable ignored){}
+    }
 
     private static final class Surface extends View {
         Bitmap picture;
@@ -81,6 +99,7 @@ final class InGameMenu {
     private void mount(){
         if(mounted||closed)return;
         wm.addView(root,lp);mounted=true;
+        appliedX=lp.x;appliedY=lp.y;appliedW=lp.width;appliedH=lp.height;
     }
     private final Runnable rightHint=this::showRightHint;
     private void showRightHint(){
@@ -91,13 +110,50 @@ final class InGameMenu {
     }
     private void hide(){
         main.removeCallbacks(rightHint);
-        if(!mounted)return;
-        try{wm.removeViewImmediate(root);}catch(RuntimeException ignored){}
-        mounted=false;image.picture=null;bounds=null;
+        if(mounted){
+            try{wm.removeViewImmediate(root);}catch(RuntimeException ignored){}
+            mounted=false;
+        }
+        appliedX=appliedY=appliedW=appliedH=Integer.MIN_VALUE;
+        image.picture=null;image.invalidate();bounds=null;
+        drainStale();
+        releaseFrameAsync();
+    }
+    private void releaseFrameAsync(){
+        worker.execute(()->{
+            Bitmap current=frameBitmap;frameBitmap=null;frameWidth=frameHeight=0;
+            List<Bitmap> all=new ArrayList<>();
+            if(current!=null)all.add(current);
+            synchronized(staleFrames){if(!staleFrames.isEmpty()){all.addAll(staleFrames);staleFrames.clear();}}
+            if(all.isEmpty())return;
+            main.post(()->{
+                for(Bitmap bitmap:all){
+                    if(bitmap==image.picture){synchronized(staleFrames){staleFrames.add(bitmap);}continue;}
+                    try{bitmap.recycle();}catch(Throwable ignored){}
+                }
+                drainStale();
+            });
+        });
+    }
+    private void retireFrame(Bitmap bitmap){
+        if(bitmap==null)return;
+        synchronized(staleFrames){staleFrames.add(bitmap);}
+    }
+    private void drainStale(){
+        synchronized(staleFrames){
+            Iterator<Bitmap> it=staleFrames.iterator();
+            while(it.hasNext()){
+                Bitmap bitmap=it.next();
+                if(bitmap==image.picture)continue;
+                it.remove();
+                try{bitmap.recycle();}catch(Throwable ignored){}
+            }
+        }
     }
     void open(KeyBinds.KeySet keys,Variants variants,Map<String,Integer> initial,String code,int mods){
         if(code==null)mount();
         busy=true;
+        modsCheckedAt=0;
         worker.execute(()->{
             if(closed)return;
             try{
@@ -123,7 +179,8 @@ final class InGameMenu {
     }
     private void layout(){
         lp.x=Math.max(0,Math.min(sw-lp.width,lp.x));lp.y=Math.max(0,Math.min(sh-lp.height,lp.y));
-        try{wm.updateViewLayout(root,lp);}catch(RuntimeException e){close();}
+        if(mounted&&lp.x==appliedX&&lp.y==appliedY&&lp.width==appliedW&&lp.height==appliedH)return;
+        try{wm.updateViewLayout(root,lp);appliedX=lp.x;appliedY=lp.y;appliedW=lp.width;appliedH=lp.height;}catch(RuntimeException e){close();}
     }
     private boolean touch(View v,MotionEvent e){
         if(!leftBound && !rightBound)return false;
@@ -181,9 +238,13 @@ final class InGameMenu {
                 Map<String,Object> result=code==null ? session.frame(click,null,NativeBridge::menu2d)
                     : session.press(code,mods,NativeBridge::menu2d);
                 if(closed)return;
-                if (!Control.activeMods(Control.load(pkg)).contains(name)) {
-                    main.post(this::close);
-                    return;
+                long now=System.currentTimeMillis();
+                if(modsCheckedAt==0L||now-modsCheckedAt>=1000L){
+                    modsCheckedAt=now;
+                    if (!Control.activeMods(Control.load(pkg)).contains(name)) {
+                        main.post(this::close);
+                        return;
+                    }
                 }
                 try{session.publish(result);}catch(Exception err){android.util.Log.e("GIBox","形变参数写入失败",err);}
                 for(Object item:Json.arr(result.get("keys"),"keys",0,8192)){
@@ -205,7 +266,7 @@ final class InGameMenu {
                         if(closed)return;
                         busy=false;
                         if(!finalChanges.isEmpty())listener.changed(finalChanges);
-                        if(manual){image.picture=null;image.invalidate();bounds=null;title.setText("⋮ 请按 MOD 原显隐键");}
+                        if(manual){image.picture=null;image.invalidate();bounds=null;releaseFrameAsync();title.setText("⋮ 请按 MOD 原显隐键");}
                         else hide();
                     });
                     return;
@@ -219,16 +280,65 @@ final class InGameMenu {
                 }
                 float scale=Math.min(1536f/box.width(),1536f/box.height());
                 Json.check(scale>0 && Float.isFinite(scale),"菜单范围无效");
-                picture=Bitmap.createBitmap(Math.max(1,Math.round(box.width()*scale)),Math.max(1,Math.round(box.height()*scale)),Bitmap.Config.ARGB_8888);
+                int targetW=Math.max(1,Math.round(box.width()*scale)),targetH=Math.max(1,Math.round(box.height()*scale));
+                if(frameBitmap!=null&&frameWidth==targetW&&frameHeight==targetH){
+                    picture=frameBitmap;
+                }else{
+                    if(frameBitmap!=null)retireFrame(frameBitmap);
+                    frameBitmap=Bitmap.createBitmap(targetW,targetH,Bitmap.Config.ARGB_8888);
+                    frameWidth=targetW;frameHeight=targetH;
+                    picture=frameBitmap;
+                }
+                clearBitmap(picture);
                 Canvas c=new Canvas(picture);c.scale(picture.getWidth()/box.width(),picture.getHeight()/box.height());c.translate(-box.left,-box.top);
                 Paint p=new Paint(Paint.FILTER_BITMAP_FLAG);
+                Paint shapePaint=new Paint(Paint.ANTI_ALIAS_FLAG);
                 boolean painted=false;
                 for(int i=0;i<quads.size();i++){
                     if(closed)return;
-                    String key=Json.str(Json.obj(quads.get(i),"quad").get("texture"),"texture",1024);
+                    Map<String,Object> q=Json.obj(quads.get(i),"quad");
+                    String key=Json.str(q.get("texture"),"texture",1024);
                     File layer=session.texture(key);
                     if(layer==null)continue;
-                    c.drawBitmap(load(layer),null,rects.get(i),p);
+                    Bitmap bmp=load(layer);
+                    RectF dst=rects.get(i);
+                    Object atlasObj=q.get("atlas");
+                    if(atlasObj instanceof Map){
+                        Map<String,Object> a=Json.obj(atlasObj,"atlas");
+                        int slot=(int)Json.integer(a.get("slot"),"slot",1,256);
+                        int cols=(int)Json.integer(a.get("cols"),"cols",1,32);
+                        int rows=(int)Json.integer(a.get("rows"),"rows",1,32);
+                        int selected=(int)Json.integer(a.get("selected"),"selected",-1,256);
+                        int count=(int)Json.integer(a.get("count"),"count",0,256);
+                        boolean hovered=Boolean.TRUE.equals(a.get("hovered"));
+                        if(hovered){
+                            float r=Math.min(dst.width(),dst.height())*0.16f;
+                            shapePaint.setStyle(Paint.Style.FILL);shapePaint.setColor(0x22ffc043);
+                            c.drawRoundRect(dst,r,r,shapePaint);
+                            shapePaint.setStyle(Paint.Style.STROKE);shapePaint.setStrokeWidth(Math.max(1.5f,dst.width()*0.015f));
+                            shapePaint.setColor(0xd0ffc043);c.drawRoundRect(dst,r,r,shapePaint);
+                        }
+                        int cw=Math.max(1,bmp.getWidth()/cols),ch=Math.max(1,bmp.getHeight()/rows);
+                        int col=(slot-1)%cols,row=(slot-1)/cols;
+                        Rect src=new Rect(col*cw,row*ch,Math.min(bmp.getWidth(),(col+1)*cw),Math.min(bmp.getHeight(),(row+1)*ch));
+                        float side=Math.min(dst.width(),dst.height())*0.76f;
+                        float cx=dst.centerX(),cy=dst.top+dst.height()*0.41f;
+                        c.drawBitmap(bmp,src,new RectF(cx-side*0.5f,cy-side*0.5f,cx+side*0.5f,cy+side*0.5f),p);
+                        if(count>=2){
+                            float stride=Math.min(dst.width()*0.81f/count,dst.width()*0.14f);
+                            float dotY=dst.top+dst.height()*0.853f;
+                            float baseR=Math.max(2f,dst.width()*0.028f);
+                            shapePaint.setStyle(Paint.Style.FILL);
+                            for(int idx=0;idx<count;idx++){
+                                float dotX=cx+(idx-(count-1)*0.5f)*stride;
+                                boolean active=idx==selected;
+                                shapePaint.setColor(active?0xffffc043:0xffa7bddb);
+                                c.drawCircle(dotX,dotY,active?baseR*1.32f:baseR,shapePaint);
+                            }
+                        }
+                    }else{
+                        c.drawBitmap(bmp,null,dst,p);
+                    }
                     painted=true;
                 }
                 Json.check(painted,"未找到菜单图层，请检查 MOD 资源");
@@ -241,11 +351,19 @@ final class InGameMenu {
                 busy=false;leftBound=canLeft;rightBound=canRight;bounds=box;
                 float scale=Math.min(sw*0.68f/box.width(),sh*0.72f/box.height());
                 int w=Math.max(1,Math.round(box.width()*scale)),h=Math.max(1,Math.round(box.height()*scale));
-                lp.width=Math.max(w,Math.min(sw,bar*5));lp.height=h+bar;
-                int padding=(lp.width-w)/2;
-                LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(w,h);size.leftMargin=padding;image.setLayoutParams(size);
+                int panelW=Math.max(w,Math.min(sw,bar*5));
+                boolean resize=lp.width!=panelW||lp.height!=h+bar||viewW!=w||viewH!=h;
+                if(resize){
+                    lp.width=panelW;lp.height=h+bar;
+                    int padding=(lp.width-w)/2;
+                    LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(w,h);size.leftMargin=padding;image.setLayoutParams(size);
+                    viewW=w;viewH=h;
+                    try{mount();layout();}catch(RuntimeException e){fail(e);close();return;}
+                }else if(!mounted){
+                    try{mount();}catch(RuntimeException e){fail(e);close();return;}
+                }
                 image.picture=frame;image.invalidate();
-                try{mount();layout();}catch(RuntimeException e){fail(e);close();return;}
+                drainStale();
                 String hint=touchHint();
                 if(click!=null){
                     hint="click".equals(click.get("type"))?("right".equals(click.get("button"))?"右键":"左键"):"左键拖动";

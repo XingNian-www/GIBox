@@ -180,6 +180,9 @@ final class MenuPackage {
             }
             if(fileEntries.isEmpty()||resMap.isEmpty()){remove(menuDir);return false;}
             Map<String,Object> doc=Json.of("format","gibox-menu2d","version",1,"main",mainNs,"files",fileEntries,"resources",resMap);
+            // Menu2DScreen expands collapsed KeyBundles (manifest variable -> raw INI members) from menu.json.
+            Map<String,Object> bundles=menuBundles(outDir);
+            if(bundles!=null)doc.put("bundles",bundles);
             write(menuDir,"menu.json",text(Json.write(doc)));
             log.append("2D 菜单：已打包 ").append(fileEntries.size()).append(" 个 INI、").append(copiedAssets.size()).append(" 张菜单贴图（可在详情页打开交互式 2D 菜单）\n");
             return true;
@@ -188,5 +191,22 @@ final class MenuPackage {
             try{remove(new File(outDir,"menu2d"));}catch(Exception ignored){}
             return false;
         }
+    }
+    /** The "bundles" object read by Menu2DScreen.kt: {name: {members: [...], presets: [[...]]}}, the same shape as
+     *  KeyBinds.writeJson. Empty (and omitted) when the package has no KeyBundles. */
+    private static Map<String,Object> menuBundles(File outDir){
+        Map<String,KeyBinds.Bundle> bundles=null;
+        try{
+            File keys=new File(outDir,KeyBinds.FILE);
+            if(keys.isFile())bundles=KeyBinds.readJson(keys).bundles;
+        }catch(Exception ignored){}
+        if(bundles==null||bundles.isEmpty())return null;
+        Map<String,Object> out=new LinkedHashMap<>();
+        for(KeyBinds.Bundle bundle:bundles.values()){
+            List<Object> presets=new ArrayList<>(bundle.presets.size());
+            for(List<Integer> row:bundle.presets)presets.add(new ArrayList<Object>(row));
+            out.put(bundle.name,Json.of("members",new ArrayList<Object>(bundle.members),"presets",presets));
+        }
+        return out;
     }
 }

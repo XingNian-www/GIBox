@@ -156,6 +156,7 @@ struct Module {
                                const std::vector<uint32_t>& functions,const Insertions& after,
                                const Replacements& replace,uint32_t output=0)const{
   std::vector<uint32_t> code(source.begin(),source.begin()+5);
+  code.reserve(source.size()+128);
   code[3]=bounds;
   for(size_t i=0;i<instructions.size();++i){
    if(i==types){code.insert(code.end(),annotations.begin(),annotations.end());}
@@ -487,6 +488,7 @@ struct Patch : Module {
       !load(instructions[at+3],vec3,q[5][1]))continue;
    const auto selected=at+3;
    auto write=selected+1;
+   if(write+2>=instructions.size())continue;
    if(lit.lanes){
     const auto& packedColor=instructions[write+1];
     if(!load(instructions[write],vec4,lit.pointer)||!packedColor.is(SpvOpVectorShuffle,9)||packedColor[1]!=vec4||

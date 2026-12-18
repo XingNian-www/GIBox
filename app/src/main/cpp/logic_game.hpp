@@ -21,6 +21,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 
@@ -29,9 +31,93 @@ namespace ms {
 inline std::string logicPersistFile(const std::string& shared,const std::string& name){
  return shared+"/logic-persist/"+name+".json";
 }
+// PC d3dx_user.ini compatibility (read fallback / export). Lines are "$\\ns\\var = <float>" under [Constants], or
+// "$var = <float>" mapped into mainNs. Bounded so a corrupt or huge file cannot exhaust memory.
+inline std::map<std::string,float> readD3dxUserIni(const std::string& path,const std::string& mainNs){
+ std::map<std::string,float> out;
+ if(path.empty())return out;
+ std::string source;
+ try{
+  if(!exists(path))return out;
+  std::error_code ec;
+  const auto size=std::filesystem::file_size(path,ec);
+  if(ec||size>1024*1024)return out;
+  source=text(path);
+ }catch(const std::exception&){return out;}
+ if(source.compare(0,3,"\xef\xbb\xbf")==0)source.erase(0,3);
+ const std::string prefix=mainNs.empty()?std::string():"$\\"+migoto::lower(mainNs)+"\\";
+ bool inConstants=false;
+ size_t entries=0;
+ for(size_t begin=0;begin<source.size()&&entries<4096;){
+  auto end=source.find('\n',begin);
+  if(end==std::string::npos)end=source.size();
+  std::string line=trim(source.substr(begin,end-begin));
+  begin=end+1;
+  if(line.empty()||line[0]==';'||line[0]=='#')continue;
+  if(line[0]=='['){
+   const auto close=line.find(']');
+   inConstants=close!=std::string::npos&&migoto::lower(trim(line.substr(1,close-1)))=="constants";
+   continue;
+  }
+  if(!inConstants)continue;
+  const auto eq=line.find('=');
+  if(eq==std::string::npos||eq==0)continue;
+  std::string key=trim(line.substr(0,eq));
+  std::string value=trim(line.substr(eq+1));
+  for(;;){
+   const auto space=key.find_first_of(" \t");
+   if(space==std::string::npos)break;
+   const auto first=migoto::lower(key.substr(0,space));
+   if(first!="global"&&first!="persist")break;
+   key=trim(key.substr(space+1));
+  }
+  const auto comment=value.find_first_of(";#");
+  if(comment!=std::string::npos)value=trim(value.substr(0,comment));
+  if(key.size()<2||key[0]!='$'||value.empty())continue;
+  char* tail=nullptr;
+  const float number=std::strtof(value.c_str(),&tail);
+  if(!tail||tail==value.c_str()||*tail!='\0'||!std::isfinite(number))continue;
+  std::string full=migoto::lower(key);
+  if(full[1]=='\\'){
+   if(full.size()<4)continue;
+  }else{
+   full=mainNs.empty()?full:prefix+full.substr(1);
+  }
+  out[full]=number;
+  ++entries;
+ }
+ return out;
+}
+inline std::string d3dxUserIniText(const std::map<std::string,float>& values){
+ std::string out="[Constants]\n";
+ out.reserve(out.size()+std::min<size_t>(values.size(),4096)*32);
+ size_t entries=0;
+ for(const auto& kv:values){
+  if(entries>=4096)break;
+  if(kv.first.size()<2||kv.first[0]!='$'||!std::isfinite(kv.second))continue;
+  char number[32];std::snprintf(number,sizeof number,"%.9g",double(kv.second));
+  out+=kv.first+" = "+number+"\n";
+  ++entries;
+ }
+ return out;
+}
 inline std::map<std::string,float> readLogicPersist(const std::string& file,const std::string& main,std::string* different=nullptr,
                                                   std::map<std::string,uint64_t>* appEdits=nullptr){
- if(!exists(file))return {};
+ if(!exists(file)){
+  // No JSON persist file yet: fall back to a PC d3dx_user.ini beside it, then in its parent directory.
+  const auto slash=file.find_last_of("/\\");
+  if(slash!=std::string::npos){
+   const std::string dir=file.substr(0,slash);
+   auto values=readD3dxUserIni(dir+"/d3dx_user.ini",main);
+   if(!values.empty())return values;
+   const auto parentSlash=dir.find_last_of("/\\");
+   if(parentSlash!=std::string::npos){
+    values=readD3dxUserIni(dir.substr(0,parentSlash)+"/d3dx_user.ini",main);
+    if(!values.empty())return values;
+   }
+  }
+  return {};
+ }
  const auto j=JsonParser(text(file)).parse();
  require(j.type==Json::Object&&j.at("format").type==Json::String&&j.at("format").string=="gibox-logic-persist","不是持久变量文件");
  const auto& ns=j.at("main");
@@ -55,7 +141,9 @@ inline std::map<std::string,float> readLogicPersist(const std::string& file,cons
 }
 inline std::string logicPersistText(const std::string& main,const std::map<std::string,float>& values,
                                     const std::map<std::string,uint64_t>& appEdits={}){
- std::string out="{\"format\":\"gibox-logic-persist\",\"version\":1,\"main\":"+quote(main)+",\"values\":{";
+ const std::string quotedMain=quote(main);
+ std::string out="{\"format\":\"gibox-logic-persist\",\"version\":1,\"main\":"+quotedMain+",\"values\":{";
+ out.reserve(out.size()+(values.size()+appEdits.size())*32+16);
  bool first=true;
  for(const auto& kv:values){
   if(!std::isfinite(kv.second))continue;
@@ -164,9 +252,8 @@ public:
  void present(double seconds,bool preHandled=false){engine.frame(seconds,preHandled);stats.presents++;}
  void releasePublicReferences(){engine.releasePublicReferences();}
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
- RelatedDraw observe(migoto::DrawInfo d,migoto::DrawUndo* undo=nullptr){
-  d.packedSkinInputs=true;
-  auto r=engine.draw(d,undo);
+ RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
+  auto r=engine.draw(d,undo,true);
   if(!r.customShaders.empty()||!r.shaderCalls.empty()||!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()||r.unsupported){
    auto problems=std::move(r.unsupportedCommands);
    for(const auto& shader:r.shaderCalls){problems.push_back("run = "+shader+"：蒙皮关联阶段无法执行 CustomShader");}

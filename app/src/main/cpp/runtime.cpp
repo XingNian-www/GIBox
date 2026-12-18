@@ -1813,9 +1813,22 @@ struct Runtime::Impl {
    if(lodMeshes.empty()||(!hit&&!lodCache.begin(owner)))return;
   }
   if(hit){log("vulkan-lod-cache",owner+" hit");return;}
-  worker.post([this,owner]{
+  const unsigned charId=ch.config;
+  worker.post([this,owner,charId]{
    LodRigCache::Snapshot rigs;
-   try{rigs=std::make_shared<LodRigs>(fullRig(shared+"/offline-skeletons.json",owner));}
+   try{
+    auto loaded=fullRig(shared+"/offline-skeletons.json",owner);
+    if(loaded.empty()&&charId){
+     const auto libFile=boneRoot+"/"+libraryDirOf(charId,owner)+"/skeleton.json";
+     if(exists(libFile)){
+      std::string chain;auto recs=readSkeleton(libFile,&chain);
+      if(chainAvatar(chain)==owner){
+       for(auto& rec:recs)if(!lowerLod(rec.target.mesh))loaded.push_back(std::move(rec));
+      }
+     }
+    }
+    rigs=std::make_shared<LodRigs>(std::move(loaded));
+   }
    catch(const std::exception& ex){log("vulkan-lod-library",ex.what());}
    std::lock_guard<std::mutex> lock(sm);
    lodCache.finish(owner,rigs);
@@ -1856,15 +1869,21 @@ struct Runtime::Impl {
    if(next>(1u<<20))return {};
   }
   Owned roots;bool same=false;
+  std::optional<std::vector<uint16_t>> boneMap;
   try{
    Ptr ba=bonesGet(r);if(ba)pin(roots,ba);auto bones=pointers(ba,512);
    Ptr binds=e.get(abi::getBindposes,mesh);if(binds)pin(roots,binds);
    std::vector<std::string> names;
    for(auto b:bones){if(!alive(b))break;names.push_back(name(b));}
-   same=names.size()==fp.bones&&lodPalette(*full,names,arrayBytes(binds,64,512))&&meshGet(r)==mesh;
+   if(names.size()==fp.bones&&meshGet(r)==mesh){
+    boneMap=lodBoneMap(*full,names,arrayBytes(binds,64,512));
+    same=boneMap.has_value();
+   }
   }catch(...){freeOwned(roots);throw;}
   freeOwned(roots);
-  layout+=" bones="+std::to_string(fp.bones)+"/"+std::to_string(full->target.bones)+(same?" lod-ready":" palette-mismatch");
+  if(same&&!boneMap->empty())route.evidence.boneMap=std::make_shared<std::vector<uint16_t>>(std::move(*boneMap));
+  layout+=" bones="+std::to_string(fp.bones)+"/"+std::to_string(full->target.bones)
+        +(same?(route.evidence.boneMap?" lod-remap":" lod-ready"):" palette-mismatch");
   if(!same)return {};
   return route;
  }
@@ -2065,6 +2084,7 @@ struct Runtime::Impl {
  void forceLodPinNow(){
   unsigned kicked=0;
   if(lodApiReady()){
+   std::set<Ptr> done;
    for(auto& [loader,pin]:lodPins){
     if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native)continue;
     bool hasLower=false;
@@ -2073,10 +2093,24 @@ struct Runtime::Impl {
      const Ptr mesh=meshGet(r);
      if(alive(mesh)&&lowerLod(fingerprint(mesh,true).mesh)){hasLower=true;break;}
     }
-    if(hasLower){
+    if(hasLower&&done.insert(loader).second){
      try{e.call<void>(abi::lodResume,loader,Ptr(0));e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));++kicked;}
      catch(const std::exception& ex){log("lod-pin-error",pin.where+"：强制重锁失败："+ex.what());}
     }
+   }
+   if(!kicked&&ch.entity){
+    try{
+     for(Ptr r:worldRenderers()){
+      if(!alive(r)||!skinnedRenderer(r))continue;
+      const Ptr mesh=meshGet(r);
+      if(!alive(mesh)||!lowerLod(fingerprint(mesh,true).mesh))continue;
+      for(const auto& [loader,where]:lodLoadersOf(r)){
+       if(!alive(loader)||!done.insert(loader).second)continue;
+       try{e.call<void>(abi::lodResume,loader,Ptr(0));e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));++kicked;}
+       catch(const std::exception& ex){log("lod-pin-error",where+"：强制重锁失败："+ex.what());}
+      }
+     }
+    }catch(const std::exception&){}
    }
   }
   lodSearched.clear();lodNoneSaid.clear();lodChecks.clear();

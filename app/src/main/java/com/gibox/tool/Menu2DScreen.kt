@@ -80,6 +80,25 @@ private data class Menu2dPackage(
     val manifest: ModelManifest?,
     val variants: Variants?,
     val staticGuide: Boolean,
+) {
+    val engineSession = Menu2dEngineSession()
+}
+
+private class Menu2dEngineSession {
+    val id: String = java.util.UUID.randomUUID().toString()
+    var loaded = false
+    var omitFiles = true
+}
+
+private class Menu2dCursorRef(var value: Pair<Float, Float> = 0.5f to 0.5f)
+
+private data class Menu2dAtlas(
+    val slot: Int,
+    val cols: Int,
+    val rows: Int,
+    val selected: Int,
+    val count: Int,
+    val hovered: Boolean,
 )
 
 private data class Menu2dQuad(
@@ -90,6 +109,7 @@ private data class Menu2dQuad(
     val texture: String,
     val shader: String,
     val slot: String,
+    val atlas: Menu2dAtlas? = null,
 )
 
 private data class Menu2dKey(
@@ -107,6 +127,7 @@ private data class Menu2dFrame(
     val vars: Map<String, Double>,
     val notes: List<String>,
     val error: String?,
+    val persistVars: List<String> = emptyList(),
 )
 
 private fun loadMenu2dPackage(modelDir: File): Menu2dPackage {
@@ -300,16 +321,22 @@ private fun runMenu2dEngine(
     virtualHeight: Int = 1080,
 ): Menu2dFrame {
     val req = JSONObject()
+    val session = pkg.engineSession
+    req.put("keyboardSession", session.id)
     req.put("main", pkg.main)
     req.put("width", virtualWidth)
     req.put("height", virtualHeight)
     req.put("forceActive", true)
     req.put("autoOpen", autoOpen)
-    val filesArr = JSONArray()
-    for (f in pkg.files) {
-        filesArr.put(JSONObject().put("namespace", f.namespace).put("text", f.text))
+    fun putFiles(target: JSONObject) {
+        val filesArr = JSONArray()
+        for (f in pkg.files) {
+            filesArr.put(JSONObject().put("namespace", f.namespace).put("text", f.text))
+        }
+        target.put("files", filesArr)
     }
-    req.put("files", filesArr)
+    val sendFiles = !session.loaded || !session.omitFiles
+    if (sendFiles) putFiles(req)
     if (allVars.isNotEmpty()) {
         val obj = JSONObject()
         for ((k, v) in allVars) obj.put(k, v)
@@ -329,9 +356,23 @@ private fun runMenu2dEngine(
         for (a in actions) actArr.put(a)
         req.put("actions", actArr)
     }
-    val rawReply = NativeBridge.menu2d(req.toString())
-    val reply = JSONObject(rawReply)
-    if (!reply.optBoolean("ok", false)) {
+    var reply = JSONObject(NativeBridge.menu2d(req.toString()))
+    var includedFiles = sendFiles
+    if (!includedFiles) {
+        val sessionMissing = reply.optBoolean("sessionMissing", false)
+        val reason = reply.optString("reason", "")
+        val filesRejected = !reply.optBoolean("ok", false) && reason.contains("files", ignoreCase = true)
+        if (sessionMissing || filesRejected) {
+            // Native worker lost the cached engine (or is older): resend files once.
+            if (!sessionMissing) session.omitFiles = false
+            putFiles(req)
+            includedFiles = true
+            reply = JSONObject(NativeBridge.menu2d(req.toString()))
+        }
+    }
+    val ok = reply.optBoolean("ok", false)
+    if (ok) session.loaded = true else if (includedFiles) session.loaded = false
+    if (!ok) {
         return Menu2dFrame(
             emptyList(), emptyList(), allVars, emptyMap(), emptyList(),
             reply.optString("reason", "2D 菜单执行失败"),
@@ -341,6 +382,17 @@ private fun runMenu2dEngine(
     val qArr = reply.optJSONArray("quads") ?: JSONArray()
     for (i in 0 until qArr.length()) {
         val q = qArr.getJSONObject(i)
+        val aObj = q.optJSONObject("atlas")
+        val atlas = if (aObj != null) {
+            Menu2dAtlas(
+                slot = aObj.optInt("slot", 1).coerceAtLeast(1),
+                cols = aObj.optInt("cols", 1).coerceAtLeast(1),
+                rows = aObj.optInt("rows", 1).coerceAtLeast(1),
+                selected = aObj.optInt("selected", -1),
+                count = aObj.optInt("count", 0),
+                hovered = aObj.optBoolean("hovered", false),
+            )
+        } else null
         quads.add(
             Menu2dQuad(
                 x = q.optDouble("x", 0.0).toFloat(),
@@ -350,6 +402,7 @@ private fun runMenu2dEngine(
                 texture = q.optString("texture", ""),
                 shader = q.optString("shader", ""),
                 slot = q.optString("slot", ""),
+                atlas = atlas,
             )
         )
     }
@@ -389,7 +442,10 @@ private fun runMenu2dEngine(
     val notes = ArrayList<String>()
     val nArr = reply.optJSONArray("notes") ?: JSONArray()
     for (i in 0 until nArr.length()) notes.add(nArr.getString(i))
-    return Menu2dFrame(quads, keys, outAll, outVars, notes, null)
+    val persistVars = ArrayList<String>()
+    val pArr = reply.optJSONArray("persistVars") ?: JSONArray()
+    for (i in 0 until pArr.length()) persistVars.add(pArr.getString(i))
+    return Menu2dFrame(quads, keys, outAll, outVars, notes, null, persistVars)
 }
 
 /** Expand current manifest variable choices (including collapsed KeyBundles) to raw INI variable values. */
@@ -463,7 +519,7 @@ internal fun Menu2DScreen(state: AppState, name: String) {
     var pkg by remember(modelDir) { mutableStateOf<Menu2dPackage?>(null) }
     var frame by remember(modelDir) { mutableStateOf<Menu2dFrame?>(null) }
     var error by remember(modelDir) { mutableStateOf<String?>(null) }
-    var cursor by remember(modelDir) { mutableStateOf(0.5f to 0.5f) }
+    val cursor = remember(modelDir) { Menu2dCursorRef() }
     var syncedSummary by remember(modelDir) { mutableStateOf("") }
     var resPreset by remember(modelDir) { mutableStateOf("auto") }
     var activeSize by remember(modelDir) { mutableStateOf(1920 to 1080) }
@@ -495,7 +551,7 @@ internal fun Menu2DScreen(state: AppState, name: String) {
 
     fun dispatch(
         actions: List<JSONObject>,
-        nextCursor: Pair<Float, Float> = cursor,
+        nextCursor: Pair<Float, Float> = cursor.value,
         autoOpen: Boolean = false,
         reset: Boolean = false,
         presetOverride: String = resPreset,
@@ -505,7 +561,7 @@ internal fun Menu2DScreen(state: AppState, name: String) {
         val m = mod ?: return
         scope.launch {
             engineLock.withLock {
-                cursor = nextCursor
+                cursor.value = nextCursor
                 val currentChoices = p.variants?.let { state.variantChoices(it, name) }.orEmpty()
                 val allVars = if (reset) emptyMap() else frame?.allVars.orEmpty()
                 val seedVars = if (reset || allVars.isEmpty()) expandToIniVars(p, currentChoices) else emptyMap()
@@ -548,13 +604,26 @@ internal fun Menu2DScreen(state: AppState, name: String) {
                     error = null
                     activeSize = chosenSize
                     ensureQuadsDecoded(p, next.quads)
+                    val prevFrame = frame
                     frame = next
                     val missing = next.quads.filter { it.texture.lowercase() !in bitmaps }
                     if (missing.isNotEmpty()) {
                         val first = missing.first()
                         error = "${missing.size} 个图层缺少贴图或解码失败：${first.slot} · ${first.texture}。请重新转换或检查原图。"
                     }
-                    val changed = extractManifestChanges(p, next.vars, currentChoices)
+                    val changed = extractManifestChanges(p, next.vars, currentChoices).toMutableMap()
+                    if (changed.isEmpty() && (p.manifest == null || p.manifest.vars.isEmpty()) && prevFrame != null && actions.isNotEmpty()) {
+                        val candidates = next.persistVars.ifEmpty { next.vars.keys.toList() }
+                        for (varName in candidates) {
+                            if (!varName.startsWith("$") || varName.length <= 1) continue
+                            val rawNext = next.vars[varName] ?: continue
+                            val intNext = rawNext.roundToInt()
+                            if (kotlin.math.abs(rawNext - intNext) >= 1e-4 || kotlin.math.abs(intNext) > 1000000) continue
+                            val rawPrev = prevFrame.vars[varName]
+                            val intPrev = if (rawPrev != null && kotlin.math.abs(rawPrev - rawPrev.roundToInt()) < 1e-4) rawPrev.roundToInt() else null
+                            if (intNext != intPrev) changed[varName] = intNext
+                        }
+                    }
                     if (changed.isNotEmpty()) {
                         state.setVariables(m, changed)
                         syncedSummary = "已同步：" + changed.entries.joinToString("，") { "${it.key.removePrefix("$")}=${it.value}" }
@@ -716,12 +785,53 @@ internal fun Menu2DScreen(state: AppState, name: String) {
                         val dstH = (q.h * viewport.virtualH * scale).roundToInt().coerceAtLeast(1)
                         val img = bitmaps[q.texture.lowercase()]
                         if (img != null) {
-                            drawImage(
-                                image = img,
-                                dstOffset = IntOffset(dstX, dstY),
-                                dstSize = IntSize(dstW, dstH),
-                                filterQuality = FilterQuality.Medium,
-                            )
+                            val atlas = q.atlas
+                            if (atlas != null && atlas.cols >= 1 && atlas.rows >= 1) {
+                                if (atlas.hovered) {
+                                    drawRect(
+                                        color = Color(0x28FFC043),
+                                        topLeft = Offset(dstX.toFloat(), dstY.toFloat()),
+                                        size = Size(dstW.toFloat(), dstH.toFloat()),
+                                    )
+                                }
+                                val cw = (img.width / atlas.cols).coerceAtLeast(1)
+                                val ch = (img.height / atlas.rows).coerceAtLeast(1)
+                                val col = (atlas.slot - 1) % atlas.cols
+                                val row = (atlas.slot - 1) / atlas.cols
+                                val side = (minOf(dstW, dstH) * 0.76f).roundToInt().coerceAtLeast(1)
+                                val iconX = dstX + (dstW - side) / 2
+                                val iconY = dstY + (dstH * 0.41f - side * 0.5f).roundToInt()
+                                drawImage(
+                                    image = img,
+                                    srcOffset = IntOffset(col * cw, row * ch),
+                                    srcSize = IntSize(cw.coerceAtMost(img.width - col * cw), ch.coerceAtMost(img.height - row * ch)),
+                                    dstOffset = IntOffset(iconX, iconY),
+                                    dstSize = IntSize(side, side),
+                                    filterQuality = FilterQuality.Medium,
+                                )
+                                if (atlas.count >= 2) {
+                                    val stride = minOf(dstW * 0.81f / atlas.count, dstW * 0.14f)
+                                    val dotY = dstY + dstH * 0.853f
+                                    val baseR = maxOf(2f, dstW * 0.028f)
+                                    val cx = dstX + dstW * 0.5f
+                                    for (idx in 0 until atlas.count) {
+                                        val dotX = cx + (idx - (atlas.count - 1) * 0.5f) * stride
+                                        val active = idx == atlas.selected
+                                        drawCircle(
+                                            color = if (active) Color(0xFFFFC043) else Color(0xFFA7BDDB),
+                                            radius = if (active) baseR * 1.32f else baseR,
+                                            center = Offset(dotX, dotY),
+                                        )
+                                    }
+                                }
+                            } else {
+                                drawImage(
+                                    image = img,
+                                    dstOffset = IntOffset(dstX, dstY),
+                                    dstSize = IntSize(dstW, dstH),
+                                    filterQuality = FilterQuality.Medium,
+                                )
+                            }
                         } else {
                             drawRect(
                                 color = Color(0x44FFFFFF),
@@ -800,7 +910,7 @@ internal fun Menu2DScreen(state: AppState, name: String) {
                                 )
                                 .clickable {
                                     resPreset = presetKey
-                                    dispatch(emptyList(), cursor, autoOpen = false, reset = false, presetOverride = presetKey)
+                                    dispatch(emptyList(), cursor.value, autoOpen = false, reset = false, presetOverride = presetKey)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                         ) {
@@ -815,13 +925,15 @@ internal fun Menu2DScreen(state: AppState, name: String) {
             }
 
             // Non-mouse [Key*] triggers exposed by the 2D menu's INI logic.
-            val nonMouseKeys = currentFrame?.keys?.filterNot { it.mouse }.orEmpty()
-            if (nonMouseKeys.isNotEmpty()) {
-                val parsedMenuChords = remember(nonMouseKeys) {
-                    nonMouseKeys.map { k ->
-                        k to k.binds.mapNotNull { KeyBinds.KeyChord.parse(it) }.filterNot { it.mouse }
-                    }
+            val nonMouseKeys = remember(currentFrame) {
+                currentFrame?.keys?.filterNot { it.mouse }.orEmpty()
+            }
+            val parsedMenuChords = remember(currentFrame) {
+                nonMouseKeys.map { k ->
+                    k to k.binds.mapNotNull { KeyBinds.KeyChord.parse(it) }.filterNot { it.mouse }
                 }
+            }
+            if (nonMouseKeys.isNotEmpty()) {
                 val boundForMenuMods = remember(parsedMenuChords, menuHeldMods) {
                     val s = LinkedHashSet<String>()
                     for ((_, chords) in parsedMenuChords) {

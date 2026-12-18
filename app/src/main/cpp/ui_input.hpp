@@ -62,6 +62,7 @@ class UiInput {
  uint64_t sequence=0;
  uint64_t focus=0;
  uint64_t viewport=0;
+ float wheelValue=0.f;
  static constexpr size_t capacity=128;
  static double clock(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
  void remember(bool reset=false){
@@ -104,7 +105,17 @@ public:
    });
    if(hit!=actions.rend()){pendingAction=*hit;ownsButton=true;return;}
   }
+  // Right (2), middle (4) and side (5/6) buttons fall through and record normal button edges.
   if(buttons[code]!=pressed){buttons[code]=pressed;remember();}
+ }
+ void wheel(float delta){
+  if(!std::isfinite(delta))return;
+  std::lock_guard<std::mutex> lock(mutex);
+  wheelValue+=delta;
+ }
+ float wheelDelta(){
+  std::lock_guard<std::mutex> lock(mutex);
+  return wheelValue;
  }
  void window(unsigned width,unsigned height,unsigned dpi=96,std::array<unsigned,4> insets={}){
   std::lock_guard<std::mutex> lock(mutex);
@@ -130,7 +141,7 @@ public:
  }
  void reset(){
   std::lock_guard<std::mutex> lock(mutex);
-  ++focus;pointer.valid=false;buttons.reset();remember(true);
+  ++focus;pointer.valid=false;buttons.reset();wheelValue=0.f;remember(true);
   regions.clear();actions.clear();pendingAction.reset();ownsButton=false;
  }
  UiPointer position(Layout& layout){

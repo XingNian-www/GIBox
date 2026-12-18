@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -24,6 +25,12 @@ final class TextureMod {
     static final int VERSION = 3;
     static final int MAX_SIDE = 1024;
     private static void check(boolean ok, String message) { if (!ok) throw new IllegalArgumentException(message); }
+    private static String digest(byte[] data) throws Exception {
+        MessageDigest hash = MessageDigest.getInstance("SHA-256");
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : hash.digest(data)) hex.append(Integer.toHexString(256 + (b & 255)).substring(1));
+        return hex.toString();
+    }
     private static final AtomicLong generation = new AtomicLong();
 
     static boolean is(File dir) { return new File(dir, FILE).isFile() && !new File(dir, "model.json").isFile(); }
@@ -161,7 +168,8 @@ final class TextureMod {
                     boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
                     int explicitColor=effectMasks.contains(name)?1:0;
                     int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
-                    String identity=TextureIni.digest(f)+":"+dds+":"+linear+":"+explicitColor+":"+use;
+                    byte[] source=Files.readAllBytes(f.toPath());
+                    String identity=digest(source)+":"+dds+":"+linear+":"+explicitColor+":"+use;
                     Map<String,Object> previous=encoded.get(identity);
                     if(previous!=null){
                         Map<String,Object> alias=new LinkedHashMap<>(previous);
@@ -170,7 +178,6 @@ final class TextureMod {
                         metadata.put("file",r.get("file"));alias.put("source",metadata);
                         textures.add(alias);decoded.add(name);continue;
                     }
-                    byte[] source=Files.readAllBytes(f.toPath());
                     byte[] out=!dds ? decoder.decode(source) : limit==MAX_SIDE ? decoder.decodeModel(source,linear,explicitColor)
                             : decoder.decodeMaterial(source,linear,explicitColor);
                     check(out.length >= 8, "贴图解码返回值无效");

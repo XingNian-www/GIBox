@@ -102,7 +102,7 @@ final class NativeTextureBatch {
         TextureDecoder base=cache.underlying();Runtime rt=Runtime.getRuntime();
         final long cap=base.nativeBudget(),start=System.nanoTime();
         int width=Math.min(4,Math.max(1,rt.availableProcessors()/2));
-        ExecutorService workers=Executors.newFixedThreadPool(Math.min(2,width));
+        ExecutorService workers=Executors.newFixedThreadPool(width);
         ArrayDeque<Item> queue=new ArrayDeque<>();
         long total=0,peak=0,live=0,heap=0;
         int index=0,done=0,depth=0,refused=0;

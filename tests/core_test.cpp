@@ -6,6 +6,7 @@
 #include "runtime.hpp"
 #include "logic_game.hpp"
 #include "logic_import.hpp"
+#include "ui_input.hpp"
 #include <cassert>
 #include <elf.h>
 #include <iostream>
@@ -497,5 +498,103 @@ int main(int argc,char**argv){
    std::string req="{\"keyboardSession\":\"game-a\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}],\"actions\":[{\"type\":\"key\",\"section\":"+quote("Key\\m\\"+key)+"}]}";
    auto result=JsonParser(menu2dJson(req)).parse();assert(result.at("ok").boolean && result.at("quads").array.size()==size_t(visible));};
   press("X",1);press("X",0);press("X",1);press("X",0);press("Y",1);press("Y",0);}
+ // A live keyboard session can be driven without resending files; a missing session asks for files.
+ {std::string ini="[Constants]\nglobal $panel = 0\n"
+   "[KeyX]\nkey = P\ntype = toggle\n$panel = 1\n"
+   "[Present]\nif $panel\nx87 = 0.4\ny87 = 0.5\nps-t127 = ResourceGuide\nrun = CustomShaderGuide\nendif\n"
+   "[CustomShaderGuide]\ndraw = 4,0\n[ResourceGuide]\nfilename = guide.dds\n";
+  std::string session="omit-files-session";
+  std::string pressKey="\"actions\":[{\"type\":\"key\",\"section\":"+quote("Key\\m\\X")+"}]";
+  std::string req1="{\"keyboardSession\":\""+session+"\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}],"+pressKey+"}";
+  auto r1=JsonParser(menu2dJson(req1)).parse();
+  assert(r1.at("ok").boolean && r1.at("quads").array.size()==1);
+  std::string req2="{\"keyboardSession\":\""+session+"\",\"actions\":[]}";
+  auto r2=JsonParser(menu2dJson(req2)).parse();
+  assert(r2.at("ok").boolean && r2.at("quads").array.size()==1);
+  std::string req3="{\"keyboardSession\":\""+session+"\","+pressKey+"}";
+  auto r3=JsonParser(menu2dJson(req3)).parse();
+  assert(r3.at("ok").boolean && r3.at("quads").array.empty());
+  const std::string missing="{\"ok\":false,\"sessionMissing\":true,\"error\":\"menu session missing\"}";
+  assert(menu2dJson("{\"keyboardSession\":\"omit-files-absent\",\"actions\":[]}")==missing);
+  assert(menu2dJson("{\"actions\":[]}")==missing);}
+ // Bank 87 screen rects must not be clobbered by companion bank 88 card metadata (slot, hover, selected, count),
+ // and shared indexed card textures must emit atlas grid metadata and persistVars.
+ {std::string ini="[Constants]\nglobal $open = 1\nglobal persist $dress = 0\n"
+   "[Present]\nif $open\n"
+   "x87 = 0.3\ny87 = 0.6\nz87 = 0.6\nw87 = 0.2\nx88 = -1\nps-t127 = ResourceBg\nrun = CustomShaderCard\n"
+   "y88 = 1\n"
+   "x87 = 0.08\ny87 = 0.12\nz87 = 0.62\nw87 = 0.3\nx88 = 1\nz88 = 0\nw88 = 3\nps-t127 = ResourceIcons\nrun = CustomShaderCard\n"
+   "x87 = 0.08\ny87 = 0.12\nz87 = 0.72\nw87 = 0.3\nx88 = 2\nz88 = 1\nw88 = 4\nps-t127 = ResourceIcons\nrun = CustomShaderCard\n"
+   "endif\n[CustomShaderCard]\ndraw = 4,0\n[ResourceBg]\nfilename = bg.dds\n[ResourceIcons]\nfilename = icons.dds\n";
+  auto result=JsonParser(menu2dJson("{\"main\":\"m\",\"files\":[{\"namespace\":\"m\",\"text\":"+quote(ini)+"}]}")).parse();
+  auto& q=result.at("quads").array;assert(q.size()==3);
+  assert(q[0].at("atlas").type==Json::Null && std::fabs(q[0].at("w").number-0.3)<1e-4);
+  assert(q[1].at("atlas").at("slot").number==1 && q[1].at("atlas").at("cols").number==2 && q[1].at("atlas").at("hovered").boolean);
+  assert(q[2].at("atlas").at("slot").number==2 && q[2].at("atlas").at("selected").number==1 && q[2].at("atlas").at("count").number==4);
+  assert(result.at("persistVars").array.size()==1 && result.at("persistVars").array[0].string=="$dress");}
+ // Missing legacy ShaderFixes\help.ini credit notifications must not fail live [Present] or roll back state.
+ {std::string ini="[Constants]\nglobal $active = 1\nglobal $creditinfo = 0\nglobal $open = 1\n"
+   "[Present]\nif $open\n x87 = 0.25\n y87 = 0.5\n z87 = 0.7\n w87 = 0.2\n ps-t127 = ResourceBg\n run = CustomShaderPanel\nendif\n"
+   "run = CommandListCreditInfo\n"
+   "[CommandListCreditInfo]\nif $creditinfo == 0 && $active > 0\n"
+   " pre Resource\\ShaderFixes\\help.ini\\Notification = ResourceCreditInfo\n"
+   " pre run = CustomShader\\ShaderFixes\\help.ini\\FormatText\n"
+   " pre $\\ShaderFixes\\help.ini\\notification_timeout = time + 5.0\n"
+   " $creditinfo = 2\nendif\n"
+   "[CustomShaderPanel]\no0 = set_viewport bb\ndraw = 4, 0\n"
+   "[ResourceBg]\nfilename = bg.dds\n[ResourceCreditInfo]\ndata = \"credit\"\n";
+  migoto::Engine e;e.load({{"m",ini}},true);e.start();
+  migoto::DrawInfo in;in.live=true;in.presentGraphics=true;in.shaderParams=true;in.attachmentClears=true;
+  in.validAttachment=[](const migoto::Ref& r){return r.kind==migoto::Ref::Attachment&&bool(r.attachment);};
+  in.hasModAsset=[](const migoto::Ref& r){return r.kind==migoto::Ref::Mod&&!r.resource.empty();};
+  in.attachmentAt=[](const std::string&){return migoto::Ref{migoto::Ref::Null,0,{}};};
+  in.backBufferAt=[](){return migoto::Ref::attached({1,1});};
+  in.renderTargetSize=[]()->std::optional<std::array<uint32_t,2>>{return std::array<uint32_t,2>{1920,1080};};
+  in.describeAttachment=[](migoto::AttachmentRef)->std::optional<migoto::ImageDimensions>{return migoto::ImageDimensions{1920,1080,1,1};};
+  migoto::DrawUndo undo;auto planned=e.planPresentPre(in,undo);
+  assert(!planned.unsupported && planned.customShaders.empty() && planned.draws.size()==1);
+  undo.commit();
+  assert(e.globals.at("$\\m\\creditinfo").value==2.f);}
+ // XXMI parity additions: whitespace function call, this operand, VK aliases + unknown warning,
+ // pre/post control flow, drawinstanced=auto, d3dx_user.ini roundtrip, ui_input wheel, gimi_text CJK punctuation.
+ {std::vector<std::string> unknown;
+  auto chords=migoto::keyChords({"win mbutton oem_8 media_play_pause snapshot"}, &unknown);
+  assert(chords.size()==1 && chords[0].down.size()==5 && unknown.empty());
+  auto bad=migoto::keyChords({"not_a_real_key_xyz"}, &unknown);
+  assert(bad.empty() && unknown.size()==1 && unknown[0]=="not_a_real_key_xyz");
+  std::string ini="[Constants]\nglobal $a = abs (-5) + floor (2.7)\nglobal $p = 0\nglobal $q = 0\n"
+   "[KeyBad]\nkey = bogus_key_token\n$p = 1\n"
+   "[TextureOverrideTest]\nhash = 12345678\n"
+   "pre if $a == 7\n $p = 1\nendif\n"
+   "post if $a == 7\n $q = 2\nendif\n"
+   "if this !== null\n drawinstanced = auto\nendif\n";
+  migoto::Engine e;e.load({{"m",ini}},false);e.start();
+  assert(e.globals.at("$\\m\\a").value==7.f);
+  bool sawUnknownWarn=false;
+  for(const auto& d:e.diag.list)if(d.level==migoto::Diagnostic::Warning&&d.message.find("bogus_key_token")!=std::string::npos)sawUnknownWarn=true;
+  assert(sawUnknownWarn);
+  migoto::DrawInfo in;in.checks={"ps-t0"};in.bindings["ps-t0"]=migoto::Ref::game(0x12345678);
+  auto r=e.draw(in);
+  assert(e.globals.at("$\\m\\p").value==1.f && e.globals.at("$\\m\\q").value==2.f);
+  assert(r.draws.size()==1 && r.draws[0].kind=="drawinstanced" && r.draws[0].automatic);
+  std::map<std::string,float> pv{{"$\\m\\dress",2.f},{"$\\m\\hair",1.f}};
+  std::filesystem::create_directories(temp);
+  std::string d3dxPath=temp+"/d3dx_user.ini";
+  {std::ofstream out(d3dxPath);out<<d3dxUserIniText(pv);}
+  auto back=readD3dxUserIni(d3dxPath,"m");
+  assert(back.size()==2 && back.at("$\\m\\dress")==2.f && back.at("$\\m\\hair")==1.f);
+  std::filesystem::remove_all(temp);
+  UiInput ui;ui.wheel(1.5f);ui.wheel(-0.5f);assert(std::fabs(ui.wheelDelta()-1.0f)<1e-6f);
+  ui.key(2,true);ui.key(4,true);ui.reset();assert(ui.wheelDelta()==0.f);}
+ // d3dx_user.ini: plain "$var" lines keep their "$" when the main namespace is empty; named namespaces prefix it.
+ {std::filesystem::create_directories(temp);
+  std::string path=temp+"/d3dx_user.ini";
+  {std::ofstream out(path);out<<"[Constants]\n$dress = 2\npersist global $hair = 1\n";}
+  auto plain=readD3dxUserIni(path,"");
+  assert(plain.size()==2 && plain.at("$dress")==2.f && plain.at("$hair")==1.f);
+  auto named=readD3dxUserIni(path,"m");
+  assert(named.size()==2 && named.at("$\\m\\dress")==2.f && named.at("$\\m\\hair")==1.f);
+  assert(readD3dxUserIni(temp+"/missing.ini","m").empty());
+  std::filesystem::remove_all(temp);}
  std::cout<<"Native core: PASS (global client build table selected by Build ID; GIBox model format: manifest, model.bin views, CRC-32, value/range/reference checks, variants, on-demand textures, learned.json, skeleton.json; bones, JSON, ELF notes, DDS, targets)\n";
 }

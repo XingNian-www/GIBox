@@ -167,7 +167,7 @@ public final class KeyBinds {
                 case "return": case "enter": return "ENTER";
                 case "back": case "backspace": return "BACK";
                 case "escape": case "esc": return "ESC";
-                case "capital": case "capslock": case "caps": return "CAPS";
+                case "capital": case "capslock": case "caps_lock": case "caps": return "CAPSLOCK";
                 case "add": case "numpadadd": case "kp_add": return "NUM+";
                 case "subtract": case "numpadsubtract": case "kp_subtract": return "NUM-";
                 case "multiply": case "numpadmultiply": case "kp_multiply": return "NUM*";
@@ -189,6 +189,21 @@ public final class KeyBinds {
                 case "mbutton": case "mouse3": return "MBUTTON";
                 case "xbutton1": case "mouse4": return "XBUTTON1";
                 case "xbutton2": case "mouse5": return "XBUTTON2";
+                // Common Windows VK names and spellings seen in PC [Key] sections.
+                case "apps": case "application": return "APPS";
+                case "sleep": return "SLEEP";
+                case "oem_8": case "oem8": return "OEM_8";
+                case "snapshot": case "printscreen": case "print_screen": case "prtsc": case "sysrq": return "SNAPSHOT";
+                case "scroll": case "scrolllock": case "scroll_lock": return "SCROLL";
+                case "pause": case "pause_break": return "PAUSE";
+                case "numlock": case "num_lock": return "NUMLOCK";
+                case "volume_mute": case "volumemute": case "mute": return "VOLUME_MUTE";
+                case "volume_down": case "volumedown": return "VOLUME_DOWN";
+                case "volume_up": case "volumeup": return "VOLUME_UP";
+                case "media_next_track": case "medianexttrack": case "nexttrack": return "MEDIA_NEXT_TRACK";
+                case "media_prev_track": case "mediaprevtrack": case "prevtrack": return "MEDIA_PREV_TRACK";
+                case "media_stop": case "mediastop": return "MEDIA_STOP";
+                case "media_play_pause": case "mediaplaypause": case "playpause": return "MEDIA_PLAY_PAUSE";
                 default:
                     if (t.matches("[a-z0-9_]{1,16}")) return t.toUpperCase(Locale.ROOT);
                     return "";
@@ -638,7 +653,9 @@ public final class KeyBinds {
         if (modelDir != null) {
             try { manifest = ModelManifest.read(modelDir); } catch (Exception ignored) {}
         }
-        if ((out == null || out.isEmpty() || out.version < FORMAT_VERSION) && sourceDir != null && sourceDir.isDirectory()) {
+        // A current cache is authoritative even when it holds no entries (a keyless MOD); re-parsing the
+        // source INIs on every load would repeat up to 8 MiB of INI work for no new keys.
+        if ((out == null || out.version < FORMAT_VERSION) && sourceDir != null && sourceDir.isDirectory()) {
             try {
                 List<File> inis = ModConfig.allInis(sourceDir);
                 List<String> texts = new ArrayList<>();

@@ -1,6 +1,8 @@
 #pragma once
 #include "model.hpp"
 #include "pc_hashes.hpp"
+#include <cstdint>
+#include <optional>
 #include <fstream>
 #include <memory>
 #include <deque>
@@ -23,8 +25,12 @@ namespace ms {
  };
 
 inline std::vector<SkeletonRenderer> fullRig(const std::string& file,const std::string& owner){
- OfflineRigs db(file,{owner});std::vector<SkeletonRenderer> out;
- for(const auto& row:db.owners[owner]){
+ std::set<std::string> wanted{owner};
+ const std::string npcFallback=owner.rfind("avatar_",0)==0?("npc_"+owner):std::string();
+ if(!npcFallback.empty())wanted.insert(npcFallback);
+ OfflineRigs db(file,wanted);std::vector<SkeletonRenderer> out;
+ const auto& rows=!db.owners[owner].empty()?db.owners[owner]:db.owners[npcFallback];
+ for(const auto& row:rows){
   auto q=db.read(row.second);auto& bones=q.at("bones").array;auto& binds=q.at("bindposes").array;
   if(bones.empty()||bones.size()>512||binds.size()!=16*bones.size()||lowerLod(q.at("mesh").string))continue;
   SkeletonRenderer r;r.name=row.first;
@@ -70,11 +76,75 @@ inline bool lodPalette(const SkeletonRenderer& full,const std::vector<std::strin
  }
  return true;
 }
+// Build a full->live bone index map for LOD meshes whose palette is reordered, inserts extra bones,
+// or drops non-body chain bones (e.g. skirt tips) whose ancestor bone is still present with matching bindpose.
+// Returns empty vector when identity prefix matches (lodPalette), non-empty vector of size full.bones.size()
+// when remapping is required, or std::nullopt when incompatible.
+inline std::optional<std::vector<uint16_t>> lodBoneMap(const SkeletonRenderer& full,
+                                                       const std::vector<std::string>& names,
+                                                       const Bytes& binds){
+ if(lodPalette(full,names,binds))return std::vector<uint16_t>{};
+ if(full.bones.empty()||full.bones.size()!=full.target.bones||names.empty()||names.size()>512||
+    full.bindposes.size()!=64*full.bones.size()||binds.size()!=64*names.size())return {};
+ auto bindposeOk=[&](size_t fi,size_t li){
+  for(size_t k=0;k<64;k+=4){
+   float a,b;std::memcpy(&a,full.bindposes.data()+64*fi+k,4);std::memcpy(&b,binds.data()+64*li+k,4);
+   if(!std::isfinite(a)||!std::isfinite(b)||std::abs(a-b)>1e-3f)return false;
+  }
+  return true;
+ };
+ std::map<std::string,int> liveByName;
+ for(size_t j=0;j<names.size();++j){
+  if(names[j].empty())return {};
+  auto [it,inserted]=liveByName.emplace(names[j],int(j));
+  if(!inserted)it->second=-2;
+ }
+ auto splitChain=[](const std::string& s,std::string& prefix,int& num,std::string& suffix)->bool{
+  size_t end=s.size();
+  while(end>0&&!std::isdigit(static_cast<unsigned char>(s[end-1])))--end;
+  if(end==0)return false;
+  size_t start=end;
+  while(start>0&&std::isdigit(static_cast<unsigned char>(s[start-1])))--start;
+  if(end-start>6)return false;
+  prefix=s.substr(0,start);suffix=s.substr(end);num=std::stoi(s.substr(start,end-start));
+  return true;
+ };
+ std::vector<uint16_t> out(full.bones.size());
+ for(size_t i=0;i<full.bones.size();++i){
+  const auto& bone=full.bones[i];
+  if(bone.empty())return {};
+  auto it=liveByName.find(bone);
+  if(it!=liveByName.end()&&it->second>=0&&bindposeOk(i,size_t(it->second))){
+   out[i]=uint16_t(it->second);continue;
+  }
+  if(bodyBone(bone))return {};
+  std::string pfx,sfx;int num=0;
+  if(!splitChain(bone,pfx,num,sfx))return {};
+  int bestNum=-1,bestLive=-1;
+  for(size_t k=0;k<full.bones.size();++k){
+   if(k==i)continue;
+   std::string cp,cs;int cn=0;
+   if(!splitChain(full.bones[k],cp,cn,cs)||cp!=pfx||cs!=sfx||cn>=num||cn<=bestNum)continue;
+   auto cit=liveByName.find(full.bones[k]);
+   if(cit==liveByName.end()||cit->second<0||!bindposeOk(k,size_t(cit->second)))continue;
+   bestNum=cn;bestLive=cit->second;
+  }
+  if(bestLive<0)return {};
+  out[i]=uint16_t(bestLive);
+ }
+ return out;
+}
 inline std::string lodPaletteDiff(const SkeletonRenderer& full,const std::vector<std::string>& names,const Bytes& binds){
  if(lodPalette(full,names,binds)){
   return names.size()<full.bones.size()
    ?"ok(prefix "+std::to_string(names.size())+"/"+std::to_string(full.bones.size())+")"
    :"ok";
+ }
+ if(auto map=lodBoneMap(full,names,binds)){
+  size_t fallback=0;
+  for(size_t i=0;i<map->size();++i)if(names[(*map)[i]]!=full.bones[i])++fallback;
+  return "ok(remapped "+std::to_string(full.bones.size())+"->"+std::to_string(names.size())
+         +(fallback?",fallback="+std::to_string(fallback):"")+")";
  }
  if(full.bones.empty()||full.bones.size()!=full.target.bones)return "full-rig-invalid";
  if(binds.size()!=64*names.size())return "binds-size-mismatch";

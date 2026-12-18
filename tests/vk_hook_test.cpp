@@ -3527,7 +3527,7 @@ drawindexedinstanced = auto
                                                 {bones,0,64ull*seen.bones},{output,0,40ull*seen.vertices}}};
  skin.storage=fake<VkDescriptorSetLayout>(906);skin.uniform=fake<VkDescriptorSetLayout>(907);skin.pool=fake<VkDescriptorPool>(908);
  auto& gpu=skin.profiles[1];gpu.count=fake<VkDescriptorSet>(902);
- skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0}]=fake<VkDescriptorSet>(909);
+ skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0,{}}]=fake<VkDescriptorSet>(909);
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  static unsigned dispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++dispatches;};
@@ -4968,7 +4968,7 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer={fake<VkBuffer>(9033),{},40,40};
  dev.skin.pool=fake<VkDescriptorPool>(9034);dev.skin.storage=fake<VkDescriptorSetLayout>(9035);dev.skin.uniform=fake<VkDescriptorSetLayout>(9036);
  dev.skin.profiles[0].count=fake<VkDescriptorSet>(9037);
- dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0}]=fake<VkDescriptorSet>(9038);
+ dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0,{}}]=fake<VkDescriptorSet>(9038);
  static unsigned modDispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++modDispatches;};
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
@@ -5574,6 +5574,10 @@ static void startupTextureBudgetTrial(){
   assert(ModelBudget::fromMemory(heaps,768).total==(768ull<<20));
  dev.modelBudget=ModelBudget::fromMemory(heaps);
  assert(dev.modelBudget.total==512ull<<20&&dev.modelBudget.textures==384ull<<20);
+ heaps.memoryHeaps[1].size=12ull<<30;
+ const auto flagshipBudget=ModelBudget::fromMemory(heaps);
+ assert(flagshipBudget.total==(1536ull<<20)&&flagshipBudget.textures==(1152ull<<20));
+ heaps.memoryHeaps[1].size=8ull<<30;
  const auto used=dev.upload.imageBytes;
  dev.upload.imageBytes=dev.modelBudget.total-(5824ull<<10);
  const uint64_t poseBytes=166482ull*40+65536;

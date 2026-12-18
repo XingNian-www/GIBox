@@ -62,9 +62,15 @@ public final class TextureCache implements ModelConverter.TextureDecoder {
             + "\n直接缓冲区：命中 " + directHits.get() + "，解码 " + directDecoded.get() + "，回退 " + directFallback.get();
     }
 
-    private static MessageDigest sha() {
+    // SHA-256 creation is expensive per texture and every call resets the digest after use.
+    private static final ThreadLocal<MessageDigest> SHA = ThreadLocal.withInitial(() -> {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    });
+    private static MessageDigest sha() {
+        MessageDigest digest = SHA.get();
+        digest.reset();
+        return digest;
     }
 
     private static String fileName(byte[] key, String suffix) {

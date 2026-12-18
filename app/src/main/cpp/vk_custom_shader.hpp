@@ -253,11 +253,15 @@ struct State {
  std::optional<VkCompareOp> depthCompare;
  std::optional<VkCullModeFlags> cull;
  std::optional<VkFrontFace> front;
+ std::optional<VkPolygonMode> fill;
  std::optional<VkPrimitiveTopology> topology;
  std::optional<VkStencilOpState> stencilFront,stencilBack;
  std::optional<uint32_t> stencilRead,stencilWrite,stencilRef;
  std::optional<VkSampleMask> sampleMask;
+ std::optional<float> depthBias,depthBiasClamp,slopeScaledDepthBias;
+ std::optional<VkBool32> depthClipEnable,multisampleEnable,antialiasedLineEnable;
  bool blendTouched=false,depthTouched=false,rasterTouched=false,blendMerge=false,depthMerge=false,rasterMerge=false;
+ bool disableScissor=false;
 };
 struct Shader {
  uint64_t version=0;
@@ -283,6 +287,21 @@ inline uint32_t uintValue(const std::string& value,int base,uint32_t max){
  uint32_t out=0;
  const auto next=std::from_chars(value.data()+offset,value.data()+value.size(),out,base);
  require(next.ec==std::errc{}&&next.ptr==value.data()+value.size()&&out<=max,"无效的数值 "+value);
+ return out;
+}
+inline float floatValue(const std::string& value){
+ if(migoto::startsWith(value,"0x")||migoto::startsWith(value,"-0x")){
+  const bool negative=value[0]=='-';
+  uint32_t out=0;
+  const auto start=value.data()+(negative?3:2);
+  const auto next=std::from_chars(start,value.data()+value.size(),out,16);
+  require(next.ec==std::errc{}&&next.ptr==value.data()+value.size(),"无效的数值 "+value);
+  return negative?-float(out):float(out);
+ }
+ std::istringstream in(value);
+ float out=0;
+ std::string trailing;
+ require(bool(in>>out)&&std::isfinite(out)&&!(in>>trailing),"无效的数值 "+value);
  return out;
 }
 template<class T>inline T named(const std::map<std::string,T>& values,std::string name,const char* prefix){
@@ -321,7 +340,9 @@ inline Blend::Factors blendFactors(const std::string& value,bool alpha){
   {"src_alpha",VK_BLEND_FACTOR_SRC_ALPHA},{"inv_src_alpha",VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
   {"dest_alpha",VK_BLEND_FACTOR_DST_ALPHA},{"inv_dest_alpha",VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA},
   {"src_alpha_sat",VK_BLEND_FACTOR_SRC_ALPHA_SATURATE},
-  {"blend_factor",VK_BLEND_FACTOR_CONSTANT_COLOR},{"inv_blend_factor",VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR}
+  {"blend_factor",VK_BLEND_FACTOR_CONSTANT_COLOR},{"inv_blend_factor",VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR},
+  {"src1_color",VK_BLEND_FACTOR_SRC1_COLOR},{"inv_src1_color",VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR},
+  {"src1_alpha",VK_BLEND_FACTOR_SRC1_ALPHA},{"inv_src1_alpha",VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA}
  };
  std::istringstream in(value);
  std::string op,src,dst,tail;
@@ -330,7 +351,8 @@ inline Blend::Factors blendFactors(const std::string& value,bool alpha){
   const auto n=named(factors,name,"d3d11_blend_");
   if(!alpha)return n;
   require(n!=VK_BLEND_FACTOR_SRC_COLOR&&n!=VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR&&n!=VK_BLEND_FACTOR_DST_COLOR&&
-          n!=VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR&&n!=VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,"Alpha 混合因子不兼容");
+          n!=VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR&&n!=VK_BLEND_FACTOR_SRC_ALPHA_SATURATE&&
+          n!=VK_BLEND_FACTOR_SRC1_COLOR&&n!=VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,"Alpha 混合因子不兼容");
   if(n==VK_BLEND_FACTOR_CONSTANT_COLOR)return VK_BLEND_FACTOR_CONSTANT_ALPHA;
   if(n==VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR)return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
   return n;
@@ -348,7 +370,10 @@ inline State parseState(const migoto::Section& section){
   if(key=="vs"||key=="ps"||key=="cs")continue;
   if((key=="hs"||key=="ds"||key=="gs")&&value=="null")continue;
   if(key=="max_executions_per_frame"&&migoto::descriptorNumber(value))continue;  // Enforced by CustomShaderRun.
-  if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
+  if(key=="flags"){
+   require(value=="0"||value=="0x0"||value=="none","CustomShader 暂不支持 flags = "+value);
+  }
+  else if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
   else if(key=="depth_stencil_state_merge"){state.depthMerge=boolValue(value);}
   else if(key=="rasterizer_state_merge"){state.rasterMerge=boolValue(value);}
   else if(key=="depth_enable"){state.depthEnable=boolValue(value);state.depthTouched=true;}
@@ -368,17 +393,28 @@ inline State parseState(const migoto::Section& section){
   }else if(key=="front"){
    require(value=="clockwise"||value=="counterclockwise","无效的 front");
    state.front=value=="clockwise"?VK_FRONT_FACE_CLOCKWISE:VK_FRONT_FACE_COUNTER_CLOCKWISE;state.rasterTouched=true;
+  }else if(key=="fill"){
+   static const std::map<std::string,VkPolygonMode> modes{{"solid",VK_POLYGON_MODE_FILL},{"wireframe",VK_POLYGON_MODE_LINE}};
+   state.fill=named(modes,value,"d3d11_fill_");state.rasterTouched=true;
   }else if(key=="topology"){
    static const std::map<std::string,VkPrimitiveTopology> modes{
     {"point_list",VK_PRIMITIVE_TOPOLOGY_POINT_LIST},{"pointlist",VK_PRIMITIVE_TOPOLOGY_POINT_LIST},
     {"line_list",VK_PRIMITIVE_TOPOLOGY_LINE_LIST},{"linelist",VK_PRIMITIVE_TOPOLOGY_LINE_LIST},
     {"line_strip",VK_PRIMITIVE_TOPOLOGY_LINE_STRIP},{"linestrip",VK_PRIMITIVE_TOPOLOGY_LINE_STRIP},
     {"triangle_list",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},{"trianglelist",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
-    {"triangle_strip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},{"trianglestrip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP}};
+    {"triangle_strip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},{"trianglestrip",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},
+    {"triangle_fan",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN},{"trianglefan",VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN}};
    state.topology=named(modes,value,"d3d11_primitive_topology_");
-  }else if(key=="scissor_enable"&&boolValue(value)){
-   // The original Vulkan pipeline already clips to its scissor.
-  }else if(key=="alpha_to_coverage"){state.coverage=boolValue(value);state.blendTouched=true;}
+  }else if(key=="scissor_enable"){
+   if(!boolValue(value)){state.disableScissor=true;state.rasterTouched=true;}
+   // The original Vulkan pipeline already clips to its scissor when enabled.
+  }else if(key=="depth_bias"){state.depthBias=floatValue(value);state.rasterTouched=true;}
+  else if(key=="depth_bias_clamp"){state.depthBiasClamp=floatValue(value);state.rasterTouched=true;}
+  else if(key=="slope_scaled_depth_bias"){state.slopeScaledDepthBias=floatValue(value);state.rasterTouched=true;}
+  else if(key=="depth_clip_enable"){state.depthClipEnable=boolValue(value);state.rasterTouched=true;}
+  else if(key=="multisample_enable"){state.multisampleEnable=boolValue(value);state.rasterTouched=true;}
+  else if(key=="antialiased_line_enable"){state.antialiasedLineEnable=boolValue(value);state.rasterTouched=true;}
+  else if(key=="alpha_to_coverage"){state.coverage=boolValue(value);state.blendTouched=true;}
   else if(key=="sample_mask"){state.sampleMask=uintValue(value,16,UINT32_MAX);state.blendTouched=true;}
   else if(migoto::startsWith(key,"blend_factor[")&&key.back()==']'){
    const auto index=uintValue(key.substr(13,key.size()-14),10,3);
@@ -401,7 +437,10 @@ inline State parseState(const migoto::Section& section){
    for(unsigned i=first;i<last;i++){
     auto& target=state.blend[i];
     if(name=="mask"){target.mask=uintValue(value,16,15);}
-    else if(name=="alpha"){target.alpha=blendFactors(value,true);}
+    else if(name=="alpha"){
+     if(value=="disable"){target.alpha=Blend::Factors{VK_BLEND_OP_ADD,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ZERO};}
+     else{target.alpha=blendFactors(value,true);}
+    }
     else if(value=="disable"){target.disable=true;target.color.reset();}
     else{target.color=blendFactors(value,false);target.disable=false;}
    }
@@ -504,8 +543,9 @@ struct Graphics {
   if(values&&count){out.assign(values,values+count);}
   return values||!count;
  }
+ template<class ModuleMap>
  static std::shared_ptr<Graphics> capture(const VkGraphicsPipelineCreateInfo& p,
-                        const std::map<VkShaderModule,StagePtr>& modules,const Attachments* known){
+                        const ModuleMap& modules,const Attachments* known){
   constexpr VkPipelineCreateFlags accepted=VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT|
     VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT|VK_PIPELINE_CREATE_DERIVATIVE_BIT|
     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT|VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
@@ -578,6 +618,11 @@ struct BuildApi {
  const char* descriptorGuard=nullptr;
  PFN_vkCreateComputePipelines createCompute=nullptr;
  VkPhysicalDeviceFeatures features{};
+ VkPipelineCache pipelineCache=VK_NULL_HANDLE;
+ bool fillModeNonSolid=false;
+ bool dualSrcBlend=false;
+ bool depthBiasClamp=false;
+ bool depthClamp=false;
 };
 struct Variant {
  VkPipeline handle{};
@@ -725,7 +770,7 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
   const VkPipelineShaderStageCreateInfo entry{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,
                                               VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};
   const VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,nullptr,0,entry,out.layout,{},-1};
-  require(api.createCompute(device,{},1,&info,nullptr,&out.handle)==VK_SUCCESS&&out.handle,"Vulkan 拒绝创建 Compute 管线");
+  require(api.createCompute(device,api.pipelineCache,1,&info,nullptr,&out.handle)==VK_SUCCESS&&out.handle,"Vulkan 拒绝创建 Compute 管线");
  }catch(const std::exception& ex){
   release(device,api,out);out=Variant{{},ex.what()};
  }
@@ -823,11 +868,17 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    VK_FALSE,VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ZERO,VK_BLEND_OP_ADD,
    VK_BLEND_FACTOR_ONE,VK_BLEND_FACTOR_ZERO,VK_BLEND_OP_ADD,15
   };
+  const auto dualSource=[](VkBlendFactor factor){
+   return factor==VK_BLEND_FACTOR_SRC1_COLOR||factor==VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR||
+          factor==VK_BLEND_FACTOR_SRC1_ALPHA||factor==VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+  };
   const auto& formats=target?target->layout.formats:game.attachments;
   const bool hasDepth=formats.depth!=VK_FORMAT_UNDEFINED,hasStencil=formats.stencil!=VK_FORMAT_UNDEFINED;
   const bool depthState=target?(hasDepth||hasStencil):game.depthPresent;
   bool blendOverride=false;
   bool depthOverride=false;
+  bool disableScissor=false;
+  std::optional<VkBool32> multisampleEnable,antialiasedLineEnable;
   const auto dynamic=[&](std::initializer_list<VkDynamicState> states){
    for(const auto state:states)if(std::find(game.dynamicStates.begin(),game.dynamicStates.end(),state)!=game.dynamicStates.end())return true;
    return false;
@@ -878,23 +929,58 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     move=shader->offsetPatch.get();
    }
    const auto& s=shader->state;
+   if(s.disableScissor){disableScissor=true;}
+   if(s.multisampleEnable){multisampleEnable=s.multisampleEnable;}
+   if(s.antialiasedLineEnable){antialiasedLineEnable=s.antialiasedLineEnable;}
    if(s.topology){
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
             (!assembly.primitiveRestartEnable||*s.topology==assembly.topology),"拓扑覆盖与原管线的动态拓扑或重启索引不兼容");
-    const auto triangle=[](auto type){return type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;};
+    const auto triangle=[](auto type){
+     return type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP||
+            type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    };
     require(*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
             "CustomShader 无法切换图元类别");
     assembly.topology=*s.topology;
    }
    if(s.rasterTouched){
-    require(!extendedDynamic(),"光栅覆盖与游戏扩展动态状态不兼容");
-    if(!s.rasterMerge){
-     require(!dynamic({VK_DYNAMIC_STATE_DEPTH_BIAS}),"替换光栅状态需要已知固定深度偏移");
-     raster.polygonMode=VK_POLYGON_MODE_FILL;raster.cullMode=VK_CULL_MODE_BACK_BIT;
-     raster.frontFace=VK_FRONT_FACE_CLOCKWISE;raster.depthClampEnable=VK_FALSE;raster.depthBiasEnable=VK_FALSE;
+    const bool rasterOverride=s.front||s.cull||s.fill||s.depthBias||s.depthBiasClamp||
+                              s.slopeScaledDepthBias||s.depthClipEnable||
+                              s.multisampleEnable||s.antialiasedLineEnable;
+    if(rasterOverride||!s.disableScissor){
+     require(!extendedDynamic(),"光栅覆盖与游戏扩展动态状态不兼容");
+     if(!s.rasterMerge){
+      require(!dynamic({VK_DYNAMIC_STATE_DEPTH_BIAS}),"替换光栅状态需要已知固定深度偏移");
+      raster.polygonMode=VK_POLYGON_MODE_FILL;raster.cullMode=VK_CULL_MODE_BACK_BIT;
+      raster.frontFace=VK_FRONT_FACE_CLOCKWISE;raster.depthClampEnable=VK_FALSE;raster.depthBiasEnable=VK_FALSE;
+     }
     }
     if(s.front){raster.frontFace=*s.front;}
     if(s.cull){raster.cullMode=*s.cull;}
+    if(s.fill){
+     if(*s.fill==VK_POLYGON_MODE_LINE)
+      require(api.fillModeNonSolid,"设备未启用 fillModeNonSolid，无法使用 wireframe 填充模式");
+     raster.polygonMode=*s.fill;
+    }
+    if(s.depthClipEnable){
+     if(!*s.depthClipEnable){if(api.depthClamp)raster.depthClampEnable=VK_TRUE;}
+     else{raster.depthClampEnable=VK_FALSE;}
+    }
+    if(s.depthBias||s.depthBiasClamp||s.slopeScaledDepthBias){
+     const bool nonzero=(s.depthBias&&*s.depthBias!=0.f)||(s.depthBiasClamp&&*s.depthBiasClamp!=0.f)||
+                        (s.slopeScaledDepthBias&&*s.slopeScaledDepthBias!=0.f);
+     if(nonzero){
+      require(!dynamic({VK_DYNAMIC_STATE_DEPTH_BIAS}),"深度偏移覆盖与动态状态冲突");
+      const auto merged=[&](const std::optional<float>& value,float current){
+       return value?*value:(s.rasterMerge?current:0.f);
+      };
+      raster.depthBiasEnable=VK_TRUE;
+      raster.depthBiasConstantFactor=merged(s.depthBias,raster.depthBiasConstantFactor);
+      raster.depthBiasSlopeFactor=merged(s.slopeScaledDepthBias,raster.depthBiasSlopeFactor);
+      const float clamp=merged(s.depthBiasClamp,raster.depthBiasClamp);
+      raster.depthBiasClamp=(clamp!=0.f&&!api.depthBiasClamp)?0.f:clamp;
+     }
+    }
    }
    if(s.depthTouched){
     depthOverride=true;
@@ -954,11 +1040,36 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
       }
       dst.blendEnable=VK_TRUE;
      }
-     if(src.color){dst.colorBlendOp=src.color->op;dst.srcColorBlendFactor=src.color->src;dst.dstColorBlendFactor=src.color->dst;}
-     if(src.alpha){dst.alphaBlendOp=src.alpha->op;dst.srcAlphaBlendFactor=src.alpha->src;dst.dstAlphaBlendFactor=src.alpha->dst;}
+     if(src.color){
+      require((!dualSource(src.color->src)&&!dualSource(src.color->dst))||api.dualSrcBlend,
+              "设备未启用 dualSrcBlend，无法使用双源混合因子");
+      dst.colorBlendOp=src.color->op;dst.srcColorBlendFactor=src.color->src;dst.dstColorBlendFactor=src.color->dst;
+     }
+     if(src.alpha){
+      require((!dualSource(src.alpha->src)&&!dualSource(src.alpha->dst))||api.dualSrcBlend,
+              "设备未启用 dualSrcBlend，无法使用双源混合因子");
+      dst.alphaBlendOp=src.alpha->op;dst.srcAlphaBlendFactor=src.alpha->src;dst.dstAlphaBlendFactor=src.alpha->dst;
+     }
      if(src.mask){dst.colorWriteMask=*src.mask;}
     }
    }
+  }
+  // D3D11.1+ uses MultisampleEnable / AntialiasedLineEnable only to choose the line
+  // rasterization algorithm on multisampled attachments: TRUE selects quadrilateral
+  // lines and AntialiasedLineEnable (with MultisampleEnable FALSE) selects alpha
+  // antialiased lines. Points and triangles are always rasterized as if MultisampleEnable
+  // is TRUE, and single-sample attachments have no effect. Vulkan core has no matching
+  // line-antialiasing control, so accept the aliased selection and states that cannot
+  // affect rasterization, but reject a non-aliased line request on a multisampled target.
+  if((multisampleEnable&&*multisampleEnable)||(antialiasedLineEnable&&*antialiasedLineEnable)){
+   const auto lineTopology=[](VkPrimitiveTopology topology){
+    return topology==VK_PRIMITIVE_TOPOLOGY_LINE_LIST||topology==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP||
+           topology==VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY||
+           topology==VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+   };
+   const bool mayDrawLines=lineTopology(assembly.topology)||dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY});
+   require(samples.rasterizationSamples==VK_SAMPLE_COUNT_1_BIT||!mayDrawLines,
+           "Vulkan 核心管线无法在多采样线段上复现 D3D11 线段抗锯齿设置");
   }
   if(standalone){require(vertex&&fragment&&!regexEffect,"Present 需要完整的自定义 VS 和 PS");}
   if(regexEffect==regex::OutlineLayerDiscard){
@@ -1173,6 +1284,15 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
   }
   viewport.pScissors=game.scissors.empty()?nullptr:game.scissors.data();
+  std::vector<VkRect2D> fullScreenScissors;
+  if(disableScissor&&!dynamic({VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT})){
+   // D3D11 scissor_enable = false clears the scissor test while the rasterizer still clips to the render area.
+   const auto count=viewport.scissorCount?viewport.scissorCount:1u;
+   require(count<=32,"关闭裁剪的静态 scissor 数量超出支持范围");
+   fullScreenScissors.assign(count,VkRect2D{{0,0},{16384,16384}});
+   viewport.scissorCount=count;
+   viewport.pScissors=fullScreenScissors.data();
+  }
   auto dyn=game.dynamic;dyn.pDynamicStates=game.dynamicStates.data();
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();
   blend.attachmentCount=uint32_t(blends.size());
@@ -1182,7 +1302,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   state.pDepthStencilState=depthState?&depth:nullptr;state.pColorBlendState=&blend;
   state.pDynamicState=game.dynamicStates.empty()?nullptr:&dyn;
   VkPipeline result{};
-  const auto status=api.createPipeline(device,{},1,&state,nullptr,&result);
+  const auto status=api.createPipeline(device,api.pipelineCache,1,&state,nullptr,&result);
   if(status==VK_SUCCESS&&result){
    auto ready=std::exchange(added.setup,Variant{});
    ready.handle=result;

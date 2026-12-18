@@ -160,15 +160,6 @@ inline std::string menu2dJson(const std::string& request){
    if(right&&(l.find("vk_rbutton")!=std::string::npos||l.find("rbutton")!=std::string::npos))return true;}return false;};
  try{Json j=JsonParser(request).parse();require(j.type==Json::Object,"2D 菜单请求：不是对象");
   std::string mainNs;const auto& main=j.at("main");if(main.type==Json::String)mainNs=main.string;
-  std::vector<migoto::IniFile> files;const auto& list=j.at("files");require(list.type==Json::Array&&!list.array.empty()&&list.array.size()<=64,"2D 菜单请求：files 无效");
-  size_t total=0;
-  for(auto& f:list.array){require(f.type==Json::Object&&f.at("namespace").type==Json::String&&f.at("text").type==Json::String,"2D 菜单请求：file 无效");
-   total+=f.at("text").string.size();require(total<=8u*1024*1024,"INI files over 8 MiB");files.push_back({f.at("namespace").string,f.at("text").string});}
-  float width=1920.0f,height=1080.0f;
-  if(j.at("width").type==Json::Number&&j.at("width").number>=64&&j.at("width").number<=16384)width=float(j.at("width").number);
-  if(j.at("height").type==Json::Number&&j.at("height").number>=64&&j.at("height").number<=16384)height=float(j.at("height").number);
-  bool forceActive=j.at("forceActive").type==Json::Bool?j.at("forceActive").boolean:true;
-  bool autoOpen=j.at("autoOpen").type==Json::Bool?j.at("autoOpen").boolean:false;
   // The in-game keyboard serializes its requests on one worker. Globals alone do not
   // preserve toggle saves, hold state or non-smart cycle cursors between presses.
   // Keep at most one live engine per worker; the app preview stays stateless.
@@ -177,6 +168,21 @@ inline std::string menu2dJson(const std::string& request){
   const auto& id=j.at("keyboardSession");
   bool persistent=id.type==Json::String&&!id.string.empty()&&id.string.size()<=64;
   bool reuse=persistent&&live.engine&&live.id==id.string;
+  const auto& list=j.at("files");
+  // A live keyboard session can reuse its engine without resending the INI files; callers that
+  // omit files for a session that is gone receive sessionMissing and retransmit them.
+  if(list.type==Json::Null&&!reuse)return "{\"ok\":false,\"sessionMissing\":true,\"error\":\"menu session missing\"}";
+  std::vector<migoto::IniFile> files;
+  if(list.type!=Json::Null){require(list.type==Json::Array&&!list.array.empty()&&list.array.size()<=64,"2D 菜单请求：files 无效");
+   size_t total=0;
+   for(auto& f:list.array){require(f.type==Json::Object&&f.at("namespace").type==Json::String&&f.at("text").type==Json::String,"2D 菜单请求：file 无效");
+    total+=f.at("text").string.size();require(total<=8u*1024*1024,"INI files over 8 MiB");files.push_back({f.at("namespace").string,f.at("text").string});}
+  }
+  float width=1920.0f,height=1080.0f;
+  if(j.at("width").type==Json::Number&&j.at("width").number>=64&&j.at("width").number<=16384)width=float(j.at("width").number);
+  if(j.at("height").type==Json::Number&&j.at("height").number>=64&&j.at("height").number<=16384)height=float(j.at("height").number);
+  bool forceActive=j.at("forceActive").type==Json::Bool?j.at("forceActive").boolean:true;
+  bool autoOpen=j.at("autoOpen").type==Json::Bool?j.at("autoOpen").boolean:false;
   std::unique_ptr<migoto::Engine> local;
   if(!reuse){
    local=std::make_unique<migoto::Engine>();local->captureQuads=true;local->load(files);local->start();
@@ -263,16 +269,46 @@ inline std::string menu2dJson(const std::string& request){
   if(persistent&&j.at("settle").type==Json::Bool&&j.at("settle").boolean)
    for(int i=0;i<10&&!e.quads.empty();++i)step();
   std::string out="{\"ok\":true,\"quads\":[";
+  // Detect sprite-atlas textures shared across multiple indexed card quads (e.g. IniParams[88] = slot, hover, selected, count).
+  std::map<std::string,std::pair<std::set<int>,int>> atlasInfo;
+  for(const auto& q:e.quads){
+   if(!q.hasState||!std::isfinite(q.sx)||q.sx<1.0f||q.sx>256.0f||std::floor(q.sx)!=q.sx)continue;
+   int slot=int(q.sx);
+   auto& info=atlasInfo[q.texture];
+   info.first.insert(slot);
+   if(slot>info.second)info.second=slot;
+  }
   for(size_t i=0;i<e.quads.size();i++){const auto& q=e.quads[i];
    out+=std::string(i?",":"")+"{\"x\":"+num(q.x)+",\"y\":"+num(q.y)+",\"w\":"+num(q.w)+",\"h\":"+num(q.h)
-    +",\"texture\":"+quote(q.texture)+",\"shader\":"+quote(q.shader)+",\"slot\":"+quote(q.slot)+"}";}
+    +",\"texture\":"+quote(q.texture)+",\"shader\":"+quote(q.shader)+",\"slot\":"+quote(q.slot);
+   auto ait=atlasInfo.find(q.texture);
+   if(q.hasState&&ait!=atlasInfo.end()&&ait->second.first.size()>=2&&std::isfinite(q.sx)&&q.sx>=1.0f&&std::floor(q.sx)==q.sx){
+    int slot=int(q.sx),maxSlot=ait->second.second;
+    int cols=std::max(1,int(std::ceil(std::sqrt(double(maxSlot)))));
+    int rows=std::max(1,(maxSlot+cols-1)/cols);
+    int selected=(std::isfinite(q.sz)&&q.sz>=0.0f)?int(std::round(q.sz)):-1;
+    int count=(std::isfinite(q.sw)&&q.sw>=1.0f)?int(std::round(q.sw)):0;
+    bool hovered=std::isfinite(q.sy)&&q.sy==q.sx;
+    out+=",\"atlas\":{\"slot\":"+std::to_string(slot)+",\"cols\":"+std::to_string(cols)+",\"rows\":"+std::to_string(rows)
+     +",\"selected\":"+std::to_string(selected)+",\"count\":"+std::to_string(count)+",\"hovered\":"+(hovered?"true":"false")+"}";
+   }
+   out+="}";}
   out+="],\"vars\":{";
   std::map<std::string,float> flat;
   for(auto& kv:e.globals)flat.emplace(shortVar(kv.first),kv.second.value);
   if(!mainNs.empty()){std::string pref="$\\"+migoto::lower(mainNs)+"\\";
    for(auto& kv:e.globals)if(migoto::startsWith(kv.first,pref))flat[shortVar(kv.first)]=kv.second.value;}
   bool first=true;for(auto& kv:flat){out+=(first?"":",")+quote(kv.first)+":"+num(kv.second);first=false;}
-  out+="},\"allVars\":{";first=true;
+  out+="},\"persistVars\":[";
+  std::set<std::string> persistNames;
+  for(auto& kv:e.globals){
+   if(!(kv.second.flags&migoto::VarPersist))continue;
+   if(!mainNs.empty()){std::string pref="$\\"+migoto::lower(mainNs)+"\\";if(!migoto::startsWith(kv.first,pref))continue;}
+   persistNames.insert(shortVar(kv.first));
+  }
+  first=true;for(const auto& name:persistNames){out+=(first?"":",")+quote(name);first=false;}
+  out+="]";
+  out+=",\"allVars\":{";first=true;
   for(auto& kv:e.globals){out+=(first?"":",")+quote(kv.first)+":"+num(kv.second.value);first=false;}
   out+="},\"keys\":[";
   for(size_t i=0;i<e.keys.size();i++){const auto& k=e.keys[i];bool mouse=isMouseKey(k,false)||isMouseKey(k,true);

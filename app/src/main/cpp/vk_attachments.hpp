@@ -154,6 +154,18 @@ inline bool floatClearFormat(VkFormat format){
   default:return false;
  }
 }
+// Returns 1 for unsigned integer color formats, -1 for signed integer color formats and 0 otherwise.
+inline int integerClearFormat(VkFormat format){
+ switch(format){
+  case VK_FORMAT_R8_UINT:case VK_FORMAT_R16_UINT:case VK_FORMAT_R32_UINT:
+  case VK_FORMAT_R32G32_UINT:case VK_FORMAT_R32G32B32A32_UINT:
+  case VK_FORMAT_R16G16B16A16_UINT:case VK_FORMAT_R8G8B8A8_UINT:return 1;
+  case VK_FORMAT_R8_SINT:case VK_FORMAT_R16_SINT:case VK_FORMAT_R32_SINT:
+  case VK_FORMAT_R32G32_SINT:case VK_FORMAT_R32G32B32A32_SINT:
+  case VK_FORMAT_R16G16B16A16_SINT:case VK_FORMAT_R8G8B8A8_SINT:return -1;
+  default:return 0;
+ }
+}
 
 struct Catalog {
  struct Swapchain {
@@ -231,7 +243,7 @@ struct Catalog {
  static bool simple(const VkSubpassDescription&){return true;}
  static bool simple(const VkSubpassDescription2& info){return !info.pNext&&!info.viewMask;}
  static bool simple(const VkAttachmentReference&){return true;}
- static bool simple(const VkAttachmentReference2& info){return !info.pNext;}
+ static bool simple(const VkAttachmentReference2& info){return !info.pNext&&info.aspectMask==0;}
  template<class Info>void pass(VkRenderPass handle,const Info& info){
   passes.erase(handle);
   if(info.flags||info.pNext||!info.pSubpasses||!info.subpassCount||info.subpassCount>32||
@@ -270,6 +282,20 @@ struct Catalog {
      const auto& d=info.pDependencies[i];
      if(d.srcSubpass!=VK_SUBPASS_EXTERNAL&&d.dstSubpass!=VK_SUBPASS_EXTERNAL){captured.resumeCompatible=false;break;}
      captured.dependencies.push_back(d);
+    }
+   }
+  }else if constexpr(std::is_same_v<Info,VkRenderPassCreateInfo2>){
+   // RenderPass2 is equivalent when it has no multiview state and no extended chaining.
+   if(info.subpassCount==1&&captured.subpasses.front().simpleOutputs&&info.dependencyCount<=32&&
+      (!info.dependencyCount||info.pDependencies)&&!info.correlatedViewMaskCount){
+    captured.resumeCompatible=true;
+    for(unsigned i=0;i<info.dependencyCount;++i){
+     const auto& d=info.pDependencies[i];
+     if((d.srcSubpass!=VK_SUBPASS_EXTERNAL&&d.dstSubpass!=VK_SUBPASS_EXTERNAL)||d.viewOffset||d.pNext){
+      captured.resumeCompatible=false;break;
+     }
+     captured.dependencies.push_back({d.srcSubpass,d.dstSubpass,d.srcStageMask,d.dstStageMask,
+                                      d.srcAccessMask,d.dstAccessMask,d.dependencyFlags});
     }
    }
   }
@@ -446,10 +472,28 @@ struct Catalog {
   const bool writable=layout==VK_IMAGE_LAYOUT_GENERAL||layout==VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
   if(color){
    if(!(current->usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)||current->range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||
-      !(writable||layout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)||!floatClearFormat(current->format)||
+      !(writable||layout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)||
       std::any_of(values.begin(),values.end(),[](float v){return !std::isfinite(v);}))return {};
+   const auto integerFormat=integerClearFormat(current->format);
+   if(!integerFormat&&!floatClearFormat(current->format))return {};
    clear.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;clear.colorAttachment=*color;
-   std::copy(values.begin(),values.end(),clear.clearValue.color.float32);
+   if(!integerFormat){
+    std::copy(values.begin(),values.end(),clear.clearValue.color.float32);
+   }else{
+    for(const auto value:values){
+     const double number=value;
+     if(integerFormat>0){
+      if(number<0||number>=4294967296.0)return {};
+     }else if(number<-2147483648.0||number>=2147483648.0){
+      return {};
+     }
+    }
+    if(integerFormat>0){
+     for(size_t i=0;i<values.size();++i){clear.clearValue.color.uint32[i]=uint32_t(values[i]);}
+    }else{
+     for(size_t i=0;i<values.size();++i){clear.clearValue.color.int32[i]=int32_t(values[i]);}
+    }
+   }
   }else{
    const auto depth=VK_IMAGE_ASPECT_DEPTH_BIT,stencilBit=VK_IMAGE_ASPECT_STENCIL_BIT;
    const auto available=current->range.aspectMask&(depth|stencilBit);

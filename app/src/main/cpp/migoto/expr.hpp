@@ -190,7 +190,7 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
   pos=text.find_first_not_of(" \t",pos);if(pos==std::string::npos)break;std::string rest=text.substr(pos);bool matched=false;
   for(auto* t:operatorTokens()){size_t n=std::strlen(t);if(rest.compare(0,n,t)==0){Item it;it.token=t;it.pos=pos;items.push_back(std::move(it));pos+=n;matched=true;break;}}
   if(matched)continue;
-  for(auto& f:unaryOps()){size_t n=std::strlen(f.text);if(n>1&&rest.size()>n&&rest.compare(0,n,f.text)==0&&rest[n]=='('){Item it;it.token=f.text;it.pos=pos;items.push_back(std::move(it));pos+=n;matched=true;break;}}
+  for(auto& f:unaryOps()){size_t n=std::strlen(f.text);if(n>1&&rest.size()>n&&rest.compare(0,n,f.text)==0){size_t after=rest.find_first_not_of(" \t",n);if(after!=std::string::npos&&rest[after]=='('){Item it;it.token=f.text;it.pos=pos;items.push_back(std::move(it));pos+=n;matched=true;break;}}}
   if(matched)continue;
   auto node=std::make_unique<Node>();node->pos=pos;size_t len=0;
   if(std::isdigit((unsigned char)rest[0])||rest[0]=='.'){
@@ -241,6 +241,7 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
     if(node->slot.empty())throw ResourceSyntaxError("找不到 INI 资源："+name,pos);
    }
    else if(!word.empty()&&slotName(word)){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
+   else if(word=="this"){node->kind=Node::Slot;node->slot=word;allowed(false,pos,"贴图过滤");}
    else if(slotName(rest.substr(0,slotLen))){node->kind=Node::Slot;node->slot=rest.substr(0,slotLen);len=slotLen;allowed(false,pos,"贴图过滤");}
    else if(!word.empty()&&iniParam(word,node->index,node->comp))node->kind=Node::Param;
    else if(word=="null"){node->value=-0.0f;}
@@ -252,7 +253,7 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
     len=begin;
     while(len<rest.size()&&identifierChar(rest[len]))++len;
     const auto member=rest.substr(begin,len-begin);
-    if(resource&&slotName(node->slot)){node->slot=resource(node->slot);}
+    if(resource&&(slotName(node->slot)||node->slot=="this")){node->slot=resource(node->slot);}
     if(const auto property=resourceMember(member)){node->property=*property;}
     else{throw ResourceSyntaxError("未支持的资源属性："+node->slot+"->"+member,pos+begin);}
     node->kind=Node::Property;

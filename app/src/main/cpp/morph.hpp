@@ -4,6 +4,9 @@
 #include "migoto/expr.hpp"
 #include <sys/stat.h>
 #include <fstream>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 namespace ms {
 // CPU backend for the converter's restricted, declarative shape programs. No source
@@ -59,12 +62,36 @@ class MorphRun {
  }
  void blend(const Program& p,MorphFrame& frame){
   // Always start at the immutable base: no drift, even after repeated on/off cycles.
+  std::memcpy(frame.rest.data(),blob.data()+p.base,p.n*40);
   const float* active[32];float weights[32];size_t count=0;
   for(const auto& t:p.targets)if(t.last!=0){active[count]=blob.data()+t.offset;weights[count++]=t.last;}
-  for(size_t i=0;i<p.n;i++){
-   float v[10];std::memcpy(v,blob.data()+p.base+i*10,sizeof v);
-   for(size_t j=0;j<count;j++)for(size_t k=0;k<10;k++)v[k]+=active[j][i*10+k]*weights[j];
-   std::memcpy(frame.rest.data()+40*i,v,sizeof v);
+  if(!count)return;
+  // Target-outer keeps the exact per-component addition order of the original
+  // vertex loop while blending every vertex with one pass over each target.
+  for(size_t j=0;j<count;j++){
+   const float weight=weights[j];
+   const float* source=active[j];
+#ifdef __ARM_NEON
+   // frame.rest is a byte buffer; each vertex starts only 4-byte aligned, so use the
+   // unaligned-capable NEON loads/stores for the 4+4+2 component layout.
+   const float32x4_t w4=vdupq_n_f32(weight);
+   const float32x2_t w2=vdup_n_f32(weight);
+   for(size_t i=0;i<p.n;i++){
+    auto* dst=reinterpret_cast<float*>(frame.rest.data()+40*i);
+    const auto* delta=source+i*10;
+    float32x4_t a0=vld1q_f32(dst),a1=vld1q_f32(dst+4);
+    float32x2_t a2=vld1_f32(dst+8);
+    a0=vfmaq_f32(a0,vld1q_f32(delta),w4);
+    a1=vfmaq_f32(a1,vld1q_f32(delta+4),w4);
+    a2=vfma_f32(a2,vld1_f32(delta+8),w2);
+    vst1q_f32(dst,a0);vst1q_f32(dst+4,a1);vst1_f32(dst+8,a2);
+   }
+#else
+   const float* __restrict delta=source;
+   float* __restrict dst=reinterpret_cast<float*>(frame.rest.data());
+   const size_t total=10*p.n;
+   for(size_t i=0;i<total;i++)dst[i]+=delta[i]*weight;
+#endif
   }
  }
 public:
@@ -107,16 +134,27 @@ public:
  template<class Lookup> bool update(uint64_t now,const Assignment& choices,Lookup live){
   if(programs.empty())return false;
   poll(now);
+  bool inputsChanged=!started;
   for(auto& e:vars){
    const auto choice=choices.find(e.first);
    float v=choice==choices.end()?defaults.at(e.first):float(choice->second);
    if(auto current=live(e.first);current&&std::isfinite(*current))v=*current;
    const auto it=inputs.find(e.first);
-   e.second.value=it==inputs.end()?v:it->second;
+   const float next=it==inputs.end()?v:it->second;
+   uint32_t oldBits=0,newBits=0;
+   std::memcpy(&oldBits,&e.second.value,sizeof oldBits);
+   std::memcpy(&newBits,&next,sizeof newBits);
+   if(oldBits!=newBits)inputsChanged=true;
+   e.second.value=next;
   }
   const double dt=started&&now>=lastTime?std::min(0.25,double(now-lastTime)/1000):0;lastTime=now;bool changed=false;
   for(size_t i=0;i<programs.size();i++){
    auto& p=programs[i];bool dirty=!started;
+   bool animated=false;
+   for(const auto& t:p.targets)if(t.frequency!=0){animated=true;break;}
+   // Expression inputs (and the animated phases) are unchanged in this case, so every
+   // target would evaluate to its previous weight and the mesh cannot change.
+   if(!dirty&&!inputsChanged&&!(animated&&dt!=0))continue;
    for(auto& t:p.targets){float w=0;float condition=t.when(ctx);
     if(std::isfinite(condition)&&condition!=0){float value=t.value(ctx);
      if(std::isfinite(value)&&std::abs(value)<=1000000){

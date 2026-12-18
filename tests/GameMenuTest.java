@@ -48,6 +48,10 @@ public class GameMenuTest {
         check(s.accept(s.frame(box.click(0.5f,0.5f,true),null,engine),true).equals(Collections.singletonMap("$outfit",0)));
         check(s.accept(s.frame(null,Collections.singletonMap("$outfit",1),engine),false).isEmpty());
         check(((Number)s.previous.get("$hat")).intValue()==2);
+        // Runtime-logic mods without static variants still propagate changed integer persist variables on click.
+        GameMenuSession runtimeOnly=new GameMenuSession(root.toFile(),new KeyBinds.KeySet(),null,Collections.emptyMap());
+        check(runtimeOnly.accept(runtimeOnly.press("P",0,engine),false).isEmpty());
+        check(runtimeOnly.accept(runtimeOnly.frame(box.click(0.5f,0.5f,false),null,engine),true).equals(Collections.singletonMap("$hat",2)));
         write(root.resolve("morph.json"),Json.write(Json.of("crc32",4294967294L,"defaults",Json.of("$amount",0))));
         GameMenuSession sliders=new GameMenuSession(root.toFile(),keys,v,Collections.emptyMap());
         sliders.publish(Json.of("vars",Json.of("$amount",0.375,"$unrelated",5)));

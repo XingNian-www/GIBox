@@ -31,6 +31,100 @@ public final class ModelConverter {
     private static void check(boolean ok,String message) { if(!ok) throw new IllegalArgumentException(message); }
     private static String lower(String s) { return s.toLowerCase(Locale.ROOT); }
     static String clean(String s) { int p=s.indexOf(';'); return (p<0?s:s.substring(0,p)).trim(); }
+    // Hot INI loops call these on every line: hand-written prefix/digit checks avoid allocating
+    // a Matcher (and recompiling a Pattern) for simple slot names and binding prefixes.
+    private static boolean asciiDigits(String s,int from){
+        if(s==null||from>=s.length())return false;
+        for(int i=from;i<s.length();i++){char c=s.charAt(i);if(c<'0'||c>'9')return false;}
+        return true;
+    }
+    static boolean isVbSlot(String s){
+        return s!=null&&s.length()>=3&&s.charAt(0)=='v'&&s.charAt(1)=='b'&&asciiDigits(s,2);
+    }
+    static boolean isPsSlot(String s){
+        return s!=null&&s.length()>=5&&s.charAt(0)=='p'&&s.charAt(1)=='s'&&s.charAt(2)=='-'&&s.charAt(3)=='t'&&asciiDigits(s,4);
+    }
+    static boolean isShaderSlot(String s){
+        if(s==null||s.length()<5||s.charAt(1)!='s'||s.charAt(2)!='-'||s.charAt(3)!='t')return false;
+        char p=s.charAt(0);return (p=='p'||p=='v')&&asciiDigits(s,4);
+    }
+    private static boolean regexSpace(char c){
+        return c==' '||c=='\t'||c=='\n'||c=='\u000B'||c=='\f'||c=='\r';
+    }
+    private static int skipRegexSpaces(String s,int i){
+        while(i<s.length()&&regexSpace(s.charAt(i)))i++;
+        return i;
+    }
+    private static String stripPrefixed(String s,String prefix,boolean ignoreCase){
+        int n=s==null?0:s.length();
+        if(s==null||n<prefix.length()+1||!s.regionMatches(ignoreCase,0,prefix,0,prefix.length())||!regexSpace(s.charAt(prefix.length())))return s;
+        return s.substring(skipRegexSpaces(s,prefix.length()+1));
+    }
+    private static String stripRef(String s,boolean ignoreCase){
+        return stripPrefixed(s,"ref",ignoreCase);
+    }
+    private static String stripRefOrReference(String s,boolean ignoreCase){
+        String out=stripPrefixed(s,"reference",ignoreCase);
+        if(out!=s)return out;
+        return stripPrefixed(s,"ref",ignoreCase);
+    }
+    private static String stripResourceRef(String s){
+        String out=stripPrefixed(s,"copy_desc",true);
+        if(out!=s)return out;
+        out=stripPrefixed(s,"reference",true);
+        if(out!=s)return out;
+        out=stripPrefixed(s,"copy",true);
+        if(out!=s)return out;
+        return stripPrefixed(s,"ref",true);
+    }
+    private static String stripRepeatedRefs(String s){
+        if(s==null)return null;
+        String out=s;
+        for(;;){
+            String next=stripPrefixed(out,"unless_null",true);
+            if(next==out)next=stripPrefixed(out,"reference",true);
+            if(next==out)next=stripPrefixed(out,"copy",true);
+            if(next==out)next=stripPrefixed(out,"ref",true);
+            if(next==out)return out;
+            out=next;
+        }
+    }
+    private static String stripPrePost(String s,boolean ignoreCase){
+        String out=stripPrefixed(s,"pre",ignoreCase);
+        if(out!=s)return out;
+        return stripPrefixed(s,"post",ignoreCase);
+    }
+    private static boolean isRunCommand(String s,boolean ignoreCase){
+        if(s==null)return false;
+        String rest=stripPrePost(s,ignoreCase);
+        return rest.equals("run");
+    }
+    private static boolean isNamedCommand(String s,String name,boolean ignoreCase){
+        return s!=null&&stripPrePost(s,ignoreCase).equals(name);
+    }
+    private static boolean isPsSlotUpTo(String s,int max){
+        if(!isPsSlot(s)||s.length()!=5)return false;
+        int d=s.charAt(4)-'0';return d>=0&&d<=max;
+    }
+    private static String stripTrailingUnlessNull(String s){
+        if(s==null)return null;
+        int end=s.length()-"unless_null".length();
+        if(end<=0||!s.endsWith("unless_null"))return s;
+        int i=end;
+        while(i>0&&regexSpace(s.charAt(i-1)))i--;
+        return i==end?s:s.substring(0,i);
+    }
+    private static String stripOptionalRefUnlessNull(String s){
+        String out=stripPrefixed(s,"reference",false);
+        if(out==s)out=stripPrefixed(s,"ref",false);
+        return stripPrefixed(out,"unless_null",false);
+    }
+    private static boolean isCopyRefSo(String s){
+        String rest=stripPrefixed(s,"reference",false);
+        if(rest==s)rest=stripPrefixed(s,"copy",false);
+        if(rest==s)rest=stripPrefixed(s,"ref",false);
+        return rest!=s&&rest.startsWith("so")&&asciiDigits(rest,2);
+    }
     private static byte[] read(File f) throws Exception { check(f.length()<=256L*1024*1024,"文件过大："+f); return Files.readAllBytes(f.toPath()); }
     private static ByteBuffer buf(byte[] a) { return ByteBuffer.wrap(a).order(ByteOrder.LITTLE_ENDIAN); }
     private static byte[] text(String s) { return s.getBytes(StandardCharsets.UTF_8); }
@@ -196,7 +290,7 @@ public final class ModelConverter {
             for(int k=i;k<lines.size();k++){String a=lower(lines.get(k)).trim();
                 if(a.startsWith("if ")){depth++;continue;}if(a.equals("endif")){if(--depth==0)return k;continue;}
                 if(a.equals("else")||a.startsWith("else if ")||a.startsWith("elseif ")||a.startsWith("elif "))continue;
-                if(!a.replaceFirst("^(pre|post)\\s+","").startsWith("$"))return -1;}
+                if(!stripPrePost(a,false).startsWith("$"))return -1;}
             return -1;}
         List<Map<String,Integer>> variants(boolean all){List<Map<String,Integer>> o=new ArrayList<>();o.add(new LinkedHashMap<>(vars));if(!all)return o;
             for(String k:vars.keySet()){List<Map<String,Integer>> next=new ArrayList<>();TreeSet<Integer> values=choices.get(k);if(values==null)continue;for(Map<String,Integer> a:o)for(int n:values){Map<String,Integer>b=new LinkedHashMap<>(a);b.put(k,n);next.add(b);check(next.size()<=32,"款式组合超过 32；请关闭枚举或简化变量");}o=next;}return o;
@@ -219,7 +313,7 @@ public final class ModelConverter {
         Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
     static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
-    private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
+    private static boolean binding(String k){return k.equals("ib")||isVbSlot(k)||isPsSlot(k)||k.equals("this");}
     private static boolean unbound(String name){return name==null||name.equalsIgnoreCase("null");}
     private static boolean nnFix(String name){return lower(name.trim()).equals("commandlist\\global\\orfix\\nnfix");}
     private static boolean customShaderName(String name){
@@ -263,14 +357,14 @@ public final class ModelConverter {
         for(String field:MATERIAL_FIELDS)bindings.remove(field);
         for(Map.Entry<String,String> e:sources.entrySet()){
             String value=lower(bindings.getOrDefault(e.getValue(),"null")).trim();
-            bindings.put(e.getKey(),value.replaceFirst("^ref(?:erence)?\\s+",""));
+            bindings.put(e.getKey(),stripRefOrReference(value,false));
         }
         bindings.keySet().removeIf(k->k.startsWith("resource\\gimi\\"));
     }
     private static void namedMaterialRef(Map<String,String> bindings,String key,String value){
         String src=lower(value.trim());
         boolean unless=src.endsWith(" unless_null")||src.startsWith("unless_null ")||src.contains(" unless_null ");
-        src=src.replaceFirst("^(?:(?:ref|reference|copy|unless_null)\\s+)+","").replaceFirst("\\s+unless_null$","");
+        src=stripTrailingUnlessNull(stripRepeatedRefs(src));
         if(src.startsWith("ps-t")||src.startsWith("resource\\gimi\\"))src=bindings.get(src);
         if(!unless||!unbound(src))bindings.put(key,src==null?"null":src);
     }
@@ -289,7 +383,7 @@ public final class ModelConverter {
     }
     private static boolean texcoordStride(int stride){return stride==8||(stride>=12&&stride<=36&&(stride-4)%8==0);}
     private static void assign(Map<String,Resource> rs,Map<String,String> bindings,String key,String value){
-        if(key.matches("vb[0-9]+")){
+        if(isVbSlot(key)){
             String previous=bindings.get(key);
             if(unbound(value)){
                 if(!unbound(previous)){int kind=streamKind(resource(rs,previous));if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
@@ -405,15 +499,15 @@ public final class ModelConverter {
                 String scope=lower(s.name.substring(15)).replaceFirst("(?:position|blend|texcoords?|vertexlimitraise)(?:[_-]?[0-9]+)?$","");
                 for(String l:ini.active(s,vars)){
                     String[] a=kv(l);if(a==null)continue;
-                    if(a[0].matches("vb[0-9]+")&&!unbound(a[1])){
-                        String rn=lower(a[1].replaceFirst("(?i)^ref\\s+","").trim());
+                    if(isVbSlot(a[0])&&!unbound(a[1])){
+                        String rn=lower(stripRef(a[1],true).trim());
                         Resource r=out.get(rn);
                         if(r!=null){
                             int kind=streamKind(r);
                             if(kind==0)scopePos.putIfAbsent(scope,rn);
                             else if(kind==1)scopeBlend.putIfAbsent(scope,rn);
                         }
-                    }else if(emptyBuffers.contains(a[0])&&lower(a[1]).matches("(?:copy|ref|reference)\\s+so[0-9]+")){
+                    }else if(emptyBuffers.contains(a[0])&&isCopyRefSo(lower(a[1]))){
                         copyScopes.putIfAbsent(a[0],scope);
                     }
                 }
@@ -430,12 +524,12 @@ public final class ModelConverter {
         }
         return out;
     }
-    private static Resource resource(Map<String,Resource> resources,String name){if(name==null)return null;String n=name.replaceFirst("(?i)^ref\\s+","").trim();Resource r=resources.get(lower(n));check(r!=null,"缺少资源定义："+name);return r;}
-    private static Resource optionalResource(Map<String,Resource> resources,String name){if(unbound(name))return null;String n=name.replaceFirst("(?i)^ref\\s+","").trim();return resources.get(lower(n));}
+    private static Resource resource(Map<String,Resource> resources,String name){if(name==null)return null;String n=stripRef(name,true).trim();Resource r=resources.get(lower(n));check(r!=null,"缺少资源定义："+name);return r;}
+    private static Resource optionalResource(Map<String,Resource> resources,String name){if(unbound(name))return null;String n=stripRef(name,true).trim();return resources.get(lower(n));}
     private static String identity(Resource r){return r.file.getPath()+"|"+r.stride;}
     private static Resource localStream(Map<String,Resource> rs,Map<String,String> bindings,int kind){
         LinkedHashMap<String,Resource> hits=new LinkedHashMap<>();
-        for(Map.Entry<String,String> a:bindings.entrySet())if((a.getKey().matches("vb[0-9]+")||a.getKey().equals(streamKey(kind)))&&!unbound(a.getValue())){
+        for(Map.Entry<String,String> a:bindings.entrySet())if((isVbSlot(a.getKey())||a.getKey().equals(streamKey(kind)))&&!unbound(a.getValue())){
             Resource r=resource(rs,a.getValue());if(streamKind(r)==kind)hits.put(identity(r),r);
         }
         check(hits.size()<=1,"局部 "+streamName(kind)+" 顶点流有歧义："+hits.keySet());
@@ -445,7 +539,7 @@ public final class ModelConverter {
     private static boolean declaresDraw(Ini ini,Section s,Set<String> visited){
         if(!visited.add(lower(s.name)))return false;
         for(String l:s.lines){String[] a=kv(l);if(a==null)continue;String command=a[0];
-            if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
+            if(customShaderName(s.name))command=stripPrePost(command,false);
             if(command.equals("drawindexed")||command.equals("drawindexedinstanced"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
         return false;
     }
@@ -462,7 +556,7 @@ public final class ModelConverter {
         // A section's own vertex streams take priority over a reused IB's filename.
         if(lower(d.part).startsWith(scope))return (Integer.MAX_VALUE/2)+scope.length();
         String ib=d.bindings.get("ib");if(!unbound(ib)){
-            String r=lower(ib.replaceFirst("(?i)^ref\\s+","").replaceFirst("(?i)^resource", ""));
+            String r=lower(stripRef(ib,true).replaceFirst("(?i)^resource", ""));
             if(r.startsWith(scope)||lower(resource(rs,ib).file.getName()).startsWith(scope))return scope.length();
         }
         return -1;
@@ -515,7 +609,7 @@ public final class ModelConverter {
         for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")){
             Evaluated e=new Evaluated(ini,s,vars,rs);
             if("skip".equals(e.bindings.get("handling")))return true;
-            for(Map.Entry<String,String> b:e.bindings.entrySet())if((b.getKey().equals("ib")||b.getKey().matches("vb[0-9]+"))&&!unbound(b.getValue()))return true;
+            for(Map.Entry<String,String> b:e.bindings.entrySet())if((b.getKey().equals("ib")||isVbSlot(b.getKey()))&&!unbound(b.getValue()))return true;
         }
         return false;
     }
@@ -525,7 +619,7 @@ public final class ModelConverter {
      *  different files in one assignment are refused. */
     private static Resource faceTexture(Ini ini,Map<String,Integer> vars,Map<String,Resource> rs){Resource found=null;
         for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")){Evaluated e=new Evaluated(ini,s,vars,rs);String t=e.bindings.get("ps-t0");if(unbound(t))t=e.bindings.get("this");
-            if(e.declaresDraw||!e.draws.isEmpty()||unbound(t))continue;boolean buffers=false;for(String k:e.bindings.keySet())buffers|=k.equals("ib")||k.matches("vb[0-9]+")||k.startsWith("vertex-stream:");
+            if(e.declaresDraw||!e.draws.isEmpty()||unbound(t))continue;boolean buffers=false;for(String k:e.bindings.keySet())buffers|=k.equals("ib")||isVbSlot(k)||k.startsWith("vertex-stream:");
             if(buffers||!faceDiffuse(e.name)&&!faceDiffuse(t))continue;Resource r=resource(rs,t);
             if(found!=null&&!textureIdentity(found).equals(textureIdentity(r)))check(false,"脸部贴图有多个来源："+found.file.getName()+"、"+r.file.getName());found=r;}
         return found;}
@@ -540,9 +634,12 @@ public final class ModelConverter {
     private static Resource faceTexture(Ini ini,File src,List<Map<String,Integer>> converted,StringBuilder log)throws Exception{Resource face=null;boolean varies=false;
         Set<String> own=new TreeSet<>();for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")&&faceSection(ini,s,new HashSet<>()))own.addAll(sectionVars(ini,s,new HashSet<>()));
         List<Map<String,Integer>> assignments=new ArrayList<>(converted);
-        for(String k:own){TreeSet<Integer> values=ini.choices.get(k);if(values==null)continue;List<Map<String,Integer>> more=new ArrayList<>();
+        for(String k:own){TreeSet<Integer> values=ini.choices.get(k);if(values==null)continue;
+            long total=(long)assignments.size()*values.size();
+            check(total<=MAX_ASSIGNMENTS,"脸部贴图条件的取值组合过多");
+            List<Map<String,Integer>> more=new ArrayList<>((int)total);
             for(Map<String,Integer> a:assignments)for(int v:values){Map<String,Integer> b=new LinkedHashMap<>(a);b.put(k,v);more.add(b);}
-            check(more.size()<=MAX_ASSIGNMENTS,"脸部贴图条件的取值组合过多");assignments=more;}
+            assignments=more;}
         for(int i=0;i<assignments.size();i++){Map<String,Integer> a=assignments.get(i);Resource f=faceTexture(ini,a,resources(ini,src,a));
             if(i==0)face=f;else varies|=!textureIdentity(face).equals(textureIdentity(f));}
         if(varies){log.append("脸部贴图随款式或动画帧变化，暂不导入，脸部保持游戏原版\n");return null;}
@@ -561,8 +658,8 @@ public final class ModelConverter {
     static boolean textureOnly(Ini ini){boolean textures=false,forwarded=false,draws=false;
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride")&&!lower(s.name).startsWith("shaderoverride")&&!lower(s.name).startsWith("commandlist"))continue;
             for(String l:s.lines){String[] a=kv(l);if(a==null)continue;
-                if((a[0].equals("ib")||a[0].matches("vb[0-9]+"))&&!unbound(a[1])&&lower(a[1]).replaceFirst("^ref\\s+","").startsWith("resource"))return false;
-                if(a[0].equals("this")||a[0].matches("(ps|vs)-t[0-9]+")||a[0].startsWith("resource\\gimi\\")||(a[0].equals("run")&&lower(a[1]).contains("settextures")))textures=true;
+                if((a[0].equals("ib")||isVbSlot(a[0]))&&!unbound(a[1])&&stripRef(lower(a[1]),false).startsWith("resource"))return false;
+                if(a[0].equals("this")||isShaderSlot(a[0])||a[0].startsWith("resource\\gimi\\")||(a[0].equals("run")&&lower(a[1]).contains("settextures")))textures=true;
                 if(a[0].equals("checktextureoverride")||(a[0].equals("run")&&lower(a[1]).startsWith("commandlist")))forwarded=true;
                 if(a[0].startsWith("draw"))draws=true;}}
         return textures||(forwarded&&!draws);}
@@ -589,9 +686,9 @@ public final class ModelConverter {
                 for(String line:section.lines){
                     String[] field=kv(line);
                     if(field!=null){
-                        String key=field[0].replaceFirst("^(pre|post)\\s+","");
-                        if(key.matches("vb[0-9]+")){
-                            boundVertices.add(lower(field[1]).replaceFirst("^(ref|reference)\\s+",""));
+                        String key=stripPrePost(field[0],false);
+                        if(isVbSlot(key)){
+                            boundVertices.add(stripRefOrReference(lower(field[1]),false));
                         }
                         draw|=key.equals("draw")||key.equals("drawinstanced")||key.equals("drawindexedinstanced");
                         if(key.equals("drawindexed")){
@@ -616,13 +713,16 @@ public final class ModelConverter {
                 if(field==null)continue;
                 if(name.startsWith("resource")&&field[0].equals("filename")&&
                    TextureIni.geometryAsset(field[1].replace("\"","")))return false;
-                if(field[0].matches("(?:(?:pre|post)\\s+)?run")&&TextureIni.shaderSection(lower(field[1])))shader=true;
-                if(name.equals("present")&&field[0].matches("(?:(?:pre|post)\\s+)?run")&&field[1].contains("\\"))shader=true;
+                if(isRunCommand(field[0],false)&&TextureIni.shaderSection(lower(field[1])))shader=true;
+                if(name.equals("present")&&isRunCommand(field[0],false)&&field[1].contains("\\"))shader=true;
             }
         }
         return shader;
     }
-    static final int MAX_ASSIGNMENTS=4096;
+    /** Variant-assignment budget for enumeration and PerDrawPlan pruning (large flagships can hold more than 4096). */
+    static final int MAX_ASSIGNMENTS=8192;
+    /** Per-draw "when"/"replaceWhen" allow rows stay within the model.json limit (ModelManifest, model.hpp maxAllow). */
+    static final int MAX_ALLOW=4096;
     private static final Pattern CONDITION_VAR=Pattern.compile("\\$[a-z_][a-z0-9_]*");
     private static boolean controlSection(String name){String n=lower(name);return n.startsWith("key")||n.equals("present")||n.equals("constants");}
     /** Only commands reached by model overrides/resources affect imported geometry. PC mouse/menu helpers do not. */
@@ -672,7 +772,7 @@ public final class ModelConverter {
                 if(target!=null&&!sectionVars(ini,target,new HashSet<>()).isEmpty())return false;
             }
             else if(!a[0].equals("hash")&&!a[0].equals("match_first_index")&&!a[0].equals("match_priority")
-                    &&!a[0].equals("handling")&&!a[0].matches("ps-t[0-9]+")&&!a[0].matches("vb[0-9]+")
+                    &&!a[0].equals("handling")&&!isPsSlot(a[0])&&!isVbSlot(a[0])
                     &&!a[0].startsWith("resource\\"))return false;
         }
         return draw&&!guarded;
@@ -683,7 +783,7 @@ public final class ModelConverter {
         java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=names.indexOf(v);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
         Map<String,Set<String>> byHash=new HashMap<>(),resources=new HashMap<>();List<Set<String>> providers=new ArrayList<>();Map<Section,Set<String>> own=new LinkedHashMap<>();
         for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);if(!splitRanges||!isolatedRanges(ini,s))join.accept(vs);if(vs.isEmpty())continue;
-            String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
+            String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(isVbSlot(a[0]))binds=true;}
             boolean child=false;for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("ib"))child=true;}
             if(!hash.isEmpty()&&!child)byHash.computeIfAbsent(hash,k->new HashSet<>()).addAll(vs);
             if(lower(s.name).startsWith("resource"))resources.put(lower(s.name),vs);
@@ -708,7 +808,7 @@ public final class ModelConverter {
     static Set<String> writtenVariables(Ini ini){
         Set<String> out=new HashSet<>();
         for(Section s:ini.sections.values()){String n=lower(s.name);if(n.equals("constants")||n.equals("persist"))continue;
-            for(String l:s.lines){String t=l.replaceFirst("(?i)^(?:pre|post)\\s+","").trim();String[] a=kv(t);
+            for(String l:s.lines){String t=stripPrePost(l,true).trim();String[] a=kv(t);
                 if(a!=null&&a[0].startsWith("$")&&ini.vars.containsKey(a[0]))out.add(a[0]);}}
         return out;
     }
@@ -803,6 +903,34 @@ public final class ModelConverter {
         static final class SiteSpec {
             final String siteKey;final List<String> vars;final int[] validRuns;
             SiteSpec(String sk,List<String> vs,int[] vr){siteKey=sk;vars=vs;validRuns=vr;}
+        }
+        static final class AllowRow {
+            final List<List<Integer>> dims;boolean[] full;
+            AllowRow(List<List<Integer>> d,boolean[] f){dims=d;full=f;}
+        }
+        private static boolean coversFullChoices(List<Integer> vals,List<Integer> dom){
+            if(vals==dom||vals.equals(dom))return true;
+            return vals.size()==dom.size()&&new HashSet<>(vals).containsAll(dom);
+        }
+        private static boolean allowCovers(AllowRow cover,AllowRow row){
+            for(int j=0;j<row.dims.size();j++){
+                if(cover.full[j])continue;
+                if(row.full[j])return false;
+                List<Integer> a=cover.dims.get(j),b=row.dims.get(j);
+                if(a==b||a.equals(b))continue;
+                if(b.size()>a.size()||!new HashSet<>(a).containsAll(b))return false;
+            }
+            return true;
+        }
+        private static void removeAllowDimension(List<String> activeVars,List<AllowRow> rows,int vi){
+            activeVars.remove(vi);
+            for(AllowRow r:rows){
+                r.dims.remove(vi);
+                boolean[] nf=new boolean[r.full.length-1];
+                System.arraycopy(r.full,0,nf,0,vi);
+                System.arraycopy(r.full,vi+1,nf,vi,r.full.length-vi-1);
+                r.full=nf;
+            }
         }
         static final class BranchFrame {
             final Set<String> condVars=new LinkedHashSet<>();
@@ -929,7 +1057,7 @@ public final class ModelConverter {
                 if(binding(k)||k.startsWith("resource\\gimi\\")||(k.startsWith("resource")&&!k.startsWith("resource\\"))||texFxArgument(k)){
                     String bkey=k.startsWith("resource\\gimi\\")?("gimi:"+k.substring(14)):(k.startsWith("resource")&&!k.startsWith("resource\\")?"custom-res:"+k:k);
                     Set<String> d=new LinkedHashSet<>(cur);
-                    String clean=lower(v.replaceFirst("(?i)^(?:ref|reference|copy|copy_desc)\\s+","").trim());
+                    String clean=lower(stripResourceRef(v).trim());
                     Set<String> refd=bindingDeps.get("custom-res:"+clean);if(refd!=null)d.addAll(refd);
                     bindingDeps.put(bkey,d);
                     bindingVals.put(bkey,new LinkedHashSet<>(Collections.singletonList(clean)));
@@ -973,7 +1101,7 @@ public final class ModelConverter {
                     String h="";boolean draws=false,binds=false,hasIb=false,hasThis=false;
                     for(String l:s.lines){String[] a=kv(l);if(a==null)continue;
                         if(a[0].equals("hash"))h=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;
-                        if(a[0].matches("vb[0-9]+"))binds=true;if(a[0].equals("ib"))hasIb=true;if(a[0].equals("this"))hasThis=true;}
+                        if(isVbSlot(a[0]))binds=true;if(a[0].equals("ib"))hasIb=true;if(a[0].equals("this"))hasThis=true;}
                     if((binds&&!draws&&!hasIb)||(hasThis&&!draws&&!hasIb&&!binds))globalDeps.addAll(sv);
                     if(!h.isEmpty()&&!hasIb)hashAutoDeps.computeIfAbsent(h,x->new LinkedHashSet<>()).addAll(sv);
                 }
@@ -1086,34 +1214,88 @@ public final class ModelConverter {
                 }
                 List<String> activeVars=new ArrayList<>();
                 for(String v:effVars)if(unionVarSet.contains(v))activeVars.add(v);
-                LinkedHashSet<List<Integer>> allow=new LinkedHashSet<>();
+                List<AllowRow> rows=new ArrayList<>();
                 for(int si=0;si<activeSpecs.size();si++){
                     SiteSpec spec=activeSpecs.get(si);Set<Integer> emittedSigs=activeSigs.get(si);
                     Set<String> specVarSet=new HashSet<>(spec.vars);
                     for(int rid:spec.validRuns){
                         if(!emittedSigs.contains(sigOf[rid]))continue;
                         Map<String,Integer> run=runs.get(rid);
-                        List<List<Integer>> expanded=Collections.singletonList(Collections.emptyList());
-                        for(String v:activeVars){
+                        List<List<Integer>> dims=new ArrayList<>(activeVars.size());
+                        boolean[] full=new boolean[activeVars.size()];
+                        for(int vi=0;vi<activeVars.size();vi++){
+                            String v=activeVars.get(vi);
                             List<Integer> vals=specVarSet.contains(v)?quotient.expandValue(v,run.get(v)):fullChoices.get(v);
-                            if((long)expanded.size()*vals.size()>MAX_ASSIGNMENTS)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
-                            List<List<Integer>> next=new ArrayList<>(expanded.size()*vals.size());
-                            for(List<Integer> prefix:expanded)for(int val:vals){List<Integer> t=new ArrayList<>(prefix.size()+1);t.addAll(prefix);t.add(val);next.add(t);}
-                            expanded=next;
+                            dims.add(vals);
+                            full[vi]=coversFullChoices(vals,fullChoices.get(v));
                         }
-                        allow.addAll(expanded);
-                        if(allow.size()>MAX_ASSIGNMENTS)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                        rows.add(new AllowRow(dims,full));
                     }
+                }
+                if(rows.isEmpty())throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                // Skip dimensions that are full-domain before expanding: multiplying them out can hit MAX_ALLOW
+                // even though the projection below would drop them (an unrelated variable must not fake an overflow).
+                while(!activeVars.isEmpty()){
+                    boolean changed=false,universal=false;
+                    for(AllowRow r:rows){boolean all=true;for(boolean f:r.full)if(!f){all=false;break;}if(all){universal=true;break;}}
+                    if(universal){
+                        activeVars.clear();rows.clear();
+                        rows.add(new AllowRow(new ArrayList<List<Integer>>(),new boolean[0]));
+                        break;
+                    }
+                    for(int vi=activeVars.size()-1;vi>=0;vi--){
+                        boolean all=true;for(AllowRow r:rows)if(!r.full[vi]){all=false;break;}
+                        if(all){removeAllowDimension(activeVars,rows,vi);changed=true;break;}
+                    }
+                    if(changed)continue;
+                    // A constrained row subsumed by a full-domain row adds nothing; drop the dimension when
+                    // every remaining constrained row is covered that way (bounded work for huge row lists).
+                    for(int vi=activeVars.size()-1;vi>=0;vi--){
+                        int wild=0,part=0;
+                        for(AllowRow r:rows)if(r.full[vi])wild++;else part++;
+                        if(wild==0||part==0||(long)wild*part>65536L)continue;
+                        boolean coveredAll=true;
+                        for(AllowRow p:rows)if(!p.full[vi]){
+                            boolean covered=false;
+                            for(AllowRow w:rows)if(w.full[vi]&&allowCovers(w,p)){covered=true;break;}
+                            if(!covered){coveredAll=false;break;}
+                        }
+                        if(coveredAll){
+                            for(Iterator<AllowRow> it=rows.iterator();it.hasNext();)if(!it.next().full[vi])it.remove();
+                            removeAllowDimension(activeVars,rows,vi);
+                            changed=true;break;
+                        }
+                    }
+                    if(!changed)break;
+                }
+                LinkedHashSet<List<Integer>> allow=new LinkedHashSet<>();
+                long temporaryLimit=(long)MAX_ALLOW*64L;
+                for(AllowRow row:rows){
+                    long size=1;
+                    for(int vi=0;vi<activeVars.size();vi++){
+                        size*=row.dims.get(vi).size();
+                        if(size>temporaryLimit)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
+                    }
+                    List<List<Integer>> expanded=Collections.singletonList(Collections.emptyList());
+                    for(int vi=0;vi<activeVars.size();vi++){
+                        List<Integer> vals=row.dims.get(vi);
+                        List<List<Integer>> next=new ArrayList<>(expanded.size()*vals.size());
+                        for(List<Integer> prefix:expanded)for(int val:vals){List<Integer> t=new ArrayList<>(prefix.size()+1);t.addAll(prefix);t.add(val);next.add(t);}
+                        expanded=next;
+                    }
+                    allow.addAll(expanded);
+                    if(allow.size()>temporaryLimit)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
                 }
                 if(allow.isEmpty())throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
                 // Project out any variable whose values cover its entire fullChoices domain for every combination of the rest.
                 for(int vi=activeVars.size()-1;vi>=0;vi--){
                     int dom=fullChoices.get(activeVars.get(vi)).size();
-                    if(allow.size()%dom!=0)continue;
+                    if(dom<=0||allow.size()%dom!=0)continue;
                     LinkedHashSet<List<Integer>> proj=new LinkedHashSet<>(allow.size()/dom+1);
                     for(List<Integer> t:allow){List<Integer> p=new ArrayList<>(t.size()-1);for(int j=0;j<t.size();j++)if(j!=vi)p.add(t.get(j));proj.add(p);}
                     if((long)proj.size()*dom==allow.size()){activeVars.remove(vi);allow=proj;}
                 }
+                if(allow.size()>MAX_ALLOW)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
                 String[] f=fields.get(k);Map<String,Object> d=Json.of("start",Integer.parseInt(f[0]),"count",Integer.parseInt(f[1]),"material",f[2],"slot",Integer.parseInt(f[3]));
                 if(!f[4].isEmpty())d.put("sourceSlot",Integer.parseInt(f[4]));
                 if(!activeVars.isEmpty()){
@@ -1191,12 +1373,14 @@ public final class ModelConverter {
                         for(int dIdx=0;dIdx<deps.size();dIdx++){
                             int rep=var.values.get(vs.get(deps.get(dIdx))).get(var.digit(depGroup,i,deps.get(dIdx)));
                             List<Integer> vals=quotient.expandValue(depNames.get(dIdx),rep);
+                            if((long)expanded.size()*vals.size()>MAX_ALLOW)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
                             List<List<Integer>> next=new ArrayList<>(expanded.size()*vals.size());
                             for(List<Integer> prefix:expanded)for(int val:vals){List<Integer> row=new ArrayList<>(prefix.size()+1);row.addAll(prefix);row.add(val);next.add(row);}
                             expanded=next;
                         }
                         allow.addAll(expanded);
                     }
+                    if(allow.size()>MAX_ALLOW)throw new Entangled(new TreeSet<>(Collections.singletonList(-1)));
                 }
                 List<Object> names=new ArrayList<>(depNames);shown.addAll(depNames);
                 d.put("when",Json.of("vars",names,"allow",new ArrayList<Object>(allow)));}
@@ -1788,7 +1972,7 @@ public final class ModelConverter {
     private static void thisTextures(Ini ini,Map<String,Integer> vars,List<Draw> draws,Map<String,Resource> rs){
         List<String[]> ov=new ArrayList<>();   // {texture hash, section name, resource}
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;Evaluated e=new Evaluated(ini,s,vars,rs);String t=e.bindings.get("this");
-            if(unbound(t)||e.declaresDraw||!e.draws.isEmpty())continue;boolean buffers=false;for(String k:e.bindings.keySet())buffers|=k.equals("ib")||k.matches("vb[0-9]+");if(buffers)continue;
+            if(unbound(t)||e.declaresDraw||!e.draws.isEmpty())continue;boolean buffers=false;for(String k:e.bindings.keySet())buffers|=k.equals("ib")||isVbSlot(k);if(buffers)continue;
             ov.add(new String[]{lower(e.hash),s.name,t});}
         if(ov.isEmpty())return;
         for(Draw d:draws){Section s=ini.sections.get("textureoverride"+lower(d.part));if(s==null)continue;String first="";
@@ -1862,7 +2046,7 @@ public final class ModelConverter {
                     if(line.matches("(?:global |persist )+\\$[a-z0-9_]+"))continue;
                     ordinary=false;break outer;
                 }
-                String key=assignment[0].replaceFirst("^(?:pre|post)\\s+","");
+                String key=stripPrePost(assignment[0],false);
                 if(key.equals("run")&&lower(assignment[1]).matches("commandlist[a-z0-9_.]+")&&ini.sections.containsKey(lower(assignment[1])))continue;
                 if(key.matches("(?:(?:global|persist) )*\\$[a-z0-9_]+|namespace|hash|match_first_index|match_index_count|handling|draw|drawindexed|ib|vb[012]|ps-t[0-9]+|type|stride|format|filename|key|back|condition"))continue;
                 ordinary=false;break outer;
@@ -2298,7 +2482,7 @@ public final class ModelConverter {
     }
     private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log,boolean scanAllInis)throws Exception{
         if(!scanAllInis&&ini.transparencyMaterialFields.isEmpty()&&ini.sections.values().stream().noneMatch(s->s.lines.stream().anyMatch(l->{
-            String[] a=kv(l);return a!=null&&a[0].matches("(?:pre\\s+|post\\s+)?ps-t(69|70)");
+            String[] a=kv(l);if(a==null)return false;String key=stripPrePost(a[0],false);return key.equals("ps-t69")||key.equals("ps-t70");
         })))return Collections.emptyMap();
         List<File> files=new ArrayList<>();
         List<String> texts=new ArrayList<>(),namespaces=new ArrayList<>();
@@ -2314,7 +2498,7 @@ public final class ModelConverter {
         for(int i=0;i<texts.size();i++)for(String raw:texts.get(i).split("\\R")){
             String[] a=kv(clean(raw));
             if(a==null)continue;
-            String key=a[0].replaceFirst("^(?:pre|post)\\s+","");
+            String key=stripPrePost(a[0],false);
             String value=effectResource(lower(a[1]),namespaces.get(i),resources);
             if(value==null)continue;
             if(key.equals("ps-t69")||key.equals("ps-t70"))requested.get(key.substring(4)).add(value);
@@ -2347,7 +2531,7 @@ public final class ModelConverter {
         return result;
     }
     private static String effectResource(String token,String namespace,Map<String,String> resources){
-        String name=token.replaceFirst("^(?:ref(?:erence)?\\s+)?(?:unless_null\\s+)?","");
+        String name=stripOptionalRefUnlessNull(token);
         if(!name.startsWith("resource"))return null;
         if(resources.containsKey(name))return name;
         String local="resource\\"+namespace+"\\"+name.substring(8);
@@ -2383,7 +2567,7 @@ public final class ModelConverter {
         Set<String> entered=new HashSet<>();
         for(int i=0;i<pending.size();i++){
             String[] line=pending.get(i);
-            if(line[1].replaceFirst("^(?:pre|post)\\s+","").equals("run")){
+            if(stripPrePost(line[1],false).equals("run")){
                 String key=presentCallable(line[2],line[0]);
                 if(key!=null&&entered.add(key)&&calls.containsKey(key))pending.addAll(calls.get(key));
                 continue;
@@ -2417,7 +2601,7 @@ public final class ModelConverter {
         return id;}
     /** What the logic core gives a binding as: the identity of the [Resource] it names (looked up like the core does:
      *  the main INI's namespace first, then the global name), "null", or "-" when nothing is bound. Null: not known. */
-    private static String logicRef(String v,Map<String,String> table,String mainNs){if(v==null)return "-";String n=lower(v.replaceFirst("(?i)^ref(?:erence)?\\s+","").trim());if(n.equals("null"))return "null";
+    private static String logicRef(String v,Map<String,String> table,String mainNs){if(v==null)return "-";String n=lower(stripRefOrReference(v,true).trim());if(n.equals("null"))return "null";
         if(!n.startsWith("resource"))return null;String own="resource\\"+lower(mainNs)+"\\"+n.substring(8);String id=table.get(own);return id!=null?id:table.get(n);}
     /** A TextureOverride section as 3DMigoto matches and orders it: hash, match_first_index, match_priority, name. */
     static final class LogicSection {String name,hash="";Long first;int priority;}
@@ -2527,7 +2711,7 @@ public final class ModelConverter {
     private static boolean usesTexFxComponent(Ini ini,File src)throws Exception{
         for(File file:logicSet(ini,src))for(String raw:ModConfig.source(file).split("\\R")){
             String[] command=kv(clean(raw));
-            if(command!=null&&command[0].matches("(?:(?:pre|post)\\s+)?run")&&texFxComponent(command[1]))return true;
+            if(command!=null&&isRunCommand(command[0],false)&&texFxComponent(command[1]))return true;
         }
         return false;
     }
@@ -2575,7 +2759,7 @@ public final class ModelConverter {
         String[] found=new String[3];
         for(Map.Entry<String,Object> binding:bindings.entrySet()){
             String slot=binding.getKey();
-            if(!slot.matches("vb[0-9]+"))continue;
+            if(!isVbSlot(slot))continue;
             String name=coreName(binding.getValue(),prefix);
             if(unbound(name))continue;
             Resource resource=layout.probeResources.get(lower(name));
@@ -2721,7 +2905,7 @@ public final class ModelConverter {
             for(String raw:ModConfig.source(file).split("\\R")){
                 String[] call=kv(clean(raw));
                 if(call==null)continue;
-                String command=call[0].replaceFirst("^(?:pre|post)\\s+","");
+                String command=stripPrePost(call[0],false);
                 if(command.equals("run")&&(texFxTransparency(call[1])||(variation==null&&texFxComponent(call[1])))){
                     referenced=true;break;
                 }
@@ -2942,7 +3126,7 @@ public final class ModelConverter {
             if(e.declaresDraw||e.bindings.containsKey("ib")||e.hash.isEmpty())continue;
             providers.add(e);
             for(int k=0;k<3;k++){String v=e.bindings.get(streamKey(k));if(v==null)continue;String at=null;
-                for(Map.Entry<String,String> b:e.bindings.entrySet())if(b.getKey().matches("vb[0-9]+")&&v.equals(b.getValue()))at=b.getKey();
+                for(Map.Entry<String,String> b:e.bindings.entrySet())if(isVbSlot(b.getKey())&&v.equals(b.getValue()))at=b.getKey();
                 if(at==null)continue;
                 if(hash[k]!=null&&!(hash[k].equals(e.hash)&&slot[k].equals(at)))multiple=true;
                 hash[k]=e.hash;slot[k]=at;}}
@@ -2995,7 +3179,7 @@ public final class ModelConverter {
                         if(unbound(bound)||!identity(resource(rs0,target)).equals(identity(resource(rs0,bound))))continue;
                         for(Map.Entry<String,String> entry:provider.bindings.entrySet()){
                             String at=entry.getKey();
-                            if(!at.matches("vb[0-9]+")||!bound.equals(entry.getValue()))continue;
+                            if(!isVbSlot(at)||!bound.equals(entry.getValue()))continue;
                             if(hash[k]!=null&&(!hash[k].equals(provider.hash)||!slot[k].equals(at))){
                                 why.append(d.part).append(" 的 ").append(streamName(k)).append(" 顶点流绑定有歧义");return null;
                             }
@@ -3010,7 +3194,7 @@ public final class ModelConverter {
             if(d.layerFields!=null)r.putAll(d.layerFields);
             else for(String f:LOGIC_FIELDS){String from=d.part,at=f;
                 if(!f.equals("ib")&&!f.startsWith("ps-t")){int k=f.equals("position")?0:f.equals("blend")?1:2;String v=d.bindings.get(streamKey(k));at=null;
-                    for(Map.Entry<String,String> x:d.bindings.entrySet())if(x.getKey().matches("vb[0-9]+")&&v!=null&&v.equals(x.getValue()))at=x.getKey();   // its own binding
+                    for(Map.Entry<String,String> x:d.bindings.entrySet())if(isVbSlot(x.getKey())&&v!=null&&v.equals(x.getValue()))at=x.getKey();   // its own binding
                     if(at==null){if(hash[k]==null){why.append(d.part).append(" 的 ").append(streamName(k)).append(" 来源不明");return null;}at=slot[k];if(k<2)from=skinPass;}}
                 r.put(f,Arrays.asList(from,at));}
             Set<String> material=captured.computeIfAbsent(d.part,k->new TreeSet<>());
@@ -3021,13 +3205,13 @@ public final class ModelConverter {
         for(String alias:L.aliases.keySet())L.firstDraw.remove(alias);
         L.passes.addAll(0,skinInputs);
         for(String body:L.texts)for(String line:body.split("\\R")){
-            String[] call=kv(clean(line));if(call==null||!call[0].replaceFirst("^(?:pre|post)\\s+","").equals("run"))continue;
+            String[] call=kv(clean(line));if(call==null||!stripPrePost(call[0],false).equals("run"))continue;
             String name=lower(call[1]);if(MATERIAL_CALLS.containsKey(name))L.materialCalls.put(name,MATERIAL_CALLS.get(name));
         }
         return L;}
     private static void indexPackedDraws(Build build,LogicLayout layout){
         for(Group group:build.groups.values()){
-            if(group.draws==null)continue;
+            if(group.draws==null&&group.runtimeDraws==null)continue;
             Map<String,LinkedHashSet<String>> identities=new HashMap<>();
             Map<String,String> keyOwner=new HashMap<>();
             for(ComboRows combo:group.combos.values())for(int i=0;i<combo.authored.size();i++){
@@ -3467,8 +3651,8 @@ public final class ModelConverter {
                     continue;
                 }
                 String[] pair=kv(line);if(pair==null)continue;
-                String key=pair[0].replaceFirst("^(?:pre|post)\\s+","");
-                if(!key.equals("ib")&&!key.matches("vb[0-9]+")&&!key.startsWith("draw")&&!key.equals("handling"))continue;
+                String key=stripPrePost(pair[0],false);
+                if(!key.equals("ib")&&!isVbSlot(key)&&!key.startsWith("draw")&&!key.equals("handling"))continue;
                 if(depth==0||guard==null||!guard.matches())return;
                 String name=guard.group(1);int selected=Integer.parseInt(guard.group(2));
                 if(Math.abs((long)selected)>1000000||(selector!=null&&(!selector.equals(name)||value!=selected)))return;
@@ -3573,7 +3757,7 @@ public final class ModelConverter {
                     conditionalGeometry|=conditional||states.size()>1;
                     continue;
                 }
-                if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[0-3]|vb[0-9]+")||command.startsWith("resource\\gimi\\"))){
+                if(explicitDraw&&(command.equals("ib")||isPsSlotUpTo(command,3)||isVbSlot(command)||command.startsWith("resource\\gimi\\"))){
                     if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return false;
                     if(command.startsWith("vb")){
                         if(unbound(pair[1]))return false;
@@ -3674,7 +3858,7 @@ public final class ModelConverter {
             List<String[]> commands=new ArrayList<>();
             for(String line:section.lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
-            if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
+            if(!indexed&&commands.stream().noneMatch(pair->isVbSlot(pair[0])))continue;
             boolean explicitDraw=commands.stream().anyMatch(pair->pair[0].equals("drawindexed")||pair[0].equals("drawindexedinstanced"));
             String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
             if(explicitDraw&&!hash.isEmpty()){
@@ -3942,7 +4126,7 @@ public final class ModelConverter {
             boolean localShaderCalls=callsShader(ini);
             boolean shaderLogic=localShaderCalls||ini.external.stream().anyMatch(call->call.contains("\\")&&!MATERIAL_CALLS.containsKey(lower(call)))
                 ||ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
-                    .anyMatch(field->field!=null&&field[0].matches("(?:(?:pre|post)\\s+)?run")&&(texFxComponent(field[1])||texFxTransparency(field[1])));
+                    .anyMatch(field->field!=null&&isRunCommand(field[0],false)&&(texFxComponent(field[1])||texFxTransparency(field[1])));
             shaderLogic|=b.groups.values().stream().anyMatch(group->group.transparency!=null);
             ini.external.clear();
             for(String note:ini.compatibility)log.append(note).append('\n');
@@ -3966,8 +4150,8 @@ public final class ModelConverter {
                     .append("有实时 INI 记录时，Vulkan 自动按游戏时序和按键选择款式。原因：")
                     .append(driven).append('\n');}
             boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
-                .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
-                    field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));
+                .anyMatch(field->field!=null&&(isNamedCommand(field[0],"drawindexedinstanced",false)||
+                    isNamedCommand(field[0],"draw",false)&&field[1].equalsIgnoreCase("from_caller")));
             if(o.resourceOnly||projected!=null||!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log,b);if(logic!=null){
                     if(driven!=null)logic.put("driven",true);
                     if(ini.geometrySelector!=null)logic.put("geometrySelector",Json.of("variable",ini.geometrySelector,"value",ini.geometryValue));
